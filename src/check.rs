@@ -1204,6 +1204,30 @@ impl<'a> C<'a> {
                 }
             }
         }
+        // Whether the body is sure to run: a loop that may run no times
+        // assigns nothing that can be counted on after it.
+        let surely_once = match (ctl, cond) {
+            (PerfCtl::Times(n), _) => operand_int(n).map(|k| k >= 1).unwrap_or(false),
+            (_, Some(_)) if test_after => true,
+            (_, Some(c)) => {
+                let mut first = st.clone();
+                if let PerfCtl::Varying { var, from, .. } = ctl {
+                    if let (Some(a), true, Some((lo, hi))) = (
+                        operand_int(from),
+                        var.subs.is_empty(),
+                        self.default_range(var.item),
+                    ) {
+                        if lo <= a && a <= hi {
+                            first.ranges.insert(var.item, (a, a));
+                        }
+                    }
+                }
+                // Sure only if the condition cannot hold on the way in.
+                self.refine(&mut first, c, true);
+                first.dead
+            }
+            _ => false,
+        };
         let mut entry = st;
         let mut result = entry.clone();
         for round in 0..12 {
@@ -1249,8 +1273,7 @@ impl<'a> C<'a> {
                     exit = join(&exit, &ex);
                     self.refine(&mut out, c, false);
                 }
-                // A loop is taken to run at least once for what it assigns.
-                if !exit.dead {
+                if surely_once && !exit.dead {
                     exit.assigned = out.assigned.clone();
                 }
             }

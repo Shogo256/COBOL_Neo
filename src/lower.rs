@@ -6,7 +6,7 @@
 
 use crate::ast::*;
 use crate::check::Analysis;
-use crate::num::Dec;
+use crate::num::{Dec, Round};
 
 /// The exit status of a program stopped by a generated subscript check.
 pub const GUARD_RETURN_CODE: i32 = 16;
@@ -166,6 +166,18 @@ impl<'a> L<'a> {
                 },
                 S::Arith(mut a) => {
                     a.targets = plain(a.targets);
+                    // GnuCOBOL 3.2 does not round an ADD or SUBTRACT into a
+                    // COMP-3 item when ROUNDED has no MODE (it cuts the
+                    // fraction off). The mode ROUNDED means is written out,
+                    // which it does honour.
+                    if matches!(a.verb, Verb::Add | Verb::Subtract) && !a.giving {
+                        for t in a.targets.iter_mut() {
+                            let packed = p.items[t.r.item].usage == Usage::Comp3;
+                            if packed && t.rounded == Some(Round::NearestAwayFromZero) {
+                                t.mode_written = true;
+                            }
+                        }
+                    }
                     a.on_error = self.opt(p, a.on_error);
                     a.not_error = self.opt(p, a.not_error);
                     S::Arith(a)

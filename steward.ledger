@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # COBOL Neo's own code, the part each piece belongs to, the standard it
-# follows and the checks that keep it. Kept by Steward (../Steward).
+# follows and the checks that keep it. Kept by Steward (../Steward), for
+# its checks: `steward verify`. No reviews are kept: COBOL Neo has one
+# author, who is also the only one who writes to it.
 # Run where GnuCOBOL is on the path (nix-shell, or nix develop): the
 # differential tests compile the generated COBOL with cobc and fail, not
 # skip, without it, and the parts that need it check for it first.
@@ -68,7 +70,8 @@ recheck = 2027-06-04
 
 [cbom]
 files = src/cbom.rs
-standard = CycloneDX 1.6 (cryptographic assets); the names of ICSF callable services
+standard = the layout of CycloneDX 1.6 (cryptographic assets), not yet validated against its schema
+standard = the names of ICSF callable services, not yet checked against IBM's documentation
 verify = cargo test --release --offline --test cli -- cbom
 recheck = 2027-06-04
 

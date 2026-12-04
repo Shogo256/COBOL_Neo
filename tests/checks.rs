@@ -1509,3 +1509,61 @@ fn a_loop_made_with_go_to_comes_to_an_end() {
         d
     );
 }
+
+#[test]
+fn neo5_a_loop_that_may_run_no_times_assigns_nothing_for_sure() {
+    // N may be 0: the loops below may not run, and A is then read unset.
+    let data = [
+        "01  N PIC 9 VALUE 0.",
+        "01  I PIC 9(2).",
+        "01  A PIC 9(3).",
+        "01  B PIC 9(3).",
+    ];
+    for head in [
+        "PERFORM VARYING I FROM 1 BY 1 UNTIL I > N",
+        "PERFORM N TIMES",
+        "PERFORM UNTIL N > 5",
+    ] {
+        let s = src(
+            &data,
+            &[
+                head,
+                "    MOVE 7 TO A",
+                "    MOVE 9 TO N",
+                "END-PERFORM",
+                "MOVE A TO B",
+                "STOP RUN.",
+            ],
+        );
+        s.finds("NEO5", "MOVE A TO B");
+    }
+}
+
+#[test]
+fn neo5_a_loop_sure_to_run_once_does_assign() {
+    let data = [
+        "01  N PIC 9 VALUE 0.",
+        "01  I PIC 9(2).",
+        "01  A PIC 9(3).",
+        "01  B PIC 9(3).",
+    ];
+    for head in [
+        "PERFORM VARYING I FROM 1 BY 1 UNTIL I > 3",
+        "PERFORM 2 TIMES",
+        "PERFORM WITH TEST AFTER UNTIL N > 5",
+        "PERFORM WITH TEST AFTER VARYING I FROM 1 BY 1 UNTIL I > N",
+    ] {
+        let s = src(
+            &data,
+            &[
+                head,
+                "    MOVE 7 TO A",
+                "    MOVE 9 TO N",
+                "END-PERFORM",
+                "MOVE A TO B",
+                "STOP RUN.",
+            ],
+        );
+        s.clean("NEO5");
+    }
+}

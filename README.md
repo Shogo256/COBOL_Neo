@@ -14,8 +14,10 @@ the places where COBOL lets a mistake through without a word, and writes
 plain COBOL: the same names, laid out to be read, with nothing of COBOL
 Neo's needed to run it.
 
-This is version 0.1. It covers a part of COBOL, named below; anything
-outside that part is refused with its line, never passed through unread.
+This is version 0.1, an early release. It covers a part of COBOL, named
+below, and that part is narrower than most COBOL in use: COPY, sections,
+COMP and BINARY items and CALL are not read yet. Anything outside it is
+refused with its line, never passed through unread.
 It has been verified with GnuCOBOL 3.2 only. **It has not been run against
 IBM Enterprise COBOL, nor against the Fujitsu or Hitachi compilers.**
 
@@ -171,10 +173,12 @@ GO TO, and where ALTER can send one.
 
 What they do not do, in 0.1:
 
+- NEO5 takes every element of a table to be set once any element is.
+  This is the one place where a check can miss what it looks for: a
+  table filled only in part and then read is not found. (A loop that may
+  run no times is not taken to have assigned anything.)
 - NEO1 does not look at the item named by REMAINDER, and does not report
   alphanumeric data cut on the right.
-- NEO5 takes a loop to run at least once for what it assigns, and an
-  element of a table to be set once any element is.
 - NEO4 asks only that the discriminator is tested, not which value
   belongs to which view.
 - VALIDATE tests numeric items only (`IS NUMERIC`, then `RANGE`).
@@ -259,6 +263,10 @@ translated, and GnuCOBOL then refuses the result.
   and range tests on an item named `NEO-VALID-FLAG`, added to
   WORKING-STORAGE; a subscript check becomes an IF with DISPLAY, MOVE 16
   TO RETURN-CODE and STOP RUN.
+- One statement is not written as it stands: ADD or SUBTRACT (without
+  GIVING) into a COMP-3 item with `ROUNDED` and no MODE gets
+  `MODE IS NEAREST-AWAY-FROM-ZERO`, which is what ROUNDED means, written
+  out. GnuCOBOL 3.2 does not round such a statement otherwise (see below).
 - A source map (JSON) beside it: for each line written, the line of the
   source it came from and whether it was carried over (`source`),
   generated for a Neo construct on that line (`generated`), a comment
@@ -271,32 +279,40 @@ translated, and GnuCOBOL then refuses the result.
 `cobneo cbom` lists the ICSF callable services a source names: in
 `CALL 'CSNBSAE'`, and in other literals (how a dynamic CALL gets its
 target). It recognises the name shapes CSNB / CSNE, CSND / CSNF, CSFP and
-the CSF aliases, and writes a CycloneDX 1.6 bill of materials with a
-`cryptographic-asset` for each service and the file and line of each
-occurrence. It reads tokens only, so it works on programs the translator
+the CSF aliases, and writes a bill of materials laid out as CycloneDX 1.6
+describes one (a `cryptographic-asset` for each service, with the file
+and line of each occurrence). It reads tokens only, so it works on programs the translator
 refuses (CALL is not translated in 0.1).
 
 It is an inventory by name. The algorithm, mode and key length a service
 runs are chosen at run time by its rule array and are not resolved. A
 service whose name has the right shape but is not in COBOL Neo's table
-([src/cbom.rs](src/cbom.rs)) is listed as unclassified. The table has not
-been checked against IBM's ICSF documentation, and the output has not been
-validated against the CycloneDX JSON schema. COBOL Neo implements no
+([src/cbom.rs](src/cbom.rs)) is listed as unclassified.
+
+Two things are still to be done before this can be relied on, and until
+they are, COBOL Neo does not claim that its output conforms to CycloneDX
+or that its table of services is right:
+
+- the table of service names has not been checked against IBM's ICSF
+  documentation;
+- the output has not been validated against the CycloneDX JSON schema.
+
+ COBOL Neo implements no
 cryptography; a CRYPTO statement and its expansion to ICSF and PKCS #11
 are planned for 0.2.
 
 ## Verification
 
 Measured on 2026-12-04, Linux x86-64, rustc 1.99.1, `cobc (GnuCOBOL) 3.2.0`
-with `-std=default`. `cargo test` runs 110 tests; all pass.
+with `-std=default`. `cargo test` runs 112 tests; all pass.
 
 | Suite | Tests | What it shows |
 |---|---|---|
 | `src` (unit) | 12 | decimal arithmetic against i128, rounding modes, the lexer, the reserved words |
-| `tests/checks.rs` | 60 | each of the eight checks finds what it should and is quiet on sound code; the three levels; 36 unsupported constructs refused with their line |
+| `tests/checks.rs` | 62 | each of the eight checks finds what it should and is quiet on sound code; the three levels; 36 unsupported constructs refused with their line |
 | `tests/differential.rs` | 16 | 15 written programs and the README example: the reference interpreter and the generated COBOL under GnuCOBOL display the same, leave the same files, exit the same |
 | `tests/generated.rs` | 6 | 104 generated programs, 3,600 arithmetic statements, compared the same way |
-| `tests/gnucobol_differences.rs` | 5 | the five differences listed below, as they stand |
+| `tests/gnucobol_differences.rs` | 5 | the five differences listed below, as they stand, and that the first does not reach a translated program |
 | `tests/legacy.rs` | 3 | three older-style programs that trip the checks: translated at `warn`, refused at `strict`, and under GnuCOBOL the translation does what the original does |
 | `tests/cli.rs` | 8 | the commands, exit statuses, the source map line by line, the CBOM, the first example above |
 
@@ -321,10 +337,15 @@ records them in `steward.history`.
 
 ### Where GnuCOBOL 3.2 and the reference interpreter differ
 
-The differential tests found these. The generated tests keep away from
-them; `tests/gnucobol_differences.rs` shows each one. COBOL Neo translates
-such statements as they are written, so the generated COBOL behaves under
-GnuCOBOL exactly as the original would.
+The differential tests found these; `tests/gnucobol_differences.rs` shows
+each one. The first does not reach a translated program: COBOL Neo writes
+the rounding mode out, GnuCOBOL then rounds, and the generated tests cover
+such statements. (So for this one statement the translation of an old
+program does what COBOL says, where the original compiled by GnuCOBOL 3.2
+does not.) The other four are translated as they are written, and the
+generated tests keep away from the second and third. The first and the
+fourth look like faults in GnuCOBOL; they have not been reported to its
+maintainers yet.
 
 1. ADD or SUBTRACT of one operand (or of literals only) into a COMP-3
    item with `ROUNDED` and no `MODE`: GnuCOBOL cuts the fraction off
@@ -366,9 +387,11 @@ items carries a sign of F from an unsigned source into a signed receiver.
 
 ## Plans
 
-- **0.2.** Procedures with typed arguments and local variables; typed
-  module imports in place of COPY; free-format source; a date type; a
-  CRYPTO statement switched by policy, with a key-handle type, expanding
+- **0.2.** First, what real programs cannot do without: COPY, sections
+  in the PROCEDURE DIVISION, USAGE COMP and BINARY, CALL and the LINKAGE
+  SECTION. Then: procedures with typed arguments and local variables;
+  typed module imports in place of COPY; free-format source; a date type;
+  a CRYPTO statement switched by policy, with a key-handle type, expanding
   to ICSF and PKCS #11; a unit-test facility.
 - **0.3.** A string type that carries its length and character encoding;
   typing of EXEC SQL and EXEC CICS.

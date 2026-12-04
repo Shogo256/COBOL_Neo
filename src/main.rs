@@ -19,7 +19,8 @@ usage:
   cobneo run FILE [--level LEVEL]
       Run the program in the reference interpreter.
   cobneo cbom FILE... [-o BOM.json]
-      List calls to ICSF cryptographic services as a CycloneDX CBOM.
+      List calls to ICSF cryptographic services as a bill of materials in the
+      layout of CycloneDX 1.6 (not yet validated against its schema).
   cobneo --version | --help
 
 LEVEL is one of:

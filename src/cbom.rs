@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! An inventory of the cryptography a COBOL source asks for, as a CycloneDX
-//! cryptography bill of materials (CBOM). It reads tokens only, so it works
+//! An inventory of the cryptography a COBOL source asks for, laid out as a
+//! CycloneDX 1.6 cryptography bill of materials (CBOM). The output has not
+//! yet been validated against the CycloneDX schema, nor the table of
+//! services against IBM's documentation. It reads tokens only, so it works
 //! on any fixed-format COBOL, including programs the translator refuses.
 //!
 //! What is found: calls to ICSF callable services by literal name

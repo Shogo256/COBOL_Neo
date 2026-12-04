@@ -217,22 +217,18 @@ fn program(seed: u64, count: usize) -> String {
         let mut shown = vec![t.name.clone()];
         let a = operand(&mut r, &fs);
         let b = operand(&mut r, &fs);
-        // GnuCOBOL 3.2 departs from COBOL in places the generator stays
-        // away from (tests/gnucobol_differences.rs shows each): an ADD or
+        // GnuCOBOL 3.2 can leave one digit too many in the bytes of a COMP-3
+        // item of an even number of digits after a MOVE, or an ADD or
         // SUBTRACT of one operand (or of literals only, which the compiler
-        // adds up first) into COMP-3 does not round, and such a statement or
-        // a MOVE into COMP-3 of an even number of digits can leave one digit
-        // too many in its bytes.
+        // adds up first). The generator stays away from that, since the
+        // bytes are compared; tests/gnucobol_differences.rs shows it.
+        // ROUNDED on such an ADD or SUBTRACT is left in: the translation
+        // writes the rounding mode out, and GnuCOBOL then rounds.
         let mut kind = r.below(14);
         let even_packed = t.packed && t.digits.is_multiple_of(2);
         if (kind == 0 || kind == 5 || kind == 7) && even_packed {
             kind = 1;
         }
-        let rd = if (kind == 5 || kind == 7) && t.packed && rd == " ROUNDED" {
-            " ROUNDED MODE IS NEAREST-AWAY-FROM-ZERO".to_string()
-        } else {
-            rd
-        };
         let stmt = match kind {
             0 => format!("MOVE {} TO {}", a, t.name),
             1..=4 => {

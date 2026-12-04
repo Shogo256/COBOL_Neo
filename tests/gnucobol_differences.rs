@@ -7,9 +7,10 @@ mod common;
 
 use cobol_neo::diag::Level;
 
-/// What a program displays in the reference interpreter and under GnuCOBOL.
-fn both(name: &str, data: &[&str], body: &[&str]) -> (String, String) {
-    let mut src = String::from("       IDENTIFICATION DIVISION.\n       PROGRAM-ID. DIFFERS.\n       DATA DIVISION.\n       WORKING-STORAGE SECTION.\n");
+fn source(data: &[&str], body: &[&str]) -> String {
+    let mut src = String::from(
+        "       IDENTIFICATION DIVISION.\n       PROGRAM-ID. DIFFERS.\n       DATA DIVISION.\n       WORKING-STORAGE SECTION.\n",
+    );
     for l in data {
         src.push_str(&format!("       {}\n", l));
     }
@@ -22,6 +23,13 @@ fn both(name: &str, data: &[&str], body: &[&str]) -> (String, String) {
         src.lines().all(|l| l.len() <= 72),
         "a line of the test program passes column 72"
     );
+    src
+}
+
+/// What a program displays in the reference interpreter and, translated,
+/// under GnuCOBOL.
+fn both(name: &str, data: &[&str], body: &[&str]) -> (String, String) {
+    let src = source(data, body);
     let built = cobol_neo::build(&src, name, Level::Warn).unwrap_or_else(|d| panic!("{:#?}", d));
     let dir = common::workdir(name);
     let (rd, gd) = (dir.join("reference"), dir.join("gnucobol"));
@@ -35,34 +43,62 @@ fn both(name: &str, data: &[&str], body: &[&str]) -> (String, String) {
     )
 }
 
+/// What the program displays compiled by GnuCOBOL as it is written, with
+/// no translation.
+fn untranslated(name: &str, data: &[&str], body: &[&str]) -> String {
+    let dir = common::workdir(&format!("{}-as-written", name));
+    let g = common::run_cobol(&source(data, body), &dir, &[]);
+    String::from_utf8_lossy(&g.stdout).into_owned()
+}
+
 /// ADD or SUBTRACT of one operand into a COMP-3 item, with ROUNDED and no
 /// MODE: GnuCOBOL 3.2 cuts the fraction off instead of rounding. Literals
 /// alone count as one operand, since the compiler adds them up first. A
 /// zoned receiver, a MODE, GIVING and COMPUTE all round.
+///
+/// This one does not reach a translated program: COBOL Neo writes the
+/// rounding mode out on such a statement, and GnuCOBOL then rounds.
 #[test]
 fn rounded_is_ignored_adding_one_operand_to_comp_3() {
-    let (r, g) = both(
-        "differs-rounded",
-        &[
-            "01  P PIC 9 COMP-3 VALUE 2.",
-            "01  Z PIC 9 VALUE 2.",
-            "01  Q PIC 9 COMP-3 VALUE 2.",
-            "01  M PIC 9 COMP-3 VALUE 2.",
-            "01  C PIC 9 COMP-3 VALUE 2.",
-        ],
-        &[
-            "SUBTRACT 0.333 FROM P ROUNDED",
-            "SUBTRACT 0.333 FROM Z ROUNDED",
-            "ADD 0.25 0.25 TO Q ROUNDED",
-            "SUBTRACT 0.333 FROM M ROUNDED MODE IS NEAREST-AWAY-FROM-ZERO",
-            "COMPUTE C ROUNDED = C - 0.333",
-            "DISPLAY P \" \" Z \" \" Q \" \" M \" \" C",
-        ],
-    );
-    assert_eq!(r, "2 2 3 2 2\n", "1.667 rounds to 2, and 2.5 to 3");
+    let data = [
+        "01  P PIC 9 COMP-3 VALUE 2.",
+        "01  Z PIC 9 VALUE 2.",
+        "01  Q PIC 9 COMP-3 VALUE 2.",
+        "01  M PIC 9 COMP-3 VALUE 2.",
+        "01  C PIC 9 COMP-3 VALUE 2.",
+    ];
+    let body = [
+        "SUBTRACT 0.333 FROM P ROUNDED",
+        "SUBTRACT 0.333 FROM Z ROUNDED",
+        "ADD 0.25 0.25 TO Q ROUNDED",
+        "SUBTRACT 0.333 FROM M ROUNDED MODE IS NEAREST-AWAY-FROM-ZERO",
+        "COMPUTE C ROUNDED = C - 0.333",
+        "DISPLAY P \" \" Z \" \" Q \" \" M \" \" C",
+    ];
+    let as_written = untranslated("differs-rounded", &data, &body);
     assert_eq!(
-        g, "1 2 2 2 2\n",
+        as_written, "1 2 2 2 2\n",
         "GnuCOBOL 3.2: no rounding into COMP-3 in the first and third"
+    );
+    let (r, g) = both("differs-rounded", &data, &body);
+    assert_eq!(r, "2 2 3 2 2\n", "1.667 rounds to 2, and 2.5 to 3");
+    assert_eq!(g, r, "the translation rounds under GnuCOBOL too");
+    let built = cobol_neo::build(&source(&data, &body), "t.cbl", Level::Warn).unwrap();
+    let cobol = built.output.cobol;
+    assert!(
+        cobol.contains("SUBTRACT 0.333 FROM P ROUNDED MODE IS NEAREST-AWAY-FROM-ZERO"),
+        "{}",
+        cobol
+    );
+    assert!(
+        cobol.contains("SUBTRACT 0.333 FROM Z ROUNDED\n"),
+        "a zoned receiver is left as written:\n{}",
+        cobol
+    );
+    assert!(
+        cobol.contains("COMPUTE C ROUNDED = C - 0.333\n"),
+        "COMPUTE is left as written:\n{}",
+        cobol
     );
 }
 
