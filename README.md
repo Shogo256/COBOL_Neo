@@ -592,8 +592,11 @@ items carries a sign of F from an unsigned source into a signed receiver.
   input they accept nor how the generated COBOL behaves under them.
 - EBCDIC. Collating order, and the zone a sign is kept in, are those of an
   ASCII machine.
-- Speed, and programs larger than the tests (the longest is 119
-  lines).
+- Programs written by hand that are larger than the tests: the longest
+  is the clearing system, 767 lines. The 153,462 lines of the stress
+  tests are generated, the same few statements over and over, and show
+  that size alone does not stop COBOL Neo, not how a real program of
+  that size fares. Speed has been measured on that program only.
 - GnuCOBOL versions other than 3.2.0, and `-std` settings other than
   `default`.
 - The interpreter does not define MOVE of data that is not numeric into a
