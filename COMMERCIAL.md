@@ -27,7 +27,9 @@ replaces the AGPL for organisations that cannot meet it.
 
 ## What is offered
 
-Two things, each available without the other.
+A Developer License and Assurance, each available without the other;
+Enterprise, which is a license for use inside one organisation together
+with Assurance, as one agreement; and an evaluation to begin with.
 
 ### Developer License
 
@@ -51,6 +53,35 @@ Developer License or with COBOL Neo under the AGPL.
 - Support, with a response time set in the agreement
 - Long-term support and maintenance of a chosen release
 - A detailed guide to the checks and their meaning, beyond the README
+
+### Enterprise
+
+For organisations that run COBOL Neo on their own programs and can
+neither take it under the AGPL nor use it without support: banks,
+insurers, public bodies. It is a commercial license to run COBOL Neo on
+your own programs inside your organisation, together with Assurance, as
+one agreement.
+
+- The right to use COBOL Neo, and to change it for your own use, inside
+  your organisation, free of the AGPL's obligations
+- Everything under Assurance above
+- Every release published during the term
+
+Enterprise does not include a Developer License: building COBOL Neo into
+a product or service you offer to others needs one.
+
+Enterprise is offered by size. Lines are the lines of COBOL source you
+run COBOL Neo on during the term, not counting comment and blank lines,
+and counting each copybook once. What you hold but do not run COBOL Neo
+on is not counted.
+
+### Evaluation
+
+Three months, before an Enterprise agreement. COBOL Neo is run on
+programs of yours, and you get the findings of the checks and the
+cryptography bill of materials as a report. What is paid for the
+evaluation is taken off the first year of an Enterprise agreement that
+follows it.
 
 ## Contact
 
