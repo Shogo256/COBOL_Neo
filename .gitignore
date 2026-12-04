@@ -4,3 +4,5 @@ flake.nix
 flake.lock
 *.cob
 *.cob.map.json
+# The programs filed with the GnuCOBOL reports are sources, not output.
+!/gnucobol-reports/*.cob
