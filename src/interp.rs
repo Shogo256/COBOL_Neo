@@ -38,6 +38,13 @@ pub struct Trace {
     /// An I/O statement whose FILE STATUS was set again, or left at the
     /// end of the run, without having been read (NEO6).
     pub unchecked_status: Vec<Line>,
+    /// A statement used (as the source of a MOVE, in arithmetic, as a
+    /// subscript) an item of an UNTRUSTED record that no VALIDATE had
+    /// passed since it was last stored into (NEO3).
+    pub unvalidated: Vec<Line>,
+    /// A statement read a view of storage with a discriminator, outside
+    /// any IF or EVALUATE on that discriminator (NEO4).
+    pub undiscriminated: Vec<Line>,
 }
 
 enum Flow {
@@ -90,6 +97,23 @@ struct I<'a> {
     quiet: bool,
     /// FILE STATUS items set and not read since: the line that set each.
     pending: HashMap<ItemId, Line>,
+    /// The statement under way uses what it reads (a MOVE, arithmetic, a
+    /// subscript) rather than looking at it (a condition, DISPLAY).
+    using: bool,
+    /// A comparison of numbers is under way: what it reads as a number,
+    /// it uses. Not so in a statement the translation wrote (the tests
+    /// VALIDATE itself makes).
+    comparing: bool,
+    generated: bool,
+    /// Storage of UNTRUSTED records, and what of it VALIDATE has passed
+    /// and nothing has stored into since.
+    untrusted: Vec<bool>,
+    passed: Vec<bool>,
+    /// For each item, the discriminator it is a view under.
+    view_disc: Vec<Option<ItemId>>,
+    is_disc: Vec<bool>,
+    /// Discriminators an IF or EVALUATE now being run tests, by item.
+    open: Vec<bool>,
 }
 
 const MAX_STEPS: u64 = 50_000_000;
@@ -117,7 +141,22 @@ pub fn run_limited(p: &Program, dir: &Path, max_steps: u64) -> RunResult {
         cur_line: 0,
         quiet: false,
         pending: HashMap::new(),
+        using: false,
+        comparing: false,
+        generated: false,
+        untrusted: vec![false; p.storage],
+        passed: vec![false; p.storage],
+        view_disc: Vec::new(),
+        is_disc: Vec::new(),
+        open: vec![false; p.items.len()],
     };
+    (i.view_disc, i.is_disc) = crate::check::view_discs(p);
+    for id in 0..p.items.len() {
+        if p.items[p.root(id)].untrusted {
+            let (off, len) = p.span(id);
+            i.untrusted[off..off + len].fill(true);
+        }
+    }
     let error = i
         .init()
         .and_then(|_| {
@@ -286,7 +325,11 @@ impl<'a> I<'a> {
             let v = match sub {
                 Sub::Lit(v) => *v,
                 Sub::Var(v, o) => {
-                    let d = self.num_of(v)?;
+                    // A subscript is used wherever it stands.
+                    let was = std::mem::replace(&mut self.using, true);
+                    let d = self.num_of(v);
+                    self.using = was;
+                    let d = d?;
                     let (n, _) = d.to_scale(0, Round::Truncation);
                     n.to_i64().ok_or_else(|| {
                         format!("line {}: subscript {} is out of range", r.line, v.text)
@@ -304,7 +347,39 @@ impl<'a> I<'a> {
         Ok(off)
     }
 
+    /// A statement reads this item: is it a view, with its discriminator
+    /// untested?
+    fn view(&mut self, id: ItemId) {
+        if let Some(d) = self.view_disc[id] {
+            if !self.open[d] && !self.trace.undiscriminated.contains(&self.cur_line) {
+                self.trace.undiscriminated.push(self.cur_line);
+            }
+        }
+    }
+
+    /// The discriminators among these items are tested from here on.
+    /// Gives back what to hand to `close` at the end of the branch.
+    fn open_discs(&mut self, refs: &[&Ref]) -> Vec<(ItemId, bool)> {
+        let mut saved = Vec::new();
+        for r in refs {
+            if self.is_disc[r.item] {
+                saved.push((r.item, self.open[r.item]));
+                self.open[r.item] = true;
+            }
+        }
+        saved
+    }
+
+    /// The end of a branch: a discriminator is tested as it was before,
+    /// unless the branch stored into it.
+    fn close_discs(&mut self, saved: Vec<(ItemId, bool)>) {
+        for (d, was) in saved.into_iter().rev() {
+            self.open[d] = was && self.open[d];
+        }
+    }
+
     fn bytes_of(&mut self, r: &Ref) -> R<Vec<u8>> {
+        self.view(r.item);
         let off = self.addr(r)?;
         let it = &self.p.items[r.item];
         let len = if r.subs.is_empty() {
@@ -323,6 +398,12 @@ impl<'a> I<'a> {
         {
             self.trace.uninitialised.push(self.cur_line);
         }
+        if self.using
+            && (off..off + len).any(|b| self.untrusted[b] && !self.passed[b])
+            && !self.trace.unvalidated.contains(&self.cur_line)
+        {
+            self.trace.unvalidated.push(self.cur_line);
+        }
         let p = self.p;
         self.pending.retain(|item, _| {
             let it = &p.items[*item];
@@ -334,6 +415,15 @@ impl<'a> I<'a> {
     fn wr(&mut self, off: usize, len: usize) {
         for w in &mut self.written[off..off + len] {
             *w = true;
+        }
+        self.passed[off..off + len].fill(false);
+        for d in 0..self.is_disc.len() {
+            if self.is_disc[d] && self.open[d] {
+                let (o, l) = self.p.span(d);
+                if o < off + len && off < o + l {
+                    self.open[d] = false;
+                }
+            }
         }
     }
 
@@ -359,8 +449,12 @@ impl<'a> I<'a> {
     }
 
     fn num_of(&mut self, r: &Ref) -> R<Dec> {
+        self.view(r.item);
         let off = self.addr(r)?;
+        let was = self.using;
+        self.using |= self.comparing && !self.generated;
         self.rd(off, self.p.items[r.item].size);
+        self.using = was;
         self.num_at(r.item, off, r.line)
     }
 
@@ -512,7 +606,12 @@ impl<'a> I<'a> {
 
     fn compare(&mut self, l: &Expr, r: &Expr, line: Line) -> R<Ordering> {
         if self.is_numeric_expr(l) && self.is_numeric_expr(r) {
-            return match (self.eval(l, line)?, self.eval(r, line)?) {
+            self.comparing = true;
+            let both = self
+                .eval(l, line)
+                .and_then(|a| Ok((a, self.eval(r, line)?)));
+            self.comparing = false;
+            return match both? {
                 (Some(a), Some(b)) => Ok(a.cmp(&b)),
                 _ => Err(format!("line {}: division by zero in a condition", line)),
             };
@@ -565,9 +664,11 @@ impl<'a> I<'a> {
                 yes != *not
             }
             Cond::Sign(e, k, not) => {
-                let v = self
-                    .eval(e, line)?
-                    .ok_or_else(|| format!("line {}: division by zero in a condition", line))?;
+                self.comparing = true;
+                let v = self.eval(e, line);
+                self.comparing = false;
+                let v =
+                    v?.ok_or_else(|| format!("line {}: division by zero in a condition", line))?;
                 let yes = match k {
                     SignKind::Positive => !v.is_neg() && !v.is_zero(),
                     SignKind::Negative => v.is_neg(),
@@ -599,8 +700,20 @@ impl<'a> I<'a> {
             }
             Cond::Not(c) => !self.cond(c, line)?,
             Cond::Paren(c) => self.cond(c, line)?,
-            Cond::And(a, b) => self.cond(a, line)? && self.cond(b, line)?,
-            Cond::Or(a, b) => self.cond(a, line)? || self.cond(b, line)?,
+            // The right side is evaluated with the discriminators the left
+            // side names tested.
+            Cond::And(a, b) | Cond::Or(a, b) => {
+                let left = self.cond(a, line)?;
+                if left != matches!(c, Cond::And(..)) {
+                    return Ok(left);
+                }
+                let mut refs = Vec::new();
+                crate::check::cond_refs(a, &mut refs);
+                let saved = self.open_discs(&refs);
+                let right = self.cond(b, line);
+                self.close_discs(saved);
+                right?
+            }
         })
     }
 
@@ -685,6 +798,7 @@ impl<'a> I<'a> {
                         if scale != 0 {
                             return undefined("a number with a fraction");
                         }
+                        self.view(r.item);
                         let off = self.addr(r)?;
                         self.rd(off, self.p.items[r.item].size);
                         let v = self.num_at(r.item, off, line)?;
@@ -719,6 +833,7 @@ impl<'a> I<'a> {
                         scale,
                         signed,
                     } => {
+                        self.view(r.item);
                         let off = self.addr(r)?;
                         self.rd(off, it.size);
                         let (text, neg) =
@@ -1028,8 +1143,10 @@ impl<'a> I<'a> {
                 until,
                 test_after,
             } => {
-                let v = self.operand_num(from, line)?;
-                self.store(&v, var, None, false)?;
+                self.using = true;
+                let v = self.operand_num(from, line);
+                self.using = false;
+                self.store(&v?, var, None, false)?;
                 loop {
                     if !*test_after && self.cond(until, line)? {
                         break;
@@ -1038,7 +1155,10 @@ impl<'a> I<'a> {
                     if *test_after && self.cond(until, line)? {
                         break;
                     }
-                    let step = self.operand_num(by, line)?;
+                    self.using = true;
+                    let step = self.operand_num(by, line);
+                    self.using = false;
+                    let step = step?;
                     let cur = self.num_of(var)?;
                     self.store(&cur.add(&step), var, None, false)?;
                 }
@@ -1074,6 +1194,39 @@ impl<'a> I<'a> {
     }
 
     fn stmt(&mut self, s: &Stmt) -> R<Flow> {
+        // An EVALUATE tests the discriminators its subject and its WHENs
+        // name, for all of its branches.
+        let saved = match &s.kind {
+            S::Evaluate { subject, whens, .. } => {
+                let mut refs = Vec::new();
+                if let EvalSubject::Expr(e) = subject {
+                    crate::check::expr_refs(e, &mut refs);
+                }
+                for (items, _) in whens {
+                    for it in items {
+                        if let WhenItem::Cond(c) = it {
+                            crate::check::cond_refs(c, &mut refs);
+                        }
+                    }
+                }
+                self.open_discs(&refs)
+            }
+            _ => Vec::new(),
+        };
+        // What a MOVE or an arithmetic statement reads, it uses.
+        self.using = matches!(s.kind, S::Move(..) | S::Compute { .. } | S::Arith(_));
+        let outer = std::mem::replace(&mut self.generated, s.generated);
+        let flow = self.run_stmt(s);
+        self.generated = outer;
+        let flow = flow?;
+        self.using = false;
+        if matches!(flow, Flow::Next) {
+            self.close_discs(saved);
+        }
+        Ok(flow)
+    }
+
+    fn run_stmt(&mut self, s: &Stmt) -> R<Flow> {
         self.tick(s.line)?;
         let line = s.line;
         self.cur_line = line;
@@ -1107,6 +1260,7 @@ impl<'a> I<'a> {
                         error |= stored?;
                     }
                 }
+                self.using = false;
                 return self.after_arith(error, on_error, not_error);
             }
             S::Arith(a) => {
@@ -1176,14 +1330,21 @@ impl<'a> I<'a> {
                         }
                     }
                 }
+                self.using = false;
                 return self.after_arith(error, &a.on_error, &a.not_error);
             }
             S::If(c, then, els) => {
-                return if self.cond(c, line)? {
-                    self.block(then)
-                } else {
-                    self.opt(els)
-                };
+                let yes = self.cond(c, line)?;
+                // Either branch runs with the discriminators the
+                // condition names tested.
+                let mut refs = Vec::new();
+                crate::check::cond_refs(c, &mut refs);
+                let saved = self.open_discs(&refs);
+                let flow = if yes { self.block(then) } else { self.opt(els) }?;
+                if matches!(flow, Flow::Next) {
+                    self.close_discs(saved);
+                }
+                return Ok(flow);
             }
             S::Evaluate {
                 subject,
@@ -1333,6 +1494,14 @@ impl<'a> I<'a> {
                 }
             }
             S::ReturnCode(n) => self.rc = *n,
+            S::Passed(target, flag) => {
+                if self.mem[self.p.items[*flag].offset] == b'Y' {
+                    for id in self.p.validate_set(*target) {
+                        let (off, len) = self.p.span(id);
+                        self.passed[off..off + len].fill(true);
+                    }
+                }
+            }
             S::Validate { .. } => {
                 return Err(format!(
                     "line {}: VALIDATE reached the interpreter; lower the program first",

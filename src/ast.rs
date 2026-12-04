@@ -322,6 +322,10 @@ pub enum S {
     Exit,
     Continue,
     SetTrue(Vec<(usize, Ref)>),
+    /// Written by the translation where a VALIDATE has made its tests: the
+    /// record, and the item that holds "Y" if it passed. Nothing in the
+    /// COBOL that is written; the interpreter's monitor reads it.
+    Passed(ItemId, ItemId),
     /// Neo: check an UNTRUSTED record or a part of one.
     Validate {
         target: Ref,

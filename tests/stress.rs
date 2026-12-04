@@ -1500,3 +1500,369 @@ fn what_a_run_does_with_files_the_checks_have_reported() {
         "the generator should reach every kind of run"
     );
 }
+
+// ---- soundness: VALIDATE and discriminated REDEFINES ----
+
+/// A program with an UNTRUSTED record and storage under a discriminator,
+/// loaded from literals (some of them not valid), and read in and out of
+/// VALIDATE, IF, EVALUATE, loops and performed paragraphs.
+struct Guarded {
+    r: Rng,
+    l: Vec<String>,
+}
+
+impl Guarded {
+    fn b(&mut self, ind: usize, t: &str) {
+        self.l.push(format!("{}{}", " ".repeat(11 + 4 * ind), t));
+    }
+
+    fn all(&mut self, ind: usize, ts: &[&str]) {
+        for t in ts {
+            self.b(ind, t);
+        }
+    }
+
+    /// One statement that stores, or reads, without branching.
+    fn simple(&mut self, ind: usize) {
+        match self.r.below(24) {
+            0 | 1 => {
+                // Kind, N (1 to 500), Q, text: some are not valid.
+                let lit = *self.r.pick(&[
+                    "D04207XYZ",
+                    "D50099ABC",
+                    "R00100DEF",
+                    "D00003GHI",
+                    "D00012ABC",
+                    "D99911ABC",
+                    "DA1234ABC",
+                    "D0421XABC",
+                ]);
+                self.b(ind, &format!("MOVE \"{}\" TO IN-REC", lit));
+            }
+            2 => self.b(ind, "MOVE K TO I-Q"),
+            3 | 4 => {
+                let lit = *self.r.pick(&["N123456", "T654321", "N000001", "T000900"]);
+                self.b(ind, &format!("MOVE \"{}\" TO MSG", lit));
+            }
+            5 => {
+                let k = *self.r.pick(&["N", "T", "X"]);
+                self.b(ind, &format!("MOVE \"{}\" TO M-KIND", k));
+            }
+            6 => self.b(ind, "MOVE 5 TO M-A"),
+            7 => self.b(ind, "MOVE I-N TO W-N"),
+            8 => self.all(
+                ind,
+                &["ADD I-Q TO W-N", "    ON SIZE ERROR CONTINUE END-ADD"],
+            ),
+            9 => self.all(
+                ind,
+                &[
+                    "COMPUTE W-N = I-N + I-Q",
+                    "    ON SIZE ERROR CONTINUE",
+                    "END-COMPUTE",
+                ],
+            ),
+            10 => self.b(ind, "MOVE IN-REC TO W-T"),
+            11 => self.all(ind, &["IF I-N > 100", "    DISPLAY \"BIG\"", "END-IF"]),
+            12 => self.b(ind, "DISPLAY \"T \" I-T \" \" I-KIND"),
+            13 => self.all(
+                ind,
+                &["IF I-KIND = \"D\"", "    DISPLAY \"KIND D\"", "END-IF"],
+            ),
+            14 => self.all(
+                ind,
+                &["IF I-N IS NUMERIC", "    DISPLAY \"NUMERIC\"", "END-IF"],
+            ),
+            15 => self.b(ind, "MOVE 1 TO CELL(I-Q)"),
+            16 => self.b(ind, "MOVE M-A TO W-N"),
+            17 => self.all(
+                ind,
+                &["ADD M-B TO W-N", "    ON SIZE ERROR CONTINUE END-ADD"],
+            ),
+            18 => self.b(ind, "DISPLAY \"B \" M-BODY"),
+            19 => self.b(ind, "MOVE M-BODY TO W-T"),
+            20 => self.b(ind, "DISPLAY \"A \" M-A"),
+            21 => self.all(ind, &["IF M-A > 100", "    DISPLAY \"A BIG\"", "END-IF"]),
+            22 => self.all(ind, &["IF I-Q IS ZERO", "    DISPLAY \"Q ZERO\"", "END-IF"]),
+            _ => self.all(ind, &["ADD 1 TO CNT", "    ON SIZE ERROR CONTINUE END-ADD"]),
+        }
+    }
+
+    /// One to three statements. `level` is 0 in the first paragraph, 1
+    /// and 2 in the performed ones; `looping` inside a PERFORM VARYING.
+    fn block(&mut self, ind: usize, depth: u32, level: u32, looping: bool) {
+        for _ in 0..1 + self.r.below(3) {
+            let pick = self.r.below(100);
+            if depth >= 3 || pick < 45 {
+                self.simple(ind);
+            } else if pick < 60 {
+                self.b(ind, "VALIDATE IN-REC");
+                // INVALID has to be there; half of them leave.
+                self.b(ind + 1, "INVALID");
+                self.block(ind + 2, depth + 1, level, looping);
+                if self.r.chance(50) {
+                    self.b(ind + 2, "GO TO P-END");
+                }
+                if self.r.chance(75) {
+                    self.b(ind + 1, "NOT INVALID");
+                    self.block(ind + 2, depth + 1, level, looping);
+                }
+                self.b(ind, "END-VALIDATE");
+            } else if pick < 73 {
+                let test = *self.r.pick(&[
+                    "IF M-KIND = \"N\"",
+                    "IF M-IS-NUM",
+                    "IF M-KIND NOT = \"T\"",
+                    "IF M-KIND = \"N\" AND M-A > 100",
+                    "IF M-A > 100 AND M-KIND = \"N\"",
+                    "IF M-KIND = \"T\" OR M-B = 900",
+                    "IF CNT < 5",
+                    "IF K = 1",
+                ]);
+                self.b(ind, test);
+                self.block(ind + 1, depth + 1, level, looping);
+                if self.r.chance(45) {
+                    self.b(ind, "ELSE");
+                    self.block(ind + 1, depth + 1, level, looping);
+                }
+                self.b(ind, "END-IF");
+            } else if pick < 81 {
+                if self.r.chance(60) {
+                    self.b(ind, "EVALUATE M-KIND");
+                    self.b(ind + 1, "WHEN \"N\"");
+                    self.block(ind + 2, depth + 1, level, looping);
+                    if self.r.chance(60) {
+                        self.b(ind + 1, "WHEN \"T\"");
+                        self.block(ind + 2, depth + 1, level, looping);
+                    }
+                } else {
+                    self.b(ind, "EVALUATE TRUE");
+                    self.b(ind + 1, "WHEN M-KIND = \"N\"");
+                    self.block(ind + 2, depth + 1, level, looping);
+                    if self.r.chance(60) {
+                        self.b(ind + 1, "WHEN CNT > 3");
+                        self.block(ind + 2, depth + 1, level, looping);
+                    }
+                }
+                if self.r.chance(60) {
+                    self.b(ind + 1, "WHEN OTHER");
+                    self.block(ind + 2, depth + 1, level, looping);
+                }
+                self.b(ind, "END-EVALUATE");
+            } else if pick < 91 && level < 2 {
+                let to = if level == 0 && self.r.chance(50) {
+                    1
+                } else {
+                    2
+                };
+                if self.r.chance(25) {
+                    self.b(ind, &format!("PERFORM P-SUB{} 2 TIMES", to));
+                } else {
+                    self.b(ind, &format!("PERFORM P-SUB{}", to));
+                }
+            } else if !looping && self.r.chance(50) {
+                self.all(
+                    ind,
+                    &["PERFORM VARYING K FROM 1 BY 1", "        UNTIL K > 2"],
+                );
+                self.block(ind + 1, depth + 1, level, true);
+                self.b(ind, "END-PERFORM");
+            } else {
+                self.b(ind, "PERFORM 2 TIMES");
+                self.block(ind + 1, depth + 1, level, looping);
+                self.b(ind, "END-PERFORM");
+            }
+        }
+    }
+}
+
+fn guarded_program(seed: u64) -> String {
+    let mut g = Guarded {
+        r: Rng::new(seed),
+        l: Vec::new(),
+    };
+    for t in [
+        "IDENTIFICATION DIVISION.",
+        "PROGRAM-ID. GUARDED IS NEO PROGRAM.",
+        "DATA DIVISION.",
+        "WORKING-STORAGE SECTION.",
+        "01  IN-REC UNTRUSTED.",
+        "    05  I-KIND PIC X.",
+        "    05  I-N PIC 9(3) RANGE 1 THRU 500.",
+        "    05  I-Q PIC 9(2).",
+        "    05  I-T PIC X(3).",
+        "01  MSG.",
+        "    05  M-KIND PIC X.",
+        "        88  M-IS-NUM VALUE \"N\".",
+        "    05  M-BODY PIC X(6).",
+        "    05  M-NUM REDEFINES M-BODY DISCRIMINATED BY M-KIND.",
+        "        10  M-A PIC 9(3).",
+        "        10  M-B PIC 9(3).",
+        "01  W-N PIC 9(4) VALUE 0.",
+        "01  W-T PIC X(9) VALUE SPACES.",
+        "01  K PIC 9 VALUE 1.",
+        "01  CNT PIC 9(2) VALUE 0.",
+        "01  TAB.",
+        "    05  CELL PIC 9 OCCURS 20 TIMES.",
+        "PROCEDURE DIVISION.",
+        "P-MAIN.",
+    ] {
+        g.l.push(format!("       {}", t));
+    }
+    // Most programs load both before anything else; the rest may read
+    // what was never set.
+    if g.r.chance(85) {
+        g.b(0, "MOVE \"D04207XYZ\" TO IN-REC");
+    }
+    if g.r.chance(85) {
+        g.b(0, "MOVE \"N123456\" TO MSG");
+    }
+    for _ in 0..1 + g.r.below(3) {
+        g.block(0, 0, 0, false);
+    }
+    g.b(0, "GO TO P-END.");
+    g.l.push("       P-SUB1.".into());
+    g.block(0, 1, 1, false);
+    g.b(0, "CONTINUE.");
+    g.l.push("       P-SUB2.".into());
+    g.block(0, 1, 2, false);
+    g.b(0, "CONTINUE.");
+    g.l.push("       P-END.".into());
+    g.b(0, "DISPLAY \"DONE \" W-N \" \" CNT \" \" W-T");
+    g.b(0, "STOP RUN.");
+    let mut out = String::new();
+    for line in g.l {
+        assert!(
+            line.len() <= 72,
+            "the generator wrote a line past column 72: {}",
+            line
+        );
+        out.push_str(&line);
+        out.push('\n');
+    }
+    out
+}
+
+/// NEO3 and NEO4 against a monitored run: every use of an item of an
+/// UNTRUSTED record that no VALIDATE had passed, and every read of a view
+/// outside a test of its discriminator, must have been reported. And a
+/// run that takes for a number what is not one must have been warned of.
+#[test]
+fn what_a_run_uses_unvalidated_or_untested_the_checks_have_reported() {
+    let s = strength();
+    let only: Option<u64> = std::env::var("COBNEO_STRESS_SEED")
+        .ok()
+        .and_then(|v| v.parse().ok());
+    let (mut unvalidated, mut untested, mut not_numbers, mut clean, mut compiled) =
+        (0u64, 0u64, 0u64, 0u64, 0u64);
+    let start = Instant::now();
+    let programs = s.programs / 2;
+    let dir = common::workdir("stress-guarded");
+    for k in 0..programs {
+        let seed = 12_000_000 + k;
+        if only.is_some_and(|o| o != seed) {
+            continue;
+        }
+        let src = guarded_program(seed);
+        let fail = |what: String| -> ! {
+            panic!("seed {}: {}\n---- the program ----\n{}", seed, what, src)
+        };
+        let built = match cobol_neo::build(&src, "guarded.cbl", Level::Warn) {
+            Ok(b) => b,
+            Err(d) => fail(format!("not translated: {:#?}", d)),
+        };
+        let run = cobol_neo::interp::run_limited(&built.lowered, &dir, 200_000);
+        // Digits that are not digits, taken as a number: COBOL does not
+        // say what happens then. One of the three checks that guard
+        // against it must have spoken at that line.
+        let mut stopped = false;
+        if let Some(e) = &run.error {
+            let line: Option<u32> = e
+                .strip_prefix("line ")
+                .and_then(|t| t.split(':').next())
+                .and_then(|n| n.parse().ok());
+            match line {
+                Some(l) if e.contains("does not hold a number") => {
+                    let warned = ["NEO3", "NEO4", "NEO5"]
+                        .iter()
+                        .any(|c| missed(&[l], &built.diags, c).is_empty());
+                    if !warned {
+                        fail(format!(
+                            "the run stopped ({}) and no check had said anything there",
+                            e
+                        ));
+                    }
+                    not_numbers += 1;
+                    stopped = true;
+                }
+                _ => fail(format!("the reference interpreter stopped: {}", e)),
+            }
+        }
+        unvalidated += run.trace.unvalidated.len() as u64;
+        untested += run.trace.undiscriminated.len() as u64;
+        for (seen, code, what) in [
+            (&run.trace.truncations, "NEO1", "digits were dropped"),
+            (
+                &run.trace.unvalidated,
+                "NEO3",
+                "an item no VALIDATE had passed was used",
+            ),
+            (
+                &run.trace.undiscriminated,
+                "NEO4",
+                "a view was read with its discriminator untested",
+            ),
+            (
+                &run.trace.uninitialised,
+                "NEO5",
+                "storage never set was read",
+            ),
+        ] {
+            let lost = missed(seen, &built.diags, code);
+            if !lost.is_empty() {
+                fail(format!(
+                    "{} on line(s) {:?} and {} said nothing there",
+                    what, lost, code
+                ));
+            }
+        }
+        // With GnuCOBOL too, where the run did nothing COBOL leaves open.
+        let quiet =
+            !stopped && run.trace.uninitialised.is_empty() && run.trace.unvalidated.is_empty();
+        clean += quiet as u64;
+        if quiet && (compiled < s.compiled / 2 || only.is_some()) {
+            let wd = common::workdir(&format!("stress-guarded-{}", k));
+            std::fs::write(wd.join("prog.source.cbl"), &src).unwrap();
+            let reference = common::Ran {
+                stdout: run.stdout.clone(),
+                code: run.code,
+                files: Default::default(),
+            };
+            let gnu = common::run_cobol(&built.output.cobol, &wd, &[]);
+            if reference != gnu {
+                common::assert_same(&format!("seed {}", seed), &reference, &gnu);
+            }
+            compiled += 1;
+        }
+    }
+    if only.is_some() {
+        return;
+    }
+    println!(
+        "stress ({}): {} generated programs with VALIDATE and discriminators in {:.1} s: {} uses of unvalidated items and \
+         {} reads of a view with its discriminator untested were seen, all reported; {} runs took for a number what was \
+         not one, all at a line a check had reported; {} runs did none of these; {} also agreed with GnuCOBOL",
+        s.name,
+        programs,
+        start.elapsed().as_secs_f64(),
+        unvalidated,
+        untested,
+        not_numbers,
+        clean,
+        compiled
+    );
+    assert!(
+        unvalidated > 0 && untested > 0 && clean > 0,
+        "the generator should reach every kind of run"
+    );
+}

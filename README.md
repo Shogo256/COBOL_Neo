@@ -153,8 +153,11 @@ Each finding gives its line, the reason, and a way to put it right.
    statements store into its own counter.
 3. **NEO3, unvalidated input.** An item of an `UNTRUSTED` record used as
    the source of a MOVE, in arithmetic, or as a subscript before
-   `VALIDATE` has passed it. Looking at it (a condition, DISPLAY) is
-   allowed. A new READ, or any store into the record, makes it unvalidated
+   `VALIDATE` has passed it. So is a numeric item in a comparison (a
+   relation, IS ZERO, a level-88 name, EVALUATE): the comparison takes its
+   digits for a number, and COBOL does not say what happens when they are
+   not digits. Looking at it is allowed: DISPLAY, IS NUMERIC, a comparison
+   of text. A new READ, or any store into the record, makes it unvalidated
    again. One way out is left open: `WRITE record FROM` the unvalidated
    record, whole, so that what is turned away can be kept.
 4. **NEO4, discriminated REDEFINES.** With
@@ -170,7 +173,12 @@ Each finding gives its line, the reason, and a way to put it right.
    of the file, or after an error, it has not. The record counts as read
    where the program has made sure: under NOT AT END, or where the FILE
    STATUS is known to be "00" (tested directly, by a condition name, by
-   EVALUATE, or because every other value has stopped the run).
+   EVALUATE, or because every other value has stopped the run); or where
+   a switch of the program's own says so: an item that the AT END of the
+   READ sets to a literal, tested since and found not to hold it, with
+   nothing stored into it in between, no other READ of the file, and no
+   error the FILE STATUS could tell of. VALIDATE reads the numeric items
+   it tests.
 6. **NEO6, unchecked FILE STATUS.** After OPEN, READ, WRITE, REWRITE or
    CLOSE, the status item not looked at before the next such statement
    sets it again or the program ends. A file with no FILE STATUS at all is
@@ -203,10 +211,12 @@ What they do not do, in 0.1:
   statements scattered over paragraphs, is reported though it may be
   sound. A loop that may run no times is not taken to have assigned
   anything.
-- NEO5 knows a READ found a record only through the FILE STATUS or NOT AT
-  END. A program that keeps its own end-of-file switch (set in AT END,
-  tested later) is reported where it uses the record, though it may be
-  sound; so is one whose file has a FILE STATUS that it never tests.
+- NEO5 knows a READ found a record through NOT AT END, the FILE STATUS, or
+  an end-of-file switch set to a literal in AT END. A switch kept some
+  other way (a counter, a value computed, an item of a table) is not
+  followed, and the record is reported where it is used, though the
+  program may be sound; so is one whose file has a FILE STATUS that it
+  never tests for an error.
 - NEO1 does not look at the item named by REMAINDER, and does not report
   alphanumeric data cut on the right.
 - NEO4 asks only that the discriminator is tested, not which value
@@ -221,7 +231,11 @@ What they do not do, in 0.1:
 ## The COBOL it reads
 
 Fixed format (columns 1 to 6 ignored, an indicator in 7, text in 8 to 72),
-the IBM Enterprise COBOL dialect.
+the IBM Enterprise COBOL dialect. Columns 73 and after are not read, as
+in any fixed-format COBOL; a line that has something there other than a
+sequence number (text running on from column 72, more than one word of
+eight characters, a period at its end, a quotation mark) gets a warning,
+since the statement on it was cut.
 
 - **Structure.** One program in a file. IDENTIFICATION DIVISION with
   PROGRAM-ID; ENVIRONMENT DIVISION with FILE-CONTROL; DATA DIVISION with
@@ -375,17 +389,17 @@ expansion to ICSF and PKCS #11 are planned for 0.2.
 ## Verification
 
 Measured on 2026-12-05, Linux x86-64, rustc 1.99.1, `cobc (GnuCOBOL) 3.2.0`
-with `-std=default`, cyclonedx-cli 0.30.0. `cargo test` runs 144 tests; all
+with `-std=default`, cyclonedx-cli 0.30.0. `cargo test` runs 152 tests; all
 pass.
 
 | Suite | Tests | What it shows |
 |---|---|---|
 | `src` (unit) | 16 | decimal arithmetic against i128, rounding modes, the lexer, the reserved words, the table of ICSF entry points |
-| `tests/checks.rs` | 80 | each of the eight checks finds what it should and is quiet on sound code; the three levels; 36 unsupported constructs refused with their line |
+| `tests/checks.rs` | 86 | each of the eight checks finds what it should and is quiet on sound code; the three levels; 36 unsupported constructs refused with their line |
 | `tests/differential.rs` | 16 | 15 written programs and the README example: the reference interpreter and the generated COBOL under GnuCOBOL display the same, leave the same files, exit the same |
 | `tests/generated.rs` | 6 | 104 generated programs, 3,600 arithmetic statements, compared the same way |
-| `tests/gnucobol_differences.rs` | 6 | the six differences listed below, as they stand, and that the first and the sixth do not reach a translated program |
-| `tests/stress.rs` | 4 | fuzzing, soundness against a monitored run (with and without files), and scale, at the weak strength (see below) |
+| `tests/gnucobol_differences.rs` | 7 | the six differences listed below, as they stand, and that the first and the sixth (in a comparison, and in a range of EVALUATE, of a level-88 name, of VALIDATE) do not reach a translated program |
+| `tests/stress.rs` | 5 | fuzzing, soundness against a monitored run (arithmetic and tables, files, VALIDATE and discriminators), and scale, at the weak strength (see below) |
 | `tests/systems.rs` | 3 | three whole programs written in COBOL Neo (see below) |
 | `tests/legacy.rs` | 3 | three older-style programs that trip the checks: translated at `warn`, refused at `strict`, and under GnuCOBOL the translation does what the original does |
 | `tests/cli.rs` | 10 | the commands, exit statuses, the source map line by line, the CBOM and its validation against the CycloneDX 1.6 schema, the note and the option for rounding under GnuCOBOL, the first example above |
@@ -422,13 +436,15 @@ default; `medium`; `strong`). All three were run on 2026-12-05 and pass.
 | Of those, also compiled and run by GnuCOBOL | 12 | 80 | 400 |
 | Generated programs that write a file and read it back, run with the monitor | 75 | 1,000 | 10,000 |
 | Of those, also compiled and run by GnuCOBOL | 6 | 40 | 200 |
+| Generated programs with an UNTRUSTED record, VALIDATE and a discriminated REDEFINES, run with the monitor | 75 | 1,000 | 10,000 |
+| Of those, also compiled and run by GnuCOBOL | 6 | 40 | 200 |
 | Lines of the long program | 3,138 | 31,327 | 153,462 |
 | Depth of nesting tried | 40 | 150 | 2,000 (refused at 200) |
 | Elements of the large tables | 10,000 | 250,000 | 1,000,000 |
 
 - **Fuzzing.** Every damaged source gets a translation or an error with
   a line; none makes COBOL Neo panic, and no translation makes the
-  reference interpreter panic. At strong: 49,018 translated, 350,982
+  reference interpreter panic. At strong: 48,992 translated, 351,008
   refused, 0 panics.
 - **Soundness.** The reference interpreter records what a run does:
   stores that drop digits, reads of storage never set, FILE STATUS left
@@ -442,13 +458,32 @@ default; `medium`; `strong`). All three were run on 2026-12-05 and pass.
   these runs did. It does not show they miss nothing: a run covers the
   paths it takes.
 - **Soundness with files.** The second kind of generated program writes
-  none to three records and reads them back in one of seven ways (a
+  none to three records and reads them back in one of ten ways (a
   loop on the status, AT END, READ INTO, GO TO, EVALUATE of the status,
-  reads with no test at all), then uses the record. Every read of a
+  reads with no test at all, and loops and tests on a switch of the
+  program's own, some of them made wrong on purpose: the switch put
+  back, another READ in between, no look for an error), then uses the
+  record. Every read of a
   record that no READ filled, and every FILE STATUS left unread, must
-  have been reported by NEO5 or NEO6. At strong, 8,092 such reads and
-  34,680 statuses left unread were seen in 10,000 programs, and every
+  have been reported by NEO5 or NEO6. At strong, 7,577 such reads and
+  31,773 statuses left unread were seen in 10,000 programs, and every
   one had been reported.
+- **Soundness of NEO3 and NEO4.** The third kind loads an UNTRUSTED
+  record and storage under a discriminator from literals, some of them
+  not valid, and reads both in and out of VALIDATE, IF, EVALUATE, loops
+  and performed paragraphs, with stores and GO TO in between. The
+  interpreter keeps, byte by byte, what a VALIDATE has passed and
+  nothing has stored into since, and which discriminators an IF or
+  EVALUATE now running tests. Every use of an item not passed, and every
+  read of a view with its discriminator untested, must have been
+  reported by NEO3 or NEO4; and where a run takes for a number what is
+  not one, NEO3, NEO4 or NEO5 must have spoken at that line. At strong,
+  12,192 such uses and 12,500 such reads were seen in 10,000 programs,
+  and 1,284 runs met digits that were not digits; every one had been
+  reported. Three holes made in the checks on purpose (a store that
+  leaves an item validated, an INVALID branch taken as validated, a
+  discriminator still tested after its IF) were each found by this test
+  within the first ten programs.
 - **Scale.** The long program is checked and translated in about 10
   seconds at strong (153,462 lines), and run in about 1.
 
@@ -458,8 +493,11 @@ does not happen (ON SIZE ERROR, a zero divisor) was taken to have given a
 value; a divisor that can be zero, and a loop counter too small for its
 loop, were not reported; a subscript known to be always outside its table
 got a finding but no check; a loop with nothing in it never reached the
-interpreter's limit; nesting had no limit; and the sixth difference from
-GnuCOBOL below.
+interpreter's limit; nesting had no limit; the sixth difference from
+GnuCOBOL below; a FILE STATUS left unread inside a loop was hidden by
+one left unread before the loop; a VALIDATE of a record never set was
+not reported as reading it; and a numeric item of an unvalidated record
+could be compared, and the run then took for a number what was not one.
 
 ### Three systems
 
@@ -531,7 +569,12 @@ branch. They have not been reported yet.
    literal that has more integer digits than the item: GnuCOBOL answers
    the wrong way round (for a `PIC 9(2)` item holding 6, `< -250` is
    true to it). Equality, packed items, and literals the item's digits
-   could hold are compared rightly.
+   could hold are compared rightly. The same comparison is made, unseen,
+   by a THRU range: `WHEN -250 THRU -1` of an EVALUATE and
+   `VALUE -250 THRU -1` of a level-88 name go wrong the same way, and so
+   would the `RANGE` that VALIDATE tests. COBOL Neo writes such an
+   EVALUATE as EVALUATE TRUE over the comparisons, and such a name as the
+   comparisons it stands for, and puts those right.
 
 Two things in the interpreter follow GnuCOBOL rather than any standard,
 and are part of what was compared: a quotient carries 38 more digits and

@@ -2455,3 +2455,51 @@ fn neo5_a_switch_is_believed_only_as_far_as_it_holds() {
 ";
     assert_eq!(lines("", other), [22]);
 }
+
+#[test]
+fn neo3_comparing_an_unvalidated_number_is_a_use() {
+    // A comparison takes the digits of a numeric item as a number; if
+    // they are not digits, what happens is not defined. Text is looked at.
+    let s = input(&[
+        "IF QTY > 100 DISPLAY \"BIG\" END-IF",
+        "IF QTY IS ZERO DISPLAY \"NONE\" END-IF",
+        "EVALUATE QTY WHEN 1 THRU 9 DISPLAY \"FEW\" END-EVALUATE",
+        "IF NAME = SPACES DISPLAY \"NO NAME\" END-IF",
+        "IF QTY IS NUMERIC DISPLAY \"NUMERIC\" END-IF",
+        "DISPLAY QTY NAME",
+    ]);
+    s.finds("NEO3", "IF QTY > 100");
+    s.finds("NEO3", "IF QTY IS ZERO");
+    s.finds("NEO3", "EVALUATE QTY");
+    let lines: Vec<u32> = s.findings("NEO3").iter().map(|d| d.line).collect();
+    for looked in ["IF NAME = SPACES", "IF QTY IS NUMERIC", "DISPLAY QTY NAME"] {
+        assert!(!lines.contains(&s.line_of(looked)), "{} is a look", looked);
+    }
+}
+
+#[test]
+fn neo5_validate_reads_the_numbers_it_tests() {
+    let s = src(
+        &[
+            "01  REC UNTRUSTED.",
+            "    05  QTY PIC 9(3) RANGE 1 THRU 500.",
+            "    05  NAME PIC X(10).",
+        ],
+        &[
+            "VALIDATE REC",
+            "    INVALID DISPLAY \"BAD\"",
+            "END-VALIDATE",
+            "MOVE \"042\" TO QTY",
+            "VALIDATE REC",
+            "    INVALID DISPLAY \"BAD AGAIN\"",
+            "END-VALIDATE",
+            "STOP RUN.",
+        ],
+    );
+    let lines: Vec<u32> = s.findings("NEO5").iter().map(|d| d.line).collect();
+    assert_eq!(
+        lines,
+        [s.line_of("VALIDATE REC")],
+        "the first VALIDATE only"
+    );
+}

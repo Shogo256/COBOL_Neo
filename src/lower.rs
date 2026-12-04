@@ -32,10 +32,10 @@ pub fn lower_with(p: &Program, a: &Analysis, keep_rounding: bool) -> Program {
     }
     out.paras = lowered;
     out.neo = false;
+    // UNTRUSTED and the discriminators stay on the items: the writer does
+    // not print them, and the interpreter's monitor goes by them.
     for it in out.items.iter_mut() {
-        it.untrusted = false;
         it.range = None;
-        it.discriminator = None;
     }
     out
 }
@@ -349,6 +349,7 @@ impl<'a> L<'a> {
         if !ranges.is_empty() {
             out.push(p.new_stmt(line, S::If(is("Y"), ranges, None)));
         }
+        out.push(p.new_stmt(line, S::Passed(target.item, flag)));
         let els = if not_invalid.is_empty() {
             None
         } else {

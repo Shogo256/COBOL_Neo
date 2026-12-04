@@ -849,6 +849,8 @@ impl<'a> E<'a> {
                 kind,
             ),
             S::Validate { .. } => unreachable!("VALIDATE is lowered before a program is written"),
+            // A mark for the interpreter's monitor: nothing to write.
+            S::Passed(..) => return,
         }
         if s.period {
             let last = self.lines.last_mut().expect("a line");

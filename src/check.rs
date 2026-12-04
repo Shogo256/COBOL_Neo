@@ -213,6 +213,9 @@ struct Iv {
 enum Use {
     /// The source of a MOVE, an operand of arithmetic, a subscript.
     Source,
+    /// An operand of a comparison: a use of a numeric item, whose digits
+    /// the comparison takes as a number, and a look at any other.
+    Compare,
     Other,
 }
 
@@ -280,8 +283,9 @@ pub fn check(p: &Program, level: Level) -> Analysis {
 }
 
 #[allow(clippy::needless_range_loop)]
-pub fn check_with(p: &Program, options: &Options) -> Analysis {
-    let level = options.level;
+/// For each item, the discriminator of the storage it is a view of (if it
+/// is one), and whether the item is itself a discriminator.
+pub fn view_discs(p: &Program) -> (Vec<Option<ItemId>>, Vec<bool>) {
     let n = p.items.len();
     let mut view_disc = vec![None; n];
     let mut is_disc = vec![false; n];
@@ -304,6 +308,13 @@ pub fn check_with(p: &Program, options: &Options) -> Analysis {
             is_disc[d] = true;
         }
     }
+    (view_disc, is_disc)
+}
+
+pub fn check_with(p: &Program, options: &Options) -> Analysis {
+    let level = options.level;
+    let n = p.items.len();
+    let (view_disc, is_disc) = view_discs(p);
     let mut c = C {
         p,
         sev: level.finding(p.neo),
@@ -1239,7 +1250,8 @@ impl<'a> C<'a> {
         }
         // 3: an UNTRUSTED record, not yet through VALIDATE.
         let root = self.p.root(r.item);
-        if how == Use::Source && self.p.items[root].untrusted && !st.validated.get(r.item) {
+        let used = how == Use::Source || (how == Use::Compare && self.p.items[r.item].is_num());
+        if used && self.p.items[root].untrusted && !st.validated.get(r.item) {
             let rn = self.name(root).to_string();
             self.report(
                 3,
@@ -1282,11 +1294,12 @@ impl<'a> C<'a> {
     fn eval_cond(&mut self, c: &Cond, st: &State, sid: usize, guardable: bool) {
         match c {
             Cond::Rel(l, _, r) => {
-                self.read_expr(l, st, sid, guardable, Use::Other);
-                self.read_expr(r, st, sid, guardable, Use::Other);
+                self.read_expr(l, st, sid, guardable, Use::Compare);
+                self.read_expr(r, st, sid, guardable, Use::Compare);
             }
-            Cond::Numeric(r, _) | Cond::Name(_, r) => self.read(r, st, sid, guardable, Use::Other),
-            Cond::Sign(e, _, _) => self.read_expr(e, st, sid, guardable, Use::Other),
+            Cond::Numeric(r, _) => self.read(r, st, sid, guardable, Use::Other),
+            Cond::Name(_, r) => self.read(r, st, sid, guardable, Use::Compare),
+            Cond::Sign(e, _, _) => self.read_expr(e, st, sid, guardable, Use::Compare),
             Cond::Not(c) | Cond::Paren(c) => self.eval_cond(c, st, sid, guardable),
             Cond::And(a, b) | Cond::Or(a, b) => {
                 self.eval_cond(a, st, sid, guardable);
@@ -2539,7 +2552,7 @@ impl<'a> C<'a> {
             } => {
                 let mut inner = st.clone();
                 if let EvalSubject::Expr(e) = subject {
-                    self.read_expr(e, &st, sid, true, Use::Other);
+                    self.read_expr(e, &st, sid, true, Use::Compare);
                     let mut refs = Vec::new();
                     expr_refs(e, &mut refs);
                     for r in refs {
@@ -2559,9 +2572,9 @@ impl<'a> C<'a> {
                                 self.add_discs(&mut inner, c);
                             }
                             WhenItem::Value(_, lo, hi) => {
-                                self.read_expr(lo, &inner, sid, false, Use::Other);
+                                self.read_expr(lo, &inner, sid, false, Use::Compare);
                                 if let Some(hi) = hi {
-                                    self.read_expr(hi, &inner, sid, false, Use::Other);
+                                    self.read_expr(hi, &inner, sid, false, Use::Compare);
                                 }
                             }
                             WhenItem::Any => {}
@@ -2783,6 +2796,8 @@ impl<'a> C<'a> {
                 st.dead = true;
                 st
             }
+            // Written by the translation only; a program being checked has none.
+            S::Passed(..) => st,
             S::SetTrue(list) => {
                 for (_, r) in list {
                     self.store(r, &mut st, sid);
@@ -2803,6 +2818,20 @@ impl<'a> C<'a> {
                 invalid,
                 not_invalid,
             } => {
+                // VALIDATE reads the numeric items it tests.
+                for f in self.p.validate_set(target.item) {
+                    let it = &self.p.items[f];
+                    if it.is_num() && !it.is_filler() {
+                        let r = Ref {
+                            item: f,
+                            text: it.name.clone(),
+                            quals: Vec::new(),
+                            subs: Vec::new(),
+                            line: s.line,
+                        };
+                        self.read(&r, &st, sid, false, Use::Other);
+                    }
+                }
                 let bad = self.walk_block(invalid, st.clone());
                 let mut ok = st.clone();
                 for id in self.p.validate_set(target.item) {
