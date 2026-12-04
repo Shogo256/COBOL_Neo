@@ -7,6 +7,7 @@ description = "COBOL Neo: a superset of COBOL that checks what COBOL lets throug
 license = "AGPL-3.0-only"
 authors = ["Shogo Toda (Ackermann Computing)"]
 readme = "README.md"
+repository = "https://github.com/Shogo256/COBOL_Neo"
 
 [lib]
 name = "cobol_neo"
