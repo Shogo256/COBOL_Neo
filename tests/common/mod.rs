@@ -63,7 +63,8 @@ fn files_in(dir: &Path) -> BTreeMap<String, Vec<u8>> {
     for e in std::fs::read_dir(dir).expect("read the scratch directory") {
         let e = e.expect("a directory entry");
         let name = e.file_name().to_string_lossy().into_owned();
-        if name == "prog" || name == "prog.cob" {
+        // The program itself, and what the tests keep beside it.
+        if name.starts_with("prog") {
             continue;
         }
         out.insert(name, std::fs::read(e.path()).expect("read a file"));
@@ -95,10 +96,44 @@ pub fn run_cobol(cobol: &str, dir: &Path, inputs: &[(&str, &[u8])]) -> Ran {
         String::from_utf8_lossy(&out.stderr),
         cobol
     );
-    let run = Command::new(dir.join("prog"))
+    // A compiled program that does not end is stopped, not waited for:
+    // its output goes to a file, and it gets a minute.
+    let out_path = dir.join("prog.out");
+    let out_file = std::fs::File::create(&out_path).expect("create a file for the output");
+    let mut child = Command::new(dir.join("prog"))
         .current_dir(dir)
-        .output()
+        .stdout(out_file)
+        .stderr(std::process::Stdio::null())
+        .spawn()
         .expect("run the compiled program");
+    let started = std::time::Instant::now();
+    let status = loop {
+        if let Some(st) = child.try_wait().expect("wait for the compiled program") {
+            break st;
+        }
+        // Nor is it let fill the disk: 64 MB of output is enough to tell.
+        let written = std::fs::metadata(&out_path).map(|m| m.len()).unwrap_or(0);
+        if written > 64 * 1024 * 1024 {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = std::fs::remove_file(&out_path);
+            panic!("the compiled program wrote more than 64 MB; it was stopped\n---- the COBOL ----\n{}", cobol);
+        }
+        if started.elapsed().as_secs() > 60 {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = std::fs::remove_file(&out_path);
+            panic!("the compiled program did not end within a minute; it was stopped\n---- the COBOL ----\n{}", cobol);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    };
+    let stdout = std::fs::read(&out_path).expect("read the output");
+    std::fs::remove_file(&out_path).expect("remove the output file");
+    struct Done {
+        stdout: Vec<u8>,
+        status: std::process::ExitStatus,
+    }
+    let run = Done { stdout, status };
     Ran {
         stdout: run.stdout,
         code: run.status.code().unwrap_or(-1),

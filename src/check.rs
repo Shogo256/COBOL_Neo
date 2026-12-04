@@ -172,7 +172,7 @@ enum Body<'a> {
 struct C<'a> {
     p: &'a Program,
     sev: Sev,
-    keep_gnucobol_rounding: bool,
+    keep_gnucobol: bool,
     diags: Vec<Diag>,
     guards: HashMap<usize, Vec<Guard>>,
     /// For each item, the discriminator that guards reading it.
@@ -255,7 +255,7 @@ pub fn check_with(p: &Program, options: &Options) -> Analysis {
     let mut c = C {
         p,
         sev: level.finding(p.neo),
-        keep_gnucobol_rounding: options.keep_gnucobol_rounding,
+        keep_gnucobol: options.keep_gnucobol,
         diags: Vec::new(),
         guards: HashMap::new(),
         view_disc,
@@ -405,10 +405,115 @@ impl<'a> C<'a> {
         for para in &p.paras {
             self.syntactic_block(&para.stmts);
         }
+        self.recursion();
+    }
+
+    fn miscompares(&mut self, c: &Cond, line: Line) {
+        match c {
+            Cond::Rel(l, op, r) => {
+                if let Some(Cond::Rel(_, new_op, bound)) = miscompared(self.p, l, *op, r) {
+                    let mut was = Vec::new();
+                    crate::emit::cond_words(c, &mut was);
+                    let mut now = Vec::new();
+                    crate::emit::cond_words(&Cond::Rel(l.clone(), new_op, bound), &mut now);
+                    let what = format!(
+                        "GnuCOBOL 3.2 gets {} wrong: the literal has more integer digits than the item, and it answers the opposite",
+                        was.join(" ")
+                    );
+                    let (msg, fix) = if self.keep_gnucobol {
+                        (
+                            format!("{}. The comparison is left as written (--keep-gnucobol-behaviour), so compiled by GnuCOBOL 3.2 it will go the wrong way", what),
+                            "compare with a value the item can hold".to_string(),
+                        )
+                    } else {
+                        (
+                            format!("{}. COBOL Neo writes a comparison that says the same and that GnuCOBOL gets right, so the translation takes the branch COBOL says, where the original compiled by GnuCOBOL 3.2 takes the other", what),
+                            "to have the comparison written as it stands, use --keep-gnucobol-behaviour".to_string(),
+                        )
+                    };
+                    let _ = now;
+                    let d = Diag {
+                        line,
+                        sev: Sev::Note,
+                        code: GNUCOBOL,
+                        msg,
+                        fix,
+                    };
+                    if !self.diags.contains(&d) {
+                        self.diags.push(d);
+                    }
+                }
+            }
+            Cond::Not(c) | Cond::Paren(c) => self.miscompares(c, line),
+            Cond::And(a, b) | Cond::Or(a, b) => {
+                self.miscompares(a, line);
+                self.miscompares(b, line);
+            }
+            _ => {}
+        }
+    }
+
+    /// A PERFORM that leads back to a paragraph already being performed.
+    /// COBOL does not say what that does; compilers differ.
+    fn recursion(&mut self) {
+        let p = self.p;
+        let n = p.paras.len();
+        // For each paragraph, the paragraphs its statements perform.
+        let mut calls: Vec<Vec<(usize, usize, Line)>> = vec![Vec::new(); n];
+        fn collect(stmts: &[Stmt], out: &mut Vec<(usize, usize, Line)>) {
+            for s in stmts {
+                if let S::PerformPara(a, z, _) = &s.kind {
+                    out.push((*a, z.unwrap_or(*a), s.line));
+                }
+                for b in blocks(&s.kind) {
+                    collect(b, out);
+                }
+            }
+        }
+        for (q, para) in p.paras.iter().enumerate() {
+            collect(&para.stmts, &mut calls[q]);
+        }
+        for q in 0..n {
+            for &(a, z, line) in &calls[q] {
+                // Can performing a..=z come to perform q's own statements?
+                let mut seen = vec![false; n];
+                let mut stack: Vec<usize> = (a..=z).collect();
+                let mut back = false;
+                while let Some(x) = stack.pop() {
+                    if x == q {
+                        back = true;
+                        break;
+                    }
+                    if std::mem::replace(&mut seen[x], true) {
+                        continue;
+                    }
+                    for &(a2, z2, _) in &calls[x] {
+                        stack.extend(a2..=z2);
+                    }
+                }
+                if back {
+                    let (from, to) = (p.paras[q].name.clone(), p.paras[a].name.clone());
+                    let from = if from.is_empty() {
+                        "the first statements of the program".to_string()
+                    } else {
+                        from
+                    };
+                    self.report(
+                        2,
+                        line,
+                        format!("PERFORM {} leads back into {}, which is still being performed: COBOL does not define a PERFORM that performs itself", to, from),
+                        "make the repetition a loop (PERFORM ... UNTIL), not a PERFORM of the paragraph from inside itself".to_string(),
+                    );
+                }
+            }
+        }
     }
 
     fn syntactic_block(&mut self, stmts: &[Stmt]) {
         for s in stmts {
+            for c in conds_of(&s.kind) {
+                self.miscompares(c, s.line);
+            }
             match &s.kind {
                 S::GoTo(t) => {
                     let n = self.p.paras[*t].name.clone();
@@ -446,15 +551,15 @@ impl<'a> C<'a> {
                         verb,
                         names.join(", ")
                     );
-                    let (msg, fix) = if self.keep_gnucobol_rounding {
+                    let (msg, fix) = if self.keep_gnucobol {
                         (
-                            format!("{}. The statement is left as written (--keep-gnucobol-rounding), so compiled by GnuCOBOL 3.2 it will not round", what),
+                            format!("{}. The statement is left as written (--keep-gnucobol-behaviour), so compiled by GnuCOBOL 3.2 it will not round", what),
                             "write ROUNDED MODE IS NEAREST-AWAY-FROM-ZERO, or use COMPUTE ... ROUNDED, to have it rounded".to_string(),
                         )
                     } else {
                         (
                             format!("{}. COBOL Neo writes it with ROUNDED MODE IS NEAREST-AWAY-FROM-ZERO, which is what ROUNDED means, so the translation rounds where the original compiled by GnuCOBOL 3.2 does not", what),
-                            "to have the statement written as it stands, use --keep-gnucobol-rounding".to_string(),
+                            "to have the statement written as it stands, use --keep-gnucobol-behaviour".to_string(),
                         )
                     };
                     let d = Diag {
@@ -487,17 +592,49 @@ impl<'a> C<'a> {
 
     // ---- ranges ----
 
+    /// What a numeric item can hold, counted in units of its last digit:
+    /// PIC 9V99 runs from 0 to 999 hundredths. Ranges are kept in these
+    /// units throughout.
     fn default_range(&self, id: ItemId) -> Option<(i64, i64)> {
         match self.p.items[id].kind {
-            Kind::Num {
-                digits,
-                scale: 0,
-                signed,
-            } => {
+            Kind::Num { digits, signed, .. } => {
                 let hi = 10i64.pow(digits) - 1;
                 Some((if signed { -hi } else { 0 }, hi))
             }
             _ => None,
+        }
+    }
+
+    /// The same for an item with no fraction, where a unit is one.
+    fn whole_range(&self, id: ItemId) -> Option<(i64, i64)> {
+        match self.p.items[id].kind {
+            Kind::Num { scale: 0, .. } => self.default_range(id),
+            _ => None,
+        }
+    }
+
+    fn scale_of(&self, id: ItemId) -> u32 {
+        match self.p.items[id].kind {
+            Kind::Num { scale, .. } => scale,
+            _ => 0,
+        }
+    }
+
+    /// A relation between an item and a constant, in the item's units.
+    fn apply_dec(&self, st: &mut State, var: ItemId, op: RelOp, c: &Dec) {
+        // The largest count of units not above the constant, and whether
+        // the constant is a whole count.
+        let (floor, cut) = c.to_scale(self.scale_of(var), crate::num::Round::TowardLesser);
+        let floor = match floor.to_i64() {
+            Some(f) => f,
+            None => return,
+        };
+        match (op, cut) {
+            (RelOp::Eq, true) => st.dead = true,
+            (RelOp::Ne, true) => {}
+            (RelOp::Lt, true) | (RelOp::Le, _) => self.apply(st, var, RelOp::Le, floor),
+            (RelOp::Ge, true) | (RelOp::Gt, _) => self.apply(st, var, RelOp::Gt, floor),
+            (op, false) => self.apply(st, var, op, floor),
         }
     }
 
@@ -565,9 +702,9 @@ impl<'a> C<'a> {
             }
             Cond::Rel(l, op, r) => {
                 let op = if truth { *op } else { op.negate() };
-                if let (Some(v), Some(k)) = (self.simple_var(l), const_int(r)) {
-                    self.apply(st, v, op, k);
-                } else if let (Some(k), Some(v)) = (const_int(l), self.simple_var(r)) {
+                if let (Some(v), Some(k)) = (self.simple_var(l), const_dec(r)) {
+                    self.apply_dec(st, v, op, &k);
+                } else if let (Some(k), Some(v)) = (const_dec(l), self.simple_var(r)) {
                     let flipped = match op {
                         RelOp::Lt => RelOp::Gt,
                         RelOp::Le => RelOp::Ge,
@@ -575,7 +712,19 @@ impl<'a> C<'a> {
                         RelOp::Ge => RelOp::Le,
                         o => o,
                     };
-                    self.apply(st, v, flipped, k);
+                    self.apply_dec(st, v, flipped, &k);
+                }
+            }
+            // IS [NOT] POSITIVE / NEGATIVE / ZERO is a relation with zero.
+            Cond::Sign(e, kind, not) => {
+                if let Some(v) = self.simple_var(e) {
+                    let op = match kind {
+                        SignKind::Positive => RelOp::Gt,
+                        SignKind::Negative => RelOp::Lt,
+                        SignKind::Zero => RelOp::Eq,
+                    };
+                    let op = if truth != *not { op } else { op.negate() };
+                    self.apply(st, v, op, 0);
                 }
             }
             _ => {}
@@ -657,6 +806,20 @@ impl<'a> C<'a> {
                             format!("subscript {} is always outside {} (OCCURS {}): here it is {} to {}", shown, tname, n, lo, hi),
                             format!("keep {} within 1 to {}", shown, n),
                         );
+                        // Reported, and stopped as well: at warn the program
+                        // is translated, and must not run past its table.
+                        if guardable {
+                            let g = Guard {
+                                var: (**v).clone(),
+                                off: *off,
+                                max: n as u32,
+                                table: tname.clone(),
+                            };
+                            let list = self.guards.entry(sid).or_default();
+                            if !list.contains(&g) {
+                                list.push(g);
+                            }
+                        }
                     } else if guardable {
                         let g = Guard {
                             var: (**v).clone(),
@@ -895,7 +1058,7 @@ impl<'a> C<'a> {
             } => (var, from, by, until, *test_after),
             _ => return None,
         };
-        if test_after || !var.subs.is_empty() || self.default_range(var.item).is_none() {
+        if test_after || !var.subs.is_empty() || self.whole_range(var.item).is_none() {
             return None;
         }
         let stmts = self.body_stmts(body)?;
@@ -1095,12 +1258,18 @@ impl<'a> C<'a> {
                     scale,
                     signed,
                 } => {
-                    if scale == 0 && r.subs.is_empty() {
+                    if r.subs.is_empty() {
                         if let Some((lo, hi)) = self.range(st, r.item) {
                             return Some(Iv {
-                                lo: Dec::from_i64(lo),
-                                hi: Dec::from_i64(hi),
-                                scale: 0,
+                                lo: Dec {
+                                    v: BigInt::from_i64(lo),
+                                    scale,
+                                },
+                                hi: Dec {
+                                    v: BigInt::from_i64(hi),
+                                    scale,
+                                },
+                                scale,
                                 inexact: false,
                             });
                         }
@@ -1146,10 +1315,11 @@ impl<'a> C<'a> {
     /// `iv` is stored into it whole: none if anything could be cut off.
     fn kept_range(&self, iv: Option<&Iv>, t: &Ref) -> Option<(i64, i64)> {
         let (iv, (lo, hi)) = (iv?, self.default_range(t.item)?);
-        if iv.scale != 0 || iv.inexact || !t.subs.is_empty() {
+        let scale = self.scale_of(t.item);
+        if iv.scale > scale || iv.inexact || !t.subs.is_empty() {
             return None;
         }
-        let whole = |d: &Dec| d.to_scale(0, crate::num::Round::Truncation).0.to_i64();
+        let whole = |d: &Dec| d.to_scale(scale, crate::num::Round::Truncation).0.to_i64();
         match (whole(&iv.lo), whole(&iv.hi)) {
             (Some(a), Some(b)) if a >= lo && b <= hi => Some((a, b)),
             _ => None,
@@ -1523,13 +1693,27 @@ impl<'a> C<'a> {
                     !(*a..=*z).any(|q| self.assigns(&self.p.paras[q].stmts, var.item, &mut vec![q]))
                 }
             };
+            let stored = match body {
+                Body::Inline(b) => self.assigns_how(b, var.item, &mut Vec::new(), false),
+                Body::Paras(a, z) => (*a..=*z).any(|q| {
+                    self.assigns_how(&self.p.paras[q].stmts, var.item, &mut vec![q], false)
+                }),
+            };
+            if stored {
+                self.report(
+                    2,
+                    s.line,
+                    format!("the statements this PERFORM VARYING repeats store into its own counter, {}: where the loop is, and whether it ends, no longer shows in its heading", var.text),
+                    format!("leave {} to the PERFORM, and use another item for what the statements store", var.text),
+                );
+            }
             if let (Some(a), Some(b), true, true) = (
                 operand_int(from),
                 operand_int(by),
                 kept,
                 var.subs.is_empty(),
             ) {
-                if b != 0 && self.default_range(var.item).is_some() {
+                if b != 0 && self.whole_range(var.item).is_some() {
                     bound = Some((var.item, a, b > 0));
                 }
             }
@@ -1545,7 +1729,7 @@ impl<'a> C<'a> {
                     if let (Some(a), true, Some((lo, hi))) = (
                         operand_int(from),
                         var.subs.is_empty(),
-                        self.default_range(var.item),
+                        self.whole_range(var.item),
                     ) {
                         if lo <= a && a <= hi {
                             first.ranges.insert(var.item, (a, a));
@@ -1586,7 +1770,31 @@ impl<'a> C<'a> {
             }
             let mut out = self.run_body(body, body_in);
             if !out.dead {
-                if let PerfCtl::Varying { var, .. } = ctl {
+                if let PerfCtl::Varying { var, by, .. } = ctl {
+                    // The step can carry the counter past what it holds: a
+                    // PIC 9 counter never gets beyond 9, and the loop that
+                    // waits for it to never ends.
+                    let stepped = match (
+                        self.operand_iv(&Operand::Ref(var.clone()), &out),
+                        self.operand_iv(by, &out),
+                    ) {
+                        (Some(v), Some(b)) => Some(combine(&v, '+', &b)),
+                        _ => None,
+                    };
+                    if let Some(iv) = stepped {
+                        self.check_store(
+                            &iv,
+                            var,
+                            s.line,
+                            false,
+                            false,
+                            None,
+                            &format!(
+                                "the counter of PERFORM VARYING {}, after its BY step,",
+                                var.text
+                            ),
+                        );
+                    }
                     self.store_item(var.item, false, &mut out);
                 }
                 if let (Some(c), true) = (cond, test_after) {
@@ -1628,6 +1836,17 @@ impl<'a> C<'a> {
 
     /// True when the statements can store into the item.
     fn assigns(&self, stmts: &[Stmt], item: ItemId, seen: &mut Vec<usize>) -> bool {
+        self.assigns_how(stmts, item, seen, true)
+    }
+
+    /// `leaving`: whether a GO TO, after which anything may run, counts.
+    fn assigns_how(
+        &self,
+        stmts: &[Stmt],
+        item: ItemId,
+        seen: &mut Vec<usize>,
+        leaving: bool,
+    ) -> bool {
         let span = self.p.span(item);
         let hits = |r: &Ref| overlap(self.p.span(r.item), span);
         for s in stmts {
@@ -1668,7 +1887,7 @@ impl<'a> C<'a> {
                 S::SetTrue(l) => l.iter().any(|(_, r)| hits(r)),
                 S::PerformInline(_, PerfCtl::Varying { var, .. })
                 | S::PerformPara(_, _, PerfCtl::Varying { var, .. }) => hits(var),
-                S::GoTo(_) => true,
+                S::GoTo(_) => leaving,
                 _ => false,
             };
             if direct {
@@ -1678,7 +1897,7 @@ impl<'a> C<'a> {
                 for q in *a..=z.unwrap_or(*a) {
                     if !seen.contains(&q) {
                         seen.push(q);
-                        if self.assigns(&self.p.paras[q].stmts, item, seen) {
+                        if self.assigns_how(&self.p.paras[q].stmts, item, seen, leaving) {
                             return true;
                         }
                     }
@@ -1686,12 +1905,62 @@ impl<'a> C<'a> {
             }
             if blocks(&s.kind)
                 .into_iter()
-                .any(|b| self.assigns(b, item, seen))
+                .any(|b| self.assigns_how(b, item, seen, leaving))
             {
                 return true;
             }
         }
         false
+    }
+
+    /// After the stores of an arithmetic statement. Where the statement can
+    /// meet a size error (a result too large with ON SIZE ERROR, a divisor
+    /// of zero, a value ROUNDED MODE IS PROHIBITED refuses) the receivers
+    /// are left as they were: on that path nothing was stored.
+    fn after_stores(
+        &mut self,
+        before: (Bits, BTreeSet<Elem>),
+        may_fail: bool,
+        st: State,
+        on_error: &Option<Vec<Stmt>>,
+        not_error: &Option<Vec<Stmt>>,
+    ) -> State {
+        let stored = self.branch(not_error, &st);
+        if !may_fail {
+            return stored;
+        }
+        let mut failed = st;
+        failed.assigned = before.0;
+        failed.elems = before.1;
+        let failed = self.branch(on_error, &failed);
+        join(&failed, &stored)
+    }
+
+    fn divides_by_zero(&self, e: &Expr, st: &State) -> bool {
+        match e {
+            Expr::Op(_) => false,
+            Expr::Neg(e) | Expr::Paren(e) => self.divides_by_zero(e, st),
+            Expr::Bin(a, op, b) => {
+                let here = *op == '/'
+                    && match self.expr_iv(b, st) {
+                        Some(d) => {
+                            d.lo.is_zero() || d.hi.is_zero() || d.lo.is_neg() != d.hi.is_neg()
+                        }
+                        None => true,
+                    };
+                here || self.divides_by_zero(a, st) || self.divides_by_zero(b, st)
+            }
+        }
+    }
+
+    fn zero_divisor(&mut self, line: Line, receivers: &[String]) {
+        let names = receivers.join(", ");
+        self.report(
+            1,
+            line,
+            format!("the divisor can be zero, and there is no ON SIZE ERROR: the statement then stores nothing, and {} keeps what it held, without notice", names),
+            "add ON SIZE ERROR, or test the divisor first (IF ... NOT = 0) so that it is known not to be zero here".to_string(),
+        );
     }
 
     fn branch(&mut self, b: &Option<Vec<Stmt>>, st: &State) -> State {
@@ -1733,6 +2002,17 @@ impl<'a> C<'a> {
             } => {
                 self.read_expr(expr, &st, sid, true, Use::Source);
                 let iv = self.expr_iv(expr, &st);
+                let zero = self.divides_by_zero(expr, &st);
+                let names: Vec<String> = targets.iter().map(|t| t.r.text.clone()).collect();
+                if zero && on_error.is_none() {
+                    self.zero_divisor(s.line, &names);
+                }
+                let may_fail = zero
+                    || on_error.is_some()
+                    || targets
+                        .iter()
+                        .any(|t| t.rounded == Some(crate::num::Round::Prohibited));
+                let before = (st.assigned.clone(), st.elems.clone());
                 for t in targets {
                     if let Some(iv) = &iv {
                         self.check_store(
@@ -1747,13 +2027,11 @@ impl<'a> C<'a> {
                     }
                     let keep = self.kept_range(iv.as_ref(), &t.r);
                     self.store(&t.r, &mut st, sid);
-                    if let (Some(r), None) = (keep, on_error) {
+                    if let (Some(r), false) = (keep, may_fail) {
                         st.ranges.insert(t.r.item, r);
                     }
                 }
-                let a = self.branch(on_error, &st);
-                let b = self.branch(not_error, &st);
-                join(&a, &b)
+                self.after_stores(before, may_fail, st, on_error, not_error)
             }
             S::Arith(a) => {
                 for o in &a.ops {
@@ -1778,6 +2056,31 @@ impl<'a> C<'a> {
                     Verb::Multiply => "the product",
                     Verb::Divide => "the quotient",
                 };
+                // The divisor of a DIVIDE: what comes before INTO, or after BY.
+                let divisor = match (a.verb, a.by) {
+                    (Verb::Divide, true) => Some(second.clone()),
+                    (Verb::Divide, false) => Some(sum.clone()),
+                    _ => None,
+                };
+                let zero = match &divisor {
+                    Some(Some(d)) => {
+                        !d.lo.is_zero() && d.lo.is_neg() != d.hi.is_neg()
+                            || d.lo.is_zero()
+                            || d.hi.is_zero()
+                    }
+                    Some(None) => true,
+                    None => false,
+                };
+                if zero && a.on_error.is_none() {
+                    let names: Vec<String> = a.targets.iter().map(|t| t.r.text.clone()).collect();
+                    self.zero_divisor(s.line, &names);
+                }
+                let may_fail = zero
+                    || a.on_error.is_some()
+                    || a.targets
+                        .iter()
+                        .any(|t| t.rounded == Some(crate::num::Round::Prohibited));
+                let before = (st.assigned.clone(), st.elems.clone());
                 let mut kept: Vec<Option<(i64, i64)>> = Vec::new();
                 for t in &a.targets {
                     let other = if a.giving {
@@ -1811,10 +2114,10 @@ impl<'a> C<'a> {
                             verb,
                         );
                     }
-                    kept.push(if a.on_error.is_none() {
-                        self.kept_range(iv.as_ref(), &t.r)
-                    } else {
+                    kept.push(if may_fail {
                         None
+                    } else {
+                        self.kept_range(iv.as_ref(), &t.r)
                     });
                 }
                 for (t, keep) in a.targets.iter().zip(kept) {
@@ -1828,9 +2131,7 @@ impl<'a> C<'a> {
                 if let Some(r) = &a.remainder {
                     self.store(r, &mut st, sid);
                 }
-                let x = self.branch(&a.on_error, &st);
-                let y = self.branch(&a.not_error, &st);
-                join(&x, &y)
+                self.after_stores(before, may_fail, st, &a.on_error, &a.not_error)
             }
             S::If(c, then, els) => {
                 self.mark_tested(&mut st, c);
@@ -2022,12 +2323,15 @@ impl<'a> C<'a> {
                     if let (Some((lo, hi)), Some(_)) =
                         (&self.p.items[id].range, self.default_range(id))
                     {
-                        let whole = |d: &Dec| d.to_scale(0, crate::num::Round::Truncation);
-                        let ((a, cut), (b, _)) = (whole(&lo.val), whole(&hi.val));
+                        // In the item's units: the low bound rounded up, the
+                        // high bound down.
+                        let scale = self.scale_of(id);
+                        let (a, _) = lo.val.to_scale(scale, crate::num::Round::TowardGreater);
+                        let (b, _) = hi.val.to_scale(scale, crate::num::Round::TowardLesser);
                         if let (Some(a), Some(b)) = (a.to_i64(), b.to_i64()) {
-                            // A low bound with a fraction rounds up.
-                            ok.ranges
-                                .insert(id, (if cut && !lo.val.is_neg() { a + 1 } else { a }, b));
+                            if a <= b {
+                                ok.ranges.insert(id, (a, b));
+                            }
                         }
                     }
                 }
@@ -2035,6 +2339,93 @@ impl<'a> C<'a> {
                 join(&bad, &ok)
             }
         }
+    }
+}
+
+/// A relation GnuCOBOL 3.2 decides wrongly, and the relation that says the
+/// same and that it decides rightly.
+///
+/// The case: a zoned (DISPLAY) item compared, by <, <=, > or >=, with a
+/// negative literal that has more integer digits than the item. No value
+/// of the item is that far below zero, so the answer is the same for all
+/// of them, and GnuCOBOL gives the opposite one. Compared instead with the
+/// lowest value the item's digits allow (-99 for two digits), by < in
+/// place of < and <=, and >= in place of > and >=, the answer is the same
+/// and GnuCOBOL gets it right.
+pub fn miscompared(p: &Program, l: &Expr, op: RelOp, r: &Expr) -> Option<Cond> {
+    fn item<'e>(p: &Program, e: &'e Expr) -> Option<(&'e Ref, u32)> {
+        match e {
+            Expr::Paren(e) => item(p, e),
+            Expr::Op(Operand::Ref(r)) => match p.items[r.item].kind {
+                Kind::Num { digits, scale, .. }
+                    if p.items[r.item].usage == Usage::Display && digits > scale =>
+                {
+                    Some((r, digits - scale))
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+    // A literal, with a minus sign in front or not: -250 is read as the
+    // negation of 250.
+    fn literal(e: &Expr) -> Option<Dec> {
+        const_dec(e)
+    }
+    let ((it, int_digits), lit, op) = match (item(p, l), literal(r), item(p, r), literal(l)) {
+        (Some(i), Some(n), _, _) => (i, n, op),
+        (_, _, Some(i), Some(n)) => (
+            i,
+            n,
+            match op {
+                RelOp::Lt => RelOp::Gt,
+                RelOp::Le => RelOp::Ge,
+                RelOp::Gt => RelOp::Lt,
+                RelOp::Ge => RelOp::Le,
+                o => o,
+            },
+        ),
+        _ => return None,
+    };
+    let whole = lit.to_scale(0, crate::num::Round::Truncation).0;
+    let too_long = lit.is_neg() && whole.digits().trim_start_matches('0').len() as u32 > int_digits;
+    let op = match op {
+        RelOp::Lt | RelOp::Le if too_long => RelOp::Lt,
+        RelOp::Gt | RelOp::Ge if too_long => RelOp::Ge,
+        _ => return None,
+    };
+    let text = format!("-{}", "9".repeat(int_digits as usize));
+    let bound = NumLit {
+        val: Dec::parse(&text).expect("a number"),
+        text,
+    };
+    Some(Cond::Rel(
+        Expr::Op(Operand::Ref(it.clone())),
+        op,
+        Expr::Op(Operand::Num(bound)),
+    ))
+}
+
+/// The conditions a statement tests itself (not those of statements in it).
+pub fn conds_of(k: &S) -> Vec<&Cond> {
+    match k {
+        S::If(c, _, _) => vec![c],
+        S::Evaluate { whens, .. } => whens
+            .iter()
+            .flat_map(|(items, _)| items.iter())
+            .filter_map(|i| match i {
+                WhenItem::Cond(c) => Some(c),
+                _ => None,
+            })
+            .collect(),
+        S::PerformPara(_, _, PerfCtl::Until(c, _)) | S::PerformInline(_, PerfCtl::Until(c, _)) => {
+            vec![c]
+        }
+        S::PerformPara(_, _, PerfCtl::Varying { until, .. })
+        | S::PerformInline(_, PerfCtl::Varying { until, .. }) => {
+            vec![until]
+        }
+        _ => Vec::new(),
     }
 }
 
@@ -2074,6 +2465,16 @@ fn operand_int(o: &Operand) -> Option<i64> {
     match o {
         Operand::Num(n) if n.val.scale == 0 => n.val.v.to_i64(),
         Operand::Fig(Fig::Zero) => Some(0),
+        _ => None,
+    }
+}
+
+fn const_dec(e: &Expr) -> Option<Dec> {
+    match e {
+        Expr::Paren(e) => const_dec(e),
+        Expr::Neg(e) => const_dec(e).map(|v| v.neg()),
+        Expr::Op(Operand::Num(n)) => Some(n.val.clone()),
+        Expr::Op(Operand::Fig(Fig::Zero)) => Some(Dec::zero()),
         _ => None,
     }
 }

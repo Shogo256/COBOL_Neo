@@ -398,7 +398,7 @@ fn levels_decide_the_exit_status() {
             && !err(&o).contains("error[")
     );
     assert!(
-        err(&o).contains("0 errors, 13 warnings, 0 notes"),
+        err(&o).contains("0 errors, 15 warnings, 0 notes"),
         "{}",
         err(&o)
     );
@@ -414,7 +414,7 @@ fn levels_decide_the_exit_status() {
     assert_eq!(o.status.code(), Some(1));
     assert!(
         err(&o).contains("error[NEO2]")
-            && err(&o).contains("13 errors, 0 warnings")
+            && err(&o).contains("15 errors, 0 warnings")
             && err(&o).contains("nothing written"),
         "{}",
         err(&o)
@@ -770,7 +770,7 @@ fn the_rounding_gnucobol_skips_is_reported_and_can_be_kept() {
         "{}",
         e
     );
-    assert!(e.contains("--keep-gnucobol-rounding"), "{}", e);
+    assert!(e.contains("--keep-gnucobol-behaviour"), "{}", e);
     assert!(
         !e.contains("rounds.cbl:12:"),
         "the zoned receiver is not concerned: {}",
@@ -807,7 +807,7 @@ fn the_rounding_gnucobol_skips_is_reported_and_can_be_kept() {
     let e = err(&o);
     assert!(
         e.contains("rounds.cbl:9: note[NEO-GNUCOBOL]")
-            && e.contains("left as written (--keep-gnucobol-rounding)"),
+            && e.contains("left as written (--keep-gnucobol-behaviour)"),
         "{}",
         e
     );

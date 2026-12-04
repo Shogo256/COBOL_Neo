@@ -108,7 +108,7 @@ cobneo build FILE [-o OUT.cob] [--map OUT.map.json] [--level LEVEL]
 cobneo run FILE [--level LEVEL]        run in the reference interpreter
 cobneo cbom FILE... [-o BOM.json]      list calls to ICSF cryptography
 
---keep-gnucobol-rounding               (check, build, run) see "The COBOL
+--keep-gnucobol-behaviour              (check, build, run) see "The COBOL
                                        it writes"
 ```
 
@@ -139,13 +139,24 @@ Each finding gives its line, the reason, and a way to put it right.
    (`IF N < 99`). Fraction digits may be dropped with `ROUNDED` (a `MODE`
    included) or `TRUNCATED`; integer digits with `ON SIZE ERROR` or
    `TRUNCATED`; a sign with `TRUNCATED`. `ROUNDED` alone does not excuse
-   an overflow, nor `ON SIZE ERROR` a lost fraction.
-2. **NEO2, control flow.** GO TO, ALTER, and PERFORM ... THRU.
+   an overflow, nor `ON SIZE ERROR` a lost fraction. Also here, as losses
+   nobody is told of: a divisor that can be zero with no ON SIZE ERROR
+   (nothing is stored, and the receiver keeps what it held), and the
+   counter of PERFORM VARYING that its BY step can carry past what it
+   holds (a PIC 9 counter never passes 9, and `UNTIL I > 9` never ends).
+   Ranges are kept for items with fractions too, so a `RANGE` or a test
+   on a rate or an amount counts, and `IS NEGATIVE` and its kind are
+   tests against zero.
+2. **NEO2, control flow.** GO TO, ALTER, and PERFORM ... THRU; a PERFORM
+   that leads back into a paragraph still being performed (COBOL does not
+   define a PERFORM that performs itself); and a PERFORM VARYING whose
+   statements store into its own counter.
 3. **NEO3, unvalidated input.** An item of an `UNTRUSTED` record used as
    the source of a MOVE, in arithmetic, or as a subscript before
    `VALIDATE` has passed it. Looking at it (a condition, DISPLAY) is
    allowed. A new READ, or any store into the record, makes it unvalidated
-   again.
+   again. One way out is left open: `WRITE record FROM` the unvalidated
+   record, whole, so that what is turned away can be kept.
 4. **NEO4, discriminated REDEFINES.** With
    `REDEFINES x DISCRIMINATED BY item`, either view of the storage read
    outside an IF or EVALUATE that tests the item. Storing is not reading.
@@ -153,13 +164,15 @@ Each finding gives its line, the reason, and a way to put it right.
 5. **NEO5, uninitialised read.** An item read on some path before
    anything stored into it, and with no VALUE. Followed byte by byte, so a
    group with one unset FILLER is found, and a REDEFINES shares what was
-   stored.
+   stored. A store that may not happen (a result too large with ON SIZE
+   ERROR, a divisor of zero) is not taken to have given a value.
 6. **NEO6, unchecked FILE STATUS.** After OPEN, READ, WRITE, REWRITE or
    CLOSE, the status item not looked at before the next such statement
    sets it again or the program ends. A file with no FILE STATUS at all is
    reported once. `AT END` is not a look at the status.
 7. **NEO7, subscript range.** A subscript that is always outside its
-   table is a finding. One that cannot be decided gets a range check in
+   table is a finding (and at `warn`, where the program is translated all
+   the same, it gets the check too). One that cannot be decided gets a range check in
    the generated COBOL (a note, not a finding); in range it changes
    nothing, out of range it displays a message and stops with
    RETURN-CODE 16. Where no check can be placed (the subscript is in the
@@ -220,9 +233,15 @@ the IBM Enterprise COBOL dialect.
   of paragraphs and inline, with TIMES, UNTIL, VARYING, THRU, WITH TEST;
   GO TO; ALTER; OPEN, READ (INTO, AT END), WRITE (FROM), REWRITE, CLOSE;
   DISPLAY; STOP RUN; GOBACK; EXIT; CONTINUE; SET condition-name TO TRUE.
+  `MOVE n TO RETURN-CODE`, with n a whole number from 0 to 4095, sets the
+  exit status; RETURN-CODE is not read anywhere else.
 - **Conditions.** Relations in symbols or words, IS NUMERIC, IS POSITIVE /
   NEGATIVE / ZERO, condition names, AND, OR, NOT, parentheses, and
   abbreviated relations (`A = 1 OR 2`).
+
+A name is a paragraph or data, not both. Statements inside statements,
+and parentheses inside parentheses, are read 200 deep; deeper than that a
+source is refused.
 
 COBOL Neo adds `NEO`, `UNTRUSTED`, `RANGE low THRU high`,
 `VALIDATE ... INVALID ... NOT INVALID ... END-VALIDATE`,
@@ -279,16 +298,20 @@ result.
   and range tests on an item named `NEO-VALID-FLAG`, added to
   WORKING-STORAGE; a subscript check becomes an IF with DISPLAY, MOVE 16
   TO RETURN-CODE and STOP RUN.
-- One statement is not written as it stands: ADD or SUBTRACT (without
-  GIVING) into a COMP-3 item with `ROUNDED` and no MODE gets
-  `MODE IS NEAREST-AWAY-FROM-ZERO`, which is what ROUNDED means, written
-  out. GnuCOBOL 3.2 does not round such a statement otherwise (see
-  below), so here the translation of an old program rounds where the
-  original compiled by GnuCOBOL 3.2 does not. This is never done
-  silently: each such statement gets a note, `NEO-GNUCOBOL`, at its line.
-  With `--keep-gnucobol-rounding` the statement is written as it stands
-  (and the note says that it will not round), for a translation that does
-  under GnuCOBOL 3.2 exactly what the original does.
+- Two things are not written as they stand, because GnuCOBOL 3.2 gets
+  them wrong (see below): ADD or SUBTRACT (without GIVING) into a COMP-3
+  item with `ROUNDED` and no MODE gets `MODE IS NEAREST-AWAY-FROM-ZERO`,
+  which is what ROUNDED means, written out; and a zoned item compared
+  with a negative literal of more integer digits than the item has is
+  compared instead with the lowest value its digits allow, which says
+  the same (`U < -250` for a two-digit item becomes `U < -99`). So in
+  these two places the translation of an old program does what COBOL
+  says, where the original compiled by GnuCOBOL 3.2 does not. This is
+  never done silently: each such place gets a note, `NEO-GNUCOBOL`, at
+  its line. With `--keep-gnucobol-behaviour` both are written as they
+  stand (and the note says what GnuCOBOL will then do), for a
+  translation that does under GnuCOBOL 3.2 exactly what the original
+  does.
 - A source map (JSON) beside it: for each line written, the line of the
   source it came from and whether it was carried over (`source`),
   generated for a Neo construct on that line (`generated`), a comment
@@ -343,16 +366,18 @@ expansion to ICSF and PKCS #11 are planned for 0.2.
 ## Verification
 
 Measured on 2026-12-05, Linux x86-64, rustc 1.99.1, `cobc (GnuCOBOL) 3.2.0`
-with `-std=default`, cyclonedx-cli 0.30.0. `cargo test` runs 125 tests; all
+with `-std=default`, cyclonedx-cli 0.30.0. `cargo test` runs 140 tests; all
 pass.
 
 | Suite | Tests | What it shows |
 |---|---|---|
 | `src` (unit) | 16 | decimal arithmetic against i128, rounding modes, the lexer, the reserved words, the table of ICSF entry points |
-| `tests/checks.rs` | 69 | each of the eight checks finds what it should and is quiet on sound code; the three levels; 36 unsupported constructs refused with their line |
+| `tests/checks.rs` | 77 | each of the eight checks finds what it should and is quiet on sound code; the three levels; 36 unsupported constructs refused with their line |
 | `tests/differential.rs` | 16 | 15 written programs and the README example: the reference interpreter and the generated COBOL under GnuCOBOL display the same, leave the same files, exit the same |
 | `tests/generated.rs` | 6 | 104 generated programs, 3,600 arithmetic statements, compared the same way |
-| `tests/gnucobol_differences.rs` | 5 | the five differences listed below, as they stand, and that the first does not reach a translated program |
+| `tests/gnucobol_differences.rs` | 6 | the six differences listed below, as they stand, and that the first and the sixth do not reach a translated program |
+| `tests/stress.rs` | 3 | fuzzing, soundness against a monitored run, and scale, at the weak strength (see below) |
+| `tests/systems.rs` | 3 | three whole programs written in COBOL Neo (see below) |
 | `tests/legacy.rs` | 3 | three older-style programs that trip the checks: translated at `warn`, refused at `strict`, and under GnuCOBOL the translation does what the original does |
 | `tests/cli.rs` | 10 | the commands, exit statuses, the source map line by line, the CBOM and its validation against the CycloneDX 1.6 schema, the note and the option for rounding under GnuCOBOL, the first example above |
 
@@ -376,16 +401,85 @@ The same checks are tied to the parts of the code in
 [steward.ledger](steward.ledger) and run with `steward verify`, which
 records them in `steward.history`.
 
+### Stress tests
+
+`tests/stress.rs` runs at three strengths (`COBNEO_STRESS=weak`, the
+default; `medium`; `strong`). All three were run on 2026-12-05 and pass.
+
+| | weak | medium | strong |
+|---|---|---|---|
+| Sources damaged at random (lines dropped, swapped, words and characters changed) | 3,000 | 40,000 | 400,000 |
+| Generated programs with loops, tables, branches and paragraphs, run with the monitor | 150 | 2,000 | 20,000 |
+| Of those, also compiled and run by GnuCOBOL | 12 | 80 | 400 |
+| Lines of the long program | 3,138 | 31,327 | 153,462 |
+| Depth of nesting tried | 40 | 150 | 2,000 (refused at 200) |
+| Elements of the large tables | 10,000 | 250,000 | 1,000,000 |
+
+- **Fuzzing.** Every damaged source gets a translation or an error with
+  a line; none makes COBOL Neo panic, and no translation makes the
+  reference interpreter panic. At strong: 49,018 translated, 350,982
+  refused, 0 panics.
+- **Soundness.** The reference interpreter records what a run does:
+  stores that drop digits, reads of storage never set, FILE STATUS left
+  unread. For each generated program, every such event must have been
+  reported by NEO1 or NEO5 on that line; no subscript may leave its table
+  without a generated check stopping the run; and GnuCOBOL must display
+  what the interpreter displays. At strong, 25,838 lossy stores and
+  76,980 reads of unset storage were seen in 20,000 programs, and every
+  one had been reported; 10,022 runs were stopped by a generated check,
+  none ran outside a table. This shows the checks did not miss what
+  these runs did. It does not show they miss nothing: a run covers the
+  paths it takes.
+- **Scale.** The long program is checked and translated in about 10
+  seconds at strong (153,462 lines), and run in about 1.
+
+What these tests found, all since put right: a paragraph that performs
+itself was not reported, and brought the interpreter down; a store that
+does not happen (ON SIZE ERROR, a zero divisor) was taken to have given a
+value; a divisor that can be zero, and a loop counter too small for its
+loop, were not reported; a subscript known to be always outside its table
+got a finding but no check; a loop with nothing in it never reached the
+interpreter's limit; nesting had no limit; and the sixth difference from
+GnuCOBOL below.
+
+### Three systems
+
+Under [systems/](systems/) are three whole programs written in COBOL Neo,
+each with its input data and the output it must produce. All three pass
+`strict` with no finding, and for each the reference interpreter, the
+translation under GnuCOBOL, and the expected output agree, file for file
+and byte for byte.
+
+| | Lines | What it does | Data |
+|---|---|---|---|
+| `interest` (small) | 213 | interest, tax and net pay for each account; rejects | 40 balances, 7 turned away |
+| `ledger` (middle) | 538 | loads a master of packed-decimal records into a table, applies deposits, withdrawals and transfers with fees and limits, writes the new master and a journal, proves the books | 60 accounts, 400 transactions |
+| `clearing` (the middle of a larger system) | 767 | stands between banks and settlement: validates payments and returns, applies fee tiers and debit caps, holds and retries first-priority payments, nets positions, proves them three ways before handing on | 14 banks, 430 instructions, all 11 outcomes reached |
+
+The expected output is not made by running the COBOL.
+[systems/tools/model.py](systems/tools/model.py) states the rules of each
+system a second time, in Python with decimal arithmetic, and writes the
+input and the expected output from there. The same author wrote both, so
+this guards against a slip in one of them, not against a rule understood
+wrongly in both.
+
+Writing them found, in COBOL Neo itself: no way to set the exit status
+(now `MOVE n TO RETURN-CODE`); a `RANGE` on an item with a fraction was
+not used to judge overflow, and neither was `IS NEGATIVE`; one name could
+be a paragraph and a data item at once, which GnuCOBOL then refused. And
+in the programs, before they ran once: a status item displayed before any
+file had set it, a constant moved to an item one digit too short for it,
+a difference stored unsigned, and an unvalidated record moved to a reject
+line.
+
 ### Where GnuCOBOL 3.2 and the reference interpreter differ
 
 The differential tests found these; `tests/gnucobol_differences.rs` shows
-each one. The first does not reach a translated program unless asked to:
-COBOL Neo writes the rounding mode out and says so in a note, GnuCOBOL
-then rounds, and the generated tests cover such statements. (So for this one statement the translation of an old
-program does what COBOL says, where the original compiled by GnuCOBOL 3.2
-does not.) The other four are translated as they are written, and the
-generated tests keep away from the second and third. The first and the
-fourth look like faults in GnuCOBOL; they have not been reported to its
+each one. The first and the sixth do not reach a translated program
+unless asked to: COBOL Neo writes them so that GnuCOBOL does what COBOL
+says, notes each place, and the generated tests cover them. The other four are translated as they are written, and the generated
+tests keep away from the second and third. The first, the fourth and the
+sixth look like faults in GnuCOBOL; they have not been reported to its
 maintainers yet.
 
 1. ADD or SUBTRACT of one operand (or of literals only) into a COMP-3
@@ -406,6 +500,12 @@ maintainers yet.
    zero with a negative sign; the interpreter stores zero positive. The
    two compare and display alike. The tests store every zero afresh before
    they compare bytes.
+
+6. A zoned (DISPLAY) item compared by <, <=, > or >= with a negative
+   literal that has more integer digits than the item: GnuCOBOL answers
+   the wrong way round (for a `PIC 9(2)` item holding 6, `< -250` is
+   true to it). Equality, packed items, and literals the item's digits
+   could hold are compared rightly.
 
 Two things in the interpreter follow GnuCOBOL rather than any standard,
 and are part of what was compared: a quotient carries 38 more digits and
@@ -428,6 +528,17 @@ items carries a sign of F from an unsigned source into a signed receiver.
 
 ## Plans
 
+- **Proof.** Z3, not Lean, and as a tool of the tests only (like
+  GnuCOBOL and cyclonedx-cli; `cobneo` stays without dependencies). What
+  is to be proved is of one kind: for a given program, that where NEO1 is
+  silent no value of the operands loses a digit, and where NEO7 generates
+  no check no value leaves the table. Those are statements about bounded
+  integers that a solver decides by itself, program by program, and a
+  counter-example it finds is a test case. The stress tests show this for
+  the runs they make; Z3 would show it for every value. Lean is for a
+  theorem about all programs (that the analysis is sound), which needs
+  the semantics written out in it first; that is not started, and is not
+  planned before the language stops moving.
 - **0.2.** First, what real programs cannot do without: COPY, sections
   in the PROCEDURE DIVISION, USAGE COMP and BINARY, CALL and the LINKAGE
   SECTION. Then: procedures with typed arguments and local variables;

@@ -80,7 +80,14 @@ struct P {
     disc_names: Vec<(ItemId, String, Line)>,
     /// The subject and operator of the last relation, for abbreviated ones.
     abbrev: Vec<Option<(Expr, RelOp)>>,
+    /// How deep the statement, expression or condition being read lies.
+    nest: usize,
 }
+
+/// Statements inside statements, and parentheses inside parentheses, are
+/// read this deep and no deeper: beyond it a source is refused, not
+/// followed until the stack gives out.
+pub const NEST_LIMIT: usize = 200;
 
 pub fn parse(src: &str) -> Result<Program, Diag> {
     let lexed = lex(src)?;
@@ -94,6 +101,7 @@ pub fn parse(src: &str) -> Result<Program, Diag> {
         status_names: Vec::new(),
         disc_names: Vec::new(),
         abbrev: Vec::new(),
+        nest: 0,
     };
     p.prog.comments = lexed.comments;
     p.program()?;
@@ -1268,6 +1276,12 @@ impl P {
 
     fn reference(&mut self) -> R<(Found, Ref)> {
         let t = self.word("a data name")?;
+        if t.up == "RETURN-CODE" {
+            return Err(Diag::unsupported(
+                t.line,
+                "RETURN-CODE, other than MOVE of a whole number from 0 to 4095 TO RETURN-CODE",
+            ));
+        }
         if t.up == "FUNCTION" {
             return Err(Diag::unsupported(t.line, "intrinsic functions"));
         }
@@ -1492,12 +1506,36 @@ impl P {
     }
 
     fn factor(&mut self) -> R<Expr> {
+        self.nest += 1;
+        if self.nest > NEST_LIMIT {
+            self.nest -= 1;
+            return self.unsupported(format!(
+                "statements or parentheses nested more than {} deep",
+                NEST_LIMIT
+            ));
+        }
+        let out = self.factor_inner();
+        self.nest -= 1;
+        out
+    }
+
+    fn factor_inner(&mut self) -> R<Expr> {
         let line = self.line();
         if self.is_op("-") || self.is_op("+") {
             let neg = self.is_op("-");
             self.i += 1;
             let e = self.factor()?;
             self.arith_ok(&e, line)?;
+            // A sign in front of a numeric literal is part of the literal:
+            // -250 is one thing, and is written out again as -250.
+            if let (true, Expr::Op(Operand::Num(n))) = (neg, &e) {
+                if !n.text.starts_with(['-', '+']) {
+                    return Ok(Expr::Op(Operand::Num(NumLit {
+                        text: format!("-{}", n.text),
+                        val: n.val.neg(),
+                    })));
+                }
+            }
             return Ok(if neg { Expr::Neg(Box::new(e)) } else { e });
         }
         if self.tok().kind == Tk::LParen {
@@ -1601,6 +1639,20 @@ impl P {
     }
 
     fn cond_not(&mut self) -> R<Cond> {
+        self.nest += 1;
+        if self.nest > NEST_LIMIT {
+            self.nest -= 1;
+            return self.unsupported(format!(
+                "statements or parentheses nested more than {} deep",
+                NEST_LIMIT
+            ));
+        }
+        let out = self.cond_not_inner();
+        self.nest -= 1;
+        out
+    }
+
+    fn cond_not_inner(&mut self) -> R<Cond> {
         if self.is("NOT") && !self.relop_starts(1) {
             self.i += 1;
             return Ok(Cond::Not(Box::new(self.cond_not()?)));
@@ -1731,6 +1783,17 @@ impl P {
                 if next.kind == Tk::Dot {
                     if is_reserved(&t.up) {
                         return Err(Diag::syntax(t.line, format!("{} is not a statement, and as a reserved word cannot name a paragraph", t.text)));
+                    }
+                    // One name for a paragraph and for data is not COBOL,
+                    // and which is meant would depend on where it stands.
+                    if self.names.contains_key(&t.up)
+                        || self.cond_names.contains_key(&t.up)
+                        || self.file_names.contains_key(&t.up)
+                    {
+                        return Err(Diag::syntax(
+                            t.line,
+                            format!("{} names a paragraph here and data or a file above; a name can be only one", t.text),
+                        ));
                     }
                     names.push((t.text.clone(), t.line));
                 } else if next.kind == Tk::Word && next.up == "SECTION" {
@@ -1974,6 +2037,20 @@ impl P {
     }
 
     fn statement(&mut self) -> R<Stmt> {
+        self.nest += 1;
+        if self.nest > NEST_LIMIT {
+            self.nest -= 1;
+            return self.unsupported(format!(
+                "statements or parentheses nested more than {} deep",
+                NEST_LIMIT
+            ));
+        }
+        let out = self.statement_inner();
+        self.nest -= 1;
+        out
+    }
+
+    fn statement_inner(&mut self) -> R<Stmt> {
         let line = self.line();
         let verb = self.tok().up.clone();
         if UNSUPPORTED_VERBS.contains(&verb.as_str()) {
@@ -1994,6 +2071,23 @@ impl P {
                 }
                 let src = self.operand()?;
                 self.expect("TO")?;
+                if self.is("RETURN-CODE") {
+                    // The one use of RETURN-CODE that is read: setting the
+                    // exit status to a constant.
+                    let code = match &src {
+                        Operand::Num(n) if n.val.scale == 0 && !n.val.is_neg() => {
+                            n.val.v.to_i64().filter(|c| *c <= 4095)
+                        }
+                        _ => None,
+                    };
+                    return match code {
+                        Some(c) => {
+                            self.i += 1;
+                            Ok(Stmt { id, line, period: false, generated: false, kind: S::ReturnCode(c as i32) })
+                        }
+                        None => self.unsupported("RETURN-CODE, other than MOVE of a whole number from 0 to 4095 TO RETURN-CODE"),
+                    };
+                }
                 let mut dst = Vec::new();
                 loop {
                     let r = self.item_ref()?;

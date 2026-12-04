@@ -55,14 +55,14 @@ pub struct Options {
     /// Leave ROUNDED on ADD and SUBTRACT into COMP-3 as it is written, so
     /// that the COBOL does under GnuCOBOL 3.2 what the original does there
     /// (which is not to round). Off, the rounding mode is written out.
-    pub keep_gnucobol_rounding: bool,
+    pub keep_gnucobol: bool,
 }
 
 impl Options {
     pub fn new(level: Level) -> Options {
         Options {
             level,
-            keep_gnucobol_rounding: false,
+            keep_gnucobol: false,
         }
     }
 }

@@ -20,6 +20,24 @@ pub struct RunResult {
     pub code: i32,
     /// Set when the interpreter refused to go on.
     pub error: Option<String>,
+    /// What the run was seen to do that the checks are there to find.
+    pub trace: Trace,
+}
+
+/// What happened in a run, by the line of the statement. The checks say
+/// what can happen; this is what did. A line here that the matching check
+/// did not report is something the check missed.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Trace {
+    /// A store dropped integer digits, fraction digits or a sign, with
+    /// nothing in the statement to allow it (NEO1).
+    pub truncations: Vec<Line>,
+    /// A statement read storage that nothing had stored into and that has
+    /// no VALUE (NEO5).
+    pub uninitialised: Vec<Line>,
+    /// An I/O statement whose FILE STATUS was set again, or left at the
+    /// end of the run, without having been read (NEO6).
+    pub unchecked_status: Vec<Line>,
 }
 
 enum Flow {
@@ -61,11 +79,27 @@ struct I<'a> {
     depth: usize,
     cur_para: usize,
     dir: PathBuf,
+    max_steps: u64,
+    trace: Trace,
+    /// Storage that has been stored into, or has a VALUE.
+    written: Vec<bool>,
+    /// The line of the statement being run.
+    cur_line: Line,
+    /// The store under way is allowed to drop digits (TRUNCATED), or is
+    /// one the checks do not look at.
+    quiet: bool,
+    /// FILE STATUS items set and not read since: the line that set each.
+    pending: HashMap<ItemId, Line>,
 }
 
 const MAX_STEPS: u64 = 50_000_000;
 
 pub fn run(p: &Program, dir: &Path) -> RunResult {
+    run_limited(p, dir, MAX_STEPS)
+}
+
+/// The same, stopping with an error after `max_steps` statements.
+pub fn run_limited(p: &Program, dir: &Path, max_steps: u64) -> RunResult {
     let mut i = I {
         p,
         mem: vec![b' '; p.storage],
@@ -77,6 +111,12 @@ pub fn run(p: &Program, dir: &Path) -> RunResult {
         depth: 0,
         cur_para: 0,
         dir: dir.to_path_buf(),
+        max_steps,
+        trace: Trace::default(),
+        written: vec![false; p.storage],
+        cur_line: 0,
+        quiet: false,
+        pending: HashMap::new(),
     };
     let error = i
         .init()
@@ -89,7 +129,13 @@ pub fn run(p: &Program, dir: &Path) -> RunResult {
         })
         .err();
     let flush = i.close_all();
+    if error.is_none() {
+        let mut left: Vec<Line> = i.pending.values().copied().collect();
+        left.sort();
+        i.trace.unchecked_status.extend(left);
+    }
     RunResult {
+        trace: i.trace,
         stdout: i.out,
         code: if error.is_some() { 1 } else { i.rc },
         error: error.or(flush.err()),
@@ -219,6 +265,9 @@ impl<'a> I<'a> {
                     .collect();
             }
             for o in offs {
+                if it.value.is_some() {
+                    self.wr(o, it.size);
+                }
                 self.mem[o..o + it.size].copy_from_slice(&bytes);
             }
         }
@@ -263,7 +312,29 @@ impl<'a> I<'a> {
         } else {
             it.size
         };
+        self.rd(off, len);
         Ok(self.mem[off..off + len].to_vec())
+    }
+
+    /// A statement reads these bytes.
+    fn rd(&mut self, off: usize, len: usize) {
+        if !self.written[off..off + len].iter().all(|w| *w)
+            && !self.trace.uninitialised.contains(&self.cur_line)
+        {
+            self.trace.uninitialised.push(self.cur_line);
+        }
+        let p = self.p;
+        self.pending.retain(|item, _| {
+            let it = &p.items[*item];
+            !(it.offset < off + len && off < it.offset + it.size)
+        });
+    }
+
+    /// A statement stores into these bytes.
+    fn wr(&mut self, off: usize, len: usize) {
+        for w in &mut self.written[off..off + len] {
+            *w = true;
+        }
     }
 
     fn num_at(&self, id: ItemId, off: usize, line: Line) -> R<Dec> {
@@ -289,6 +360,7 @@ impl<'a> I<'a> {
 
     fn num_of(&mut self, r: &Ref) -> R<Dec> {
         let off = self.addr(r)?;
+        self.rd(off, self.p.items[r.item].size);
         self.num_at(r.item, off, r.line)
     }
 
@@ -315,11 +387,17 @@ impl<'a> I<'a> {
         let neg = scaled.is_neg();
         let mut mag = scaled.abs();
         let limit = pow10(digits);
+        let mut lost = inexact && mode.is_none();
         if mag.cmp(&limit) != Ordering::Less {
             if on_size_error || prohibited {
                 return Ok(true);
             }
             mag = mag.divrem(&limit).expect("not zero").1;
+            lost = true;
+        }
+        lost |= neg && !signed;
+        if lost && !self.quiet && !self.trace.truncations.contains(&self.cur_line) {
+            self.trace.truncations.push(self.cur_line);
         }
         // Zero is stored with a positive sign, whatever sign the value had
         // before its digits were dropped. (GnuCOBOL can store a negative
@@ -332,6 +410,7 @@ impl<'a> I<'a> {
             neg && signed && !mag.is_zero(),
         );
         self.mem[off..off + it.size].copy_from_slice(&bytes);
+        self.wr(off, it.size);
         Ok(false)
     }
 
@@ -348,6 +427,7 @@ impl<'a> I<'a> {
             Val::Fill(f) => fill(f, len),
         };
         self.mem[off..off + len].copy_from_slice(&bytes);
+        self.wr(off, len);
         Ok(())
     }
 
@@ -567,7 +647,11 @@ impl<'a> I<'a> {
                         v: BigInt::parse(std::str::from_utf8(&b).expect("digits")).expect("digits"),
                         scale: 0,
                     };
-                    self.store(&v, dst, None, false)?;
+                    // A mismatched MOVE: NEO8 reports it, not NEO1.
+                    let was = std::mem::replace(&mut self.quiet, true);
+                    let stored = self.store(&v, dst, None, false);
+                    self.quiet = was;
+                    stored?;
                 }
                 Kind::Group => {
                     let b = self.bytes_of(r)?;
@@ -602,6 +686,7 @@ impl<'a> I<'a> {
                             return undefined("a number with a fraction");
                         }
                         let off = self.addr(r)?;
+                        self.rd(off, self.p.items[r.item].size);
                         let v = self.num_at(r.item, off, line)?;
                         let (digits, _) = match self.p.items[r.item].kind {
                             Kind::Num { digits, .. } => (digits as usize, 0),
@@ -635,6 +720,7 @@ impl<'a> I<'a> {
                         signed,
                     } => {
                         let off = self.addr(r)?;
+                        self.rd(off, it.size);
                         let (text, neg) =
                             match decode(&it.kind, it.usage, &self.mem[off..off + it.size]) {
                                 Some(x) => x,
@@ -685,8 +771,15 @@ impl<'a> I<'a> {
     /// as the COBOL runtime does.
     fn status(&mut self, f: usize, code: &str, line: Line, handled: bool) -> R<()> {
         if let Some(s) = &self.p.files[f].status {
-            let off = self.p.items[s.item].offset;
+            let (item, off) = (s.item, self.p.items[s.item].offset);
             self.mem[off..off + 2].copy_from_slice(code.as_bytes());
+            self.wr(off, 2);
+            // The status the last statement left there was never read.
+            if let Some(earlier) = self.pending.insert(item, line) {
+                if !self.trace.unchecked_status.contains(&earlier) {
+                    self.trace.unchecked_status.push(earlier);
+                }
+            }
             return Ok(());
         }
         if code.as_bytes()[0] >= b'1' && !handled {
@@ -839,8 +932,10 @@ impl<'a> I<'a> {
 
     fn run_range(&mut self, start: usize, end: usize) -> R<Flow> {
         self.depth += 1;
-        if self.depth > 2000 {
-            return Err("PERFORM nested more than 2000 deep".into());
+        if self.depth > 200 {
+            return Err(
+                "PERFORM nested more than 200 deep: a paragraph that performs itself".into(),
+            );
         }
         let saved = self.cur_para;
         let mut pc = start;
@@ -899,12 +994,13 @@ impl<'a> I<'a> {
         line: Line,
     ) -> R<Flow> {
         macro_rules! go {
-            () => {
+            () => {{
+                self.tick(line)?;
                 match self.body(inline, paras)? {
-                    Flow::Next => {}
+                    Flow::Next => self.cur_line = line,
                     other => return Ok(other),
                 }
-            };
+            }};
         }
         match ctl {
             PerfCtl::Once => go!(),
@@ -964,19 +1060,30 @@ impl<'a> I<'a> {
         }
     }
 
-    fn stmt(&mut self, s: &Stmt) -> R<Flow> {
+    /// One more statement, or one more turn of a loop: a loop with nothing
+    /// in it must come to the limit too.
+    fn tick(&mut self, line: Line) -> R<()> {
         self.steps += 1;
-        if self.steps > MAX_STEPS {
+        if self.steps > self.max_steps {
             return Err(format!(
                 "line {}: more than {} statements run; the program does not seem to end",
-                s.line, MAX_STEPS
+                line, self.max_steps
             ));
         }
+        Ok(())
+    }
+
+    fn stmt(&mut self, s: &Stmt) -> R<Flow> {
+        self.tick(s.line)?;
         let line = s.line;
+        self.cur_line = line;
         match &s.kind {
             S::Move(src, dst) => {
-                for (d, _) in dst {
-                    self.do_move(src, d, line)?;
+                for (d, truncated) in dst {
+                    self.quiet = *truncated;
+                    let done = self.do_move(src, d, line);
+                    self.quiet = false;
+                    done?;
                 }
             }
             S::Compute {
@@ -987,9 +1094,17 @@ impl<'a> I<'a> {
             } => {
                 let v = self.eval(expr, line)?;
                 let mut error = v.is_none();
+                // A division by zero with nothing to catch it: the
+                // statement silently does nothing.
+                if error && on_error.is_none() && !self.trace.truncations.contains(&line) {
+                    self.trace.truncations.push(line);
+                }
                 if let Some(v) = v {
                     for t in targets {
-                        error |= self.store(&v, &t.r, t.rounded, on_error.is_some())?;
+                        self.quiet = t.truncated;
+                        let stored = self.store(&v, &t.r, t.rounded, on_error.is_some());
+                        self.quiet = false;
+                        error |= stored?;
                     }
                 }
                 return self.after_arith(error, on_error, not_error);
@@ -1031,9 +1146,17 @@ impl<'a> I<'a> {
                         }
                     };
                     match v {
-                        None => error = true,
+                        None => {
+                            error = true;
+                            if !keep && !self.trace.truncations.contains(&line) {
+                                self.trace.truncations.push(line);
+                            }
+                        }
                         Some(q) => {
-                            error |= self.store(&q, &t.r, t.rounded, keep)?;
+                            self.quiet = t.truncated;
+                            let stored = self.store(&q, &t.r, t.rounded, keep);
+                            self.quiet = false;
+                            error |= stored?;
                             if let Some(r) = &a.remainder {
                                 // The remainder is taken from the quotient
                                 // cut to the scale of its item, before any
@@ -1044,7 +1167,11 @@ impl<'a> I<'a> {
                                 };
                                 let (cut, _) = q.to_scale(qs, Round::Truncation);
                                 let rem = dividend.sub(&Dec { v: cut, scale: qs }.mul(&divisor));
-                                error |= self.store(&rem, r, None, keep)?;
+                                // NEO1 does not look at the remainder.
+                                self.quiet = true;
+                                let stored = self.store(&rem, r, None, keep);
+                                self.quiet = false;
+                                error |= stored?;
                             }
                         }
                     }
@@ -1130,6 +1257,23 @@ impl<'a> I<'a> {
                 not_at_end,
             } => {
                 let st = self.read(*file);
+                // The checks take a READ to fill the record, and the item
+                // of INTO, whether or not it found one.
+                let (base, size) = (self.p.files[*file].offset, self.p.files[*file].rec_size);
+                self.wr(base, size);
+                if let Some(r) = into {
+                    if let Ok(off) = self.addr(r) {
+                        let it = &self.p.items[r.item];
+                        self.wr(
+                            off,
+                            if r.subs.is_empty() {
+                                it.total()
+                            } else {
+                                it.size
+                            },
+                        );
+                    }
+                }
                 self.status(*file, st, line, st == "10" && at_end.is_some())?;
                 if st == "00" {
                     if let Some(r) = into {
@@ -1165,6 +1309,7 @@ impl<'a> I<'a> {
                 // Every record of a file shares its record area.
                 let (base, own) = (self.p.files[f].offset, self.p.items[rec.item].offset);
                 debug_assert_eq!(base, own);
+                self.rd(base, self.p.files[f].rec_size);
                 let st = self.write(f, matches!(s.kind, S::Rewrite { .. }));
                 self.status(f, st, line, false)?;
             }

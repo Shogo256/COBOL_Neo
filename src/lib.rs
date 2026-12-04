@@ -55,11 +55,7 @@ pub fn build_with(src: &str, source_name: &str, options: &Options) -> Result<Bui
     if checked.analysis.diags.iter().any(|d| d.sev == Sev::Error) {
         return Err(checked.analysis.diags);
     }
-    let lowered = lower::lower_with(
-        &checked.program,
-        &checked.analysis,
-        options.keep_gnucobol_rounding,
-    );
+    let lowered = lower::lower_with(&checked.program, &checked.analysis, options.keep_gnucobol);
     let output = emit::emit(&lowered, source_name);
     Ok(Built {
         lowered,

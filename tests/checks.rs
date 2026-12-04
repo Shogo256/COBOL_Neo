@@ -210,9 +210,9 @@ fn neo1_compute_division_loses_the_fraction() {
             "01  B PIC 9(3) VALUE 3.",
             "01  C PIC 9(3)V99.",
         ],
-        &["COMPUTE C = A / B", "STOP RUN."],
+        &["COMPUTE C = A / 3", "STOP RUN."],
     );
-    let d = s.finds("NEO1", "COMPUTE C = A / B");
+    let d = s.finds("NEO1", "COMPUTE C = A / 3");
     assert!(d.fix.contains("ROUNDED"), "{}", d.fix);
 }
 
@@ -241,7 +241,22 @@ fn neo1_arithmetic_statements() {
         .msg
         .contains("negative"));
     s.finds("NEO1", "MULTIPLY N BY M");
-    assert!(s.finds("NEO1", "DIVIDE M INTO N").msg.contains("quotient"));
+    let on_divide: Vec<String> = s
+        .findings("NEO1")
+        .into_iter()
+        .filter(|d| d.line == s.line_of("DIVIDE M INTO N"))
+        .map(|d| d.msg)
+        .collect();
+    assert!(
+        on_divide.iter().any(|m| m.contains("quotient")),
+        "{:#?}",
+        on_divide
+    );
+    assert!(
+        on_divide.iter().any(|m| m.contains("divisor can be zero")),
+        "{:#?}",
+        on_divide
+    );
     s.finds("NEO1", "ADD N M GIVING Q");
     s.finds("NEO1", "DIVIDE N BY M GIVING Q");
 }
@@ -306,7 +321,7 @@ fn neo1_quiet_when_the_loss_is_handled_or_meant() {
             "ADD 1 TO C ON SIZE ERROR DISPLAY \"FULL\" END-ADD",
             "MOVE S TO C TRUNCATED",
             "MOVE 12.345 TO D TRUNCATED",
-            "DIVIDE B INTO A GIVING D TRUNCATED",
+            "DIVIDE 3 INTO A GIVING D TRUNCATED",
             "STOP RUN.",
         ],
     )
@@ -1763,4 +1778,308 @@ fn neo5_a_group_element_set_part_by_part() {
         ],
     )
     .clean("NEO5");
+}
+
+#[test]
+fn neo2_a_perform_that_performs_itself() {
+    let s = src(
+        &["01  N PIC 9 VALUE 0."],
+        &[
+            "@P0",
+            "PERFORM A",
+            "STOP RUN.",
+            "@A",
+            "IF N < 5",
+            "    PERFORM B",
+            "END-IF.",
+            "@B",
+            "PERFORM A.",
+            "@C",
+            "PERFORM C.",
+        ],
+    );
+    assert!(s
+        .finds("NEO2", "PERFORM A.")
+        .msg
+        .contains("leads back into B"));
+    s.finds("NEO2", "PERFORM B");
+    s.finds("NEO2", "PERFORM C.");
+    assert_eq!(
+        s.findings("NEO2").len(),
+        3,
+        "PERFORM A from P0 is not one: {:#?}",
+        s.findings("NEO2")
+    );
+}
+
+#[test]
+fn neo1_a_divisor_that_can_be_zero() {
+    let data = [
+        "01  A PIC 9(3) VALUE 10.",
+        "01  B PIC 9(3) VALUE 0.",
+        "01  S PIC S9(3) VALUE 0.",
+        "01  C PIC 9(3)V99 VALUE 0.",
+    ];
+    // Nothing is stored, and nothing says so.
+    for stmt in [
+        "COMPUTE C ROUNDED = A / B",
+        "COMPUTE C ROUNDED = A / (B - 1)",
+        "DIVIDE B INTO A GIVING C ROUNDED",
+        "DIVIDE A BY S GIVING C TRUNCATED",
+    ] {
+        let s = src(&data, &[stmt, "STOP RUN."]);
+        let d = s.findings("NEO1");
+        assert!(
+            d.iter()
+                .any(|d| d.msg.contains("divisor can be zero") && d.fix.contains("ON SIZE ERROR")),
+            "{}: {:#?}",
+            stmt,
+            d
+        );
+    }
+    // Caught, tested for, or not a variable at all.
+    src(
+        &data,
+        &[
+            "COMPUTE C ROUNDED = A / B",
+            "    ON SIZE ERROR DISPLAY \"NO DIVISOR\"",
+            "END-COMPUTE",
+            "IF B NOT = 0",
+            "    COMPUTE C ROUNDED = A / B",
+            "END-IF",
+            "IF B > 0",
+            "    DIVIDE B INTO A GIVING C ROUNDED",
+            "END-IF",
+            "COMPUTE C ROUNDED = A / 7",
+            "COMPUTE C ROUNDED = A / (B + 1)",
+            "STOP RUN.",
+        ],
+    )
+    .clean("NEO1");
+}
+
+#[test]
+fn neo5_a_store_that_may_not_happen_sets_nothing_for_sure() {
+    // With ON SIZE ERROR the receiver is left alone when the result does
+    // not fit; with a divisor of zero, whether or not anything catches it.
+    let data = [
+        "01  A PIC 9(3) VALUE 999.",
+        "01  B PIC 9 VALUE 0.",
+        "01  C PIC 9(3).",
+        "01  W PIC 9(3).",
+    ];
+    let s = src(
+        &data,
+        &[
+            "COMPUTE C = A * 2",
+            "    ON SIZE ERROR DISPLAY \"TOO BIG\"",
+            "END-COMPUTE",
+            "MOVE C TO W",
+            "STOP RUN.",
+        ],
+    );
+    s.finds("NEO5", "MOVE C TO W");
+    let s = src(
+        &data,
+        &[
+            "DIVIDE B INTO A GIVING C TRUNCATED",
+            "MOVE C TO W",
+            "STOP RUN.",
+        ],
+    );
+    s.finds("NEO5", "MOVE C TO W");
+    // The handler stores, or leaves: then C holds a value afterwards.
+    src(
+        &data,
+        &[
+            "COMPUTE C = A * 2",
+            "    ON SIZE ERROR MOVE 0 TO C",
+            "END-COMPUTE",
+            "MOVE C TO W",
+            "STOP RUN.",
+        ],
+    )
+    .clean("NEO5");
+    src(
+        &data,
+        &[
+            "COMPUTE C = A * 2",
+            "    ON SIZE ERROR STOP RUN",
+            "END-COMPUTE",
+            "MOVE C TO W",
+            "STOP RUN.",
+        ],
+    )
+    .clean("NEO5");
+    src(
+        &data,
+        &["COMPUTE C TRUNCATED = A * 2", "MOVE C TO W", "STOP RUN."],
+    )
+    .clean("NEO5");
+}
+
+#[test]
+fn neo1_a_counter_too_small_for_its_loop() {
+    // I never gets past 9, so I > 9 never holds: the loop does not end.
+    let s = src(
+        &["01  I PIC 9.", "01  T PIC 9(4) VALUE 0."],
+        &[
+            "PERFORM VARYING I FROM 1 BY 1 UNTIL I > 9",
+            "    ADD 1 TO T ON SIZE ERROR CONTINUE END-ADD",
+            "END-PERFORM",
+            "STOP RUN.",
+        ],
+    );
+    assert!(s.finds("NEO1", "PERFORM VARYING I").msg.contains("BY step"));
+    src(
+        &["01  I PIC 9(2).", "01  T PIC 9(4) VALUE 0."],
+        &[
+            "PERFORM VARYING I FROM 1 BY 1 UNTIL I > 9",
+            "    ADD 1 TO T ON SIZE ERROR CONTINUE END-ADD",
+            "END-PERFORM",
+            "STOP RUN.",
+        ],
+    )
+    .spotless();
+}
+
+#[test]
+fn neo2_a_loop_whose_statements_move_its_counter() {
+    let data = ["01  I PIC 9(2).", "01  N PIC 9(4) VALUE 0."];
+    let s = src(
+        &data,
+        &[
+            "@P0",
+            "PERFORM VARYING I FROM 1 BY 1 UNTIL I > 5",
+            "    PERFORM RESET-IT",
+            "END-PERFORM",
+            "STOP RUN.",
+            "@RESET-IT",
+            "MOVE 1 TO I.",
+        ],
+    );
+    assert!(s
+        .finds("NEO2", "PERFORM VARYING I")
+        .msg
+        .contains("its own counter"));
+    src(
+        &data,
+        &[
+            "PERFORM VARYING I FROM 1 BY 1 UNTIL I > 5",
+            "    ADD I TO N ON SIZE ERROR CONTINUE END-ADD",
+            "END-PERFORM",
+            "STOP RUN.",
+        ],
+    )
+    .clean("NEO2");
+}
+
+#[test]
+fn neo1_a_range_with_a_fraction_is_used() {
+    // The rate is at most 0.2000 once tested, so the product fits.
+    let data = [
+        "01  AMOUNT PIC 9(5)V99 VALUE 100.",
+        "01  RATE PIC 9V9(4) VALUE 0.05.",
+        "01  S PIC S9(5)V99 VALUE 0.",
+        "01  OUT-A PIC 9(5)V99.",
+    ];
+    let s = src(
+        &data,
+        &["COMPUTE OUT-A ROUNDED = AMOUNT * RATE", "STOP RUN."],
+    );
+    s.finds("NEO1", "COMPUTE OUT-A ROUNDED");
+    src(
+        &data,
+        &[
+            "IF RATE <= 0.2",
+            "    COMPUTE OUT-A ROUNDED = AMOUNT * RATE",
+            "END-IF",
+            "IF RATE < 0.99995",
+            "    COMPUTE OUT-A ROUNDED = AMOUNT * RATE",
+            "END-IF",
+            "STOP RUN.",
+        ],
+    )
+    .clean("NEO1");
+    // A sign test is a test against zero.
+    let s = src(&data, &["MOVE S TO OUT-A", "STOP RUN."]);
+    s.finds("NEO1", "MOVE S TO OUT-A");
+    src(
+        &data,
+        &[
+            "IF S IS NOT NEGATIVE",
+            "    MOVE S TO OUT-A",
+            "END-IF",
+            "IF S IS NEGATIVE",
+            "    CONTINUE",
+            "ELSE",
+            "    MOVE S TO OUT-A",
+            "END-IF",
+            "IF S >= 0.005",
+            "    MOVE S TO OUT-A",
+            "END-IF",
+            "STOP RUN.",
+        ],
+    )
+    .clean("NEO1");
+}
+
+#[test]
+fn return_code_can_be_set_to_a_constant() {
+    let s = src(
+        &["01  A PIC 9 VALUE 1."],
+        &["MOVE 8 TO RETURN-CODE", "STOP RUN."],
+    );
+    s.spotless();
+    let built = build(&s.text(), "t.cbl", Level::Strict).unwrap();
+    assert!(
+        built
+            .output
+            .cobol
+            .contains("           MOVE 8 TO RETURN-CODE\n"),
+        "{}",
+        built.output.cobol
+    );
+    assert_eq!(
+        cobol_neo::interp::run(&built.lowered, std::path::Path::new(".")).code,
+        8
+    );
+    for stmt in [
+        "MOVE A TO RETURN-CODE",
+        "MOVE RETURN-CODE TO A",
+        "ADD 1 TO RETURN-CODE",
+        "MOVE 5000 TO RETURN-CODE",
+    ] {
+        let s = src(&["01  A PIC 9 VALUE 1."], &[stmt, "STOP RUN."]);
+        let d = check_source(&s.text(), Level::Warn)
+            .err()
+            .unwrap_or_else(|| panic!("{} was let through", stmt));
+        assert!(
+            d.code == UNSUPPORTED && d.msg.contains("RETURN-CODE"),
+            "{:?}",
+            d
+        );
+    }
+}
+
+#[test]
+fn a_name_is_a_paragraph_or_data_not_both() {
+    let s = src(
+        &["01  TOTAL-UP PIC 9 VALUE 1."],
+        &[
+            "@P0",
+            "PERFORM TOTAL-UP",
+            "STOP RUN.",
+            "@TOTAL-UP",
+            "CONTINUE.",
+        ],
+    );
+    let d = check_source(&s.text(), Level::Warn).err().expect("refused");
+    assert!(
+        d.code == "NEO-SYNTAX"
+            && d.msg.contains("TOTAL-UP")
+            && d.line == s.line_of("       TOTAL-UP."),
+        "{:?}",
+        d
+    );
 }

@@ -50,6 +50,8 @@ recheck = 2027-06-04
 files = src/check.rs
 standard = the eight checks and the three levels (README.md)
 verify = cargo test --release --offline --test checks
+verify = command -v cobc
+verify = cargo test --release --offline --test stress
 recheck = 2027-06-04
 
 [translation]
@@ -60,6 +62,7 @@ standard = the source map (README.md)
 verify = command -v cobc
 verify = cargo test --release --offline --test differential
 verify = cargo test --release --offline --test legacy
+verify = cargo test --release --offline --test systems
 verify = cargo test --release --offline --test cli -- build levels
 recheck = 2027-06-04
 

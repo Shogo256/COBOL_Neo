@@ -212,3 +212,82 @@ fn a_zero_can_carry_a_negative_sign() {
         "GnuCOBOL 3.2: the zone of the last digit says negative"
     );
 }
+
+/// A zoned item compared with a negative literal that has more integer
+/// digits than the item: GnuCOBOL 3.2 answers <, <=, > and >= the wrong
+/// way round (6 < -250 is true to it). Equality, packed items, and
+/// literals the item's digits could hold are compared rightly.
+///
+/// Like the rounding, this does not reach a translated program: COBOL Neo
+/// writes a comparison that says the same and that GnuCOBOL gets right.
+#[test]
+fn a_negative_literal_longer_than_the_item_is_compared_backwards() {
+    let data = [
+        "01  U PIC 9(2) VALUE 6.",
+        "01  S PIC S9(2) VALUE -6.",
+        "01  P PIC S9(2) COMP-3 VALUE 6.",
+    ];
+    let body = [
+        "IF U < -250 DISPLAY \"U < -250\" END-IF",
+        "IF U > -250 DISPLAY \"U > -250\" END-IF",
+        "IF S <= -100 DISPLAY \"S <= -100\" END-IF",
+        "IF S >= -100 DISPLAY \"S >= -100\" END-IF",
+        "IF -1000 > U DISPLAY \"-1000 > U\" END-IF",
+        "IF U = -250 DISPLAY \"U = -250\" END-IF",
+        "IF S > -99 DISPLAY \"S > -99\" END-IF",
+        "IF P < -250 DISPLAY \"P < -250\" END-IF",
+        "IF P > -250 DISPLAY \"P > -250\" END-IF",
+        "IF U > 2 AND (S < -250 OR U < 7) DISPLAY \"NESTED\" END-IF",
+    ];
+    let right = "U > -250\nS >= -100\nS > -99\nP > -250\nNESTED\n";
+    let as_written = untranslated("differs-compare", &data, &body);
+    assert_ne!(as_written, right, "GnuCOBOL 3.2 as it is");
+    assert!(
+        as_written.contains("U < -250\n")
+            && as_written.contains("-1000 > U\n")
+            && !as_written.contains("U > -250\n"),
+        "{}",
+        as_written
+    );
+    let (r, g) = both("differs-compare", &data, &body);
+    assert_eq!(r, right);
+    assert_eq!(g, r, "the translation compares rightly under GnuCOBOL too");
+    let built = cobol_neo::build(&source(&data, &body), "t.cbl", Level::Warn).unwrap();
+    let cobol = &built.output.cobol;
+    assert!(
+        cobol.contains("IF U < -99\n")
+            && cobol.contains("IF U >= -99\n")
+            && cobol.contains("IF S < -99\n"),
+        "{}",
+        cobol
+    );
+    assert!(
+        cobol.contains("IF U = -250\n") && cobol.contains("IF P < -250\n"),
+        "what GnuCOBOL gets right is left as written:\n{}",
+        cobol
+    );
+    let notes = built
+        .diags
+        .iter()
+        .filter(|d| d.code == "NEO-GNUCOBOL")
+        .count();
+    assert_eq!(
+        notes, 6,
+        "one for each comparison rewritten: {:#?}",
+        built.diags
+    );
+    // Kept as written on request: then the translation goes wrong with the original.
+    let kept = cobol_neo::build_with(
+        &source(&data, &body),
+        "t.cbl",
+        &cobol_neo::diag::Options {
+            level: Level::Warn,
+            keep_gnucobol: true,
+        },
+    )
+    .unwrap();
+    assert!(kept.output.cobol.contains("IF U < -250\n"));
+    let dir = common::workdir("differs-compare-kept");
+    let run = common::run_cobol(&kept.output.cobol, &dir, &[]);
+    assert_eq!(String::from_utf8_lossy(&run.stdout), as_written);
+}

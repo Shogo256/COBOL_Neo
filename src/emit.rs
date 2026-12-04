@@ -113,6 +113,11 @@ fn expr(e: &Expr, out: &mut Vec<String>) {
     }
 }
 
+/// A condition as the words it is written with.
+pub fn cond_words(c: &Cond, out: &mut Vec<String>) {
+    cond(c, out)
+}
+
 fn cond(c: &Cond, out: &mut Vec<String>) {
     match c {
         Cond::Rel(l, op, r) => {

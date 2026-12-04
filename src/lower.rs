@@ -132,6 +132,45 @@ impl<'a> L<'a> {
         id
     }
 
+    /// A comparison GnuCOBOL 3.2 decides wrongly is written as one that
+    /// says the same and that it decides rightly, unless asked not to.
+    fn cond(&self, p: &Program, c: Cond) -> Cond {
+        if self.keep_rounding {
+            return c;
+        }
+        match c {
+            Cond::Rel(l, op, r) => match crate::check::miscompared(p, &l, op, &r) {
+                Some(better) => better,
+                None => Cond::Rel(l, op, r),
+            },
+            Cond::Not(c) => Cond::Not(Box::new(self.cond(p, *c))),
+            Cond::Paren(c) => Cond::Paren(Box::new(self.cond(p, *c))),
+            Cond::And(a, b) => Cond::And(Box::new(self.cond(p, *a)), Box::new(self.cond(p, *b))),
+            Cond::Or(a, b) => Cond::Or(Box::new(self.cond(p, *a)), Box::new(self.cond(p, *b))),
+            c => c,
+        }
+    }
+
+    fn ctl(&self, p: &Program, ctl: PerfCtl) -> PerfCtl {
+        match ctl {
+            PerfCtl::Until(c, after) => PerfCtl::Until(self.cond(p, c), after),
+            PerfCtl::Varying {
+                var,
+                from,
+                by,
+                until,
+                test_after,
+            } => PerfCtl::Varying {
+                var,
+                from,
+                by,
+                until: self.cond(p, until),
+                test_after,
+            },
+            ctl => ctl,
+        }
+    }
+
     fn opt(&mut self, p: &mut Program, b: Option<Vec<Stmt>>) -> Option<Vec<Stmt>> {
         b.map(|b| self.block(p, b))
     }
@@ -160,9 +199,7 @@ impl<'a> L<'a> {
                     out.extend(seq);
                     continue;
                 }
-                S::Move(src, dst) => {
-                    S::Move(src, dst.into_iter().map(|(r, _)| (r, false)).collect())
-                }
+                S::Move(src, dst) => S::Move(src, dst),
                 S::Compute {
                     targets,
                     expr,
@@ -191,7 +228,7 @@ impl<'a> L<'a> {
                     a.not_error = self.opt(p, a.not_error);
                     S::Arith(a)
                 }
-                S::If(c, t, e) => S::If(c, self.block(p, t), self.opt(p, e)),
+                S::If(c, t, e) => S::If(self.cond(p, c), self.block(p, t), self.opt(p, e)),
                 S::Evaluate {
                     subject,
                     whens,
@@ -200,11 +237,24 @@ impl<'a> L<'a> {
                     subject,
                     whens: whens
                         .into_iter()
-                        .map(|(w, b)| (w, self.block(p, b)))
+                        .map(|(w, b)| {
+                            let w = w
+                                .into_iter()
+                                .map(|i| match i {
+                                    WhenItem::Cond(c) => WhenItem::Cond(self.cond(p, c)),
+                                    i => i,
+                                })
+                                .collect();
+                            (w, self.block(p, b))
+                        })
                         .collect(),
                     other: self.opt(p, other),
                 },
-                S::PerformInline(b, ctl) => S::PerformInline(self.block(p, b), ctl),
+                S::PerformInline(b, ctl) => {
+                    let ctl = self.ctl(p, ctl);
+                    S::PerformInline(self.block(p, b), ctl)
+                }
+                S::PerformPara(a, z, ctl) => S::PerformPara(a, z, self.ctl(p, ctl)),
                 S::Read {
                     file,
                     into,
@@ -284,13 +334,10 @@ impl<'a> L<'a> {
     }
 }
 
+/// The TRUNCATED marks stay on the tree: the writer does not print them,
+/// and the interpreter needs them to tell a loss that was asked for.
 fn plain(ts: Vec<Target>) -> Vec<Target> {
-    ts.into_iter()
-        .map(|t| Target {
-            truncated: false,
-            ..t
-        })
-        .collect()
+    ts
 }
 
 /// The text a generated check displays before it stops the program.

@@ -27,12 +27,14 @@ LEVEL is one of:
   strict-new  findings are errors in a program marked NEO, warnings elsewhere
   strict      every finding is an error
 
---keep-gnucobol-rounding (check, build, run)
-  GnuCOBOL 3.2 does not round ADD or SUBTRACT into a COMP-3 item with ROUNDED
-  and no MODE. COBOL Neo writes the mode out so that it does, and says so
-  where it happens. With this option the statement is written as it stands,
-  for a translation that does under GnuCOBOL 3.2 exactly what the original
-  does.
+--keep-gnucobol-behaviour (check, build, run)
+  GnuCOBOL 3.2 gets two things wrong that COBOL Neo knows of: it does not
+  round ADD or SUBTRACT into a COMP-3 item with ROUNDED and no MODE, and it
+  decides the wrong way when a zoned item is compared with a negative literal
+  of more integer digits than the item has. COBOL Neo writes both so that
+  GnuCOBOL does what COBOL says, and notes each place. With this option they
+  are written as they stand, for a translation that does under GnuCOBOL 3.2
+  exactly what the original does.
 
 exit status: 0 done, 1 errors were reported, 2 the command could not be run
 ";
@@ -66,7 +68,9 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
                 a.options.level = Level::parse(&v)
                     .ok_or_else(|| format!("--level {}: use warn, strict-new or strict", v))?;
             }
-            "--keep-gnucobol-rounding" => a.options.keep_gnucobol_rounding = true,
+            "--keep-gnucobol-behaviour" | "--keep-gnucobol-rounding" => {
+                a.options.keep_gnucobol = true
+            }
             s if s.starts_with('-') => return Err(format!("unknown option {}", s)),
             s => a.files.push(s.to_string()),
         }
