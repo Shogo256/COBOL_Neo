@@ -291,3 +291,77 @@ fn a_negative_literal_longer_than_the_item_is_compared_backwards() {
     let run = common::run_cobol(&kept.output.cobol, &dir, &[]);
     assert_eq!(String::from_utf8_lossy(&run.stdout), as_written);
 }
+
+/// The same comparisons, unwritten: in a THRU range of EVALUATE, of a
+/// level-88 name, and of the RANGE that VALIDATE tests.
+#[test]
+fn a_range_from_such_a_literal_is_decided_backwards_too() {
+    let data = [
+        "01  S PIC S9(2) VALUE -6.",
+        "    88  S-LOW VALUE -250 THRU -1, 7.",
+        "    88  S-NEVER VALUE -300 THRU -250.",
+        "    88  S-SIX VALUE -6.",
+        "01  R UNTRUSTED.",
+        "    05  R-N PIC S9(2) RANGE -250 THRU 50.",
+    ];
+    let body = [
+        "EVALUATE S",
+        "    WHEN -250 THRU -1 DISPLAY \"WHEN -250 THRU -1\"",
+        "    WHEN OTHER DISPLAY \"WHEN OTHER\"",
+        "END-EVALUATE",
+        "EVALUATE S",
+        "    WHEN NOT -300 THRU -250 DISPLAY \"WHEN NOT -300 THRU -250\"",
+        "    WHEN OTHER DISPLAY \"WHEN OTHER 2\"",
+        "END-EVALUATE",
+        "EVALUATE S",
+        "    WHEN -9 THRU -1 DISPLAY \"WHEN -9 THRU -1\"",
+        "END-EVALUATE",
+        "IF S-LOW DISPLAY \"S-LOW\" END-IF",
+        "IF S-NEVER DISPLAY \"S-NEVER\" END-IF",
+        "IF S-SIX DISPLAY \"S-SIX\" END-IF",
+        "MOVE -1 TO R-N",
+        "VALIDATE R",
+        "    INVALID DISPLAY \"INVALID\"",
+        "    NOT INVALID DISPLAY \"VALID\"",
+        "END-VALIDATE",
+    ];
+    let right =
+        "WHEN -250 THRU -1\nWHEN NOT -300 THRU -250\nWHEN -9 THRU -1\nS-LOW\nS-SIX\nVALID\n";
+    let (r, g) = both("differs-range", &data, &body);
+    assert_eq!(r, right);
+    assert_eq!(g, r, "the translation decides rightly under GnuCOBOL too");
+    let built = cobol_neo::build(&source(&data, &body), "t.cbl", Level::Warn).unwrap();
+    let cobol = &built.output.cobol;
+    assert!(
+        cobol.contains("WHEN (S >= -99 AND S <= -1)")
+            && cobol.contains("IF ((S >= -99 AND S <= -1) OR S = 7)")
+            && cobol.contains("IF R-N < -99 OR R-N > 50"),
+        "{}",
+        cobol
+    );
+    assert!(
+        cobol.contains("WHEN -9 THRU -1") && cobol.contains("IF S-SIX"),
+        "what GnuCOBOL gets right is left as written:\n{}",
+        cobol
+    );
+    assert!(built.diags.iter().any(|d| d.code == "NEO-GNUCOBOL"));
+    // Kept as written on request: then GnuCOBOL 3.2 decides them wrongly.
+    let kept = cobol_neo::build_with(
+        &source(&data, &body),
+        "t.cbl",
+        &cobol_neo::diag::Options {
+            level: Level::Warn,
+            keep_gnucobol: true,
+        },
+    )
+    .unwrap();
+    assert!(kept.output.cobol.contains("WHEN -250 THRU -1"));
+    let dir = common::workdir("differs-range-kept");
+    let run = common::run_cobol(&kept.output.cobol, &dir, &[]);
+    let wrong = String::from_utf8_lossy(&run.stdout).into_owned();
+    assert!(
+        wrong.contains("WHEN OTHER\n") && wrong.contains("INVALID\n") && !wrong.contains("S-LOW"),
+        "GnuCOBOL 3.2 as it is:\n{}",
+        wrong
+    );
+}

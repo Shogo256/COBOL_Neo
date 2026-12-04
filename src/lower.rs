@@ -147,6 +147,10 @@ impl<'a> L<'a> {
             Cond::Paren(c) => Cond::Paren(Box::new(self.cond(p, *c))),
             Cond::And(a, b) => Cond::And(Box::new(self.cond(p, *a)), Box::new(self.cond(p, *b))),
             Cond::Or(a, b) => Cond::Or(Box::new(self.cond(p, *a)), Box::new(self.cond(p, *b))),
+            Cond::Name(cid, r) => match crate::check::name_as_cond(p, cid, &r) {
+                Some(c) => self.cond(p, c),
+                None => Cond::Name(cid, r),
+            },
             c => c,
         }
     }
@@ -233,23 +237,43 @@ impl<'a> L<'a> {
                     subject,
                     whens,
                     other,
-                } => S::Evaluate {
-                    subject,
-                    whens: whens
-                        .into_iter()
-                        .map(|(w, b)| {
-                            let w = w
-                                .into_iter()
-                                .map(|i| match i {
-                                    WhenItem::Cond(c) => WhenItem::Cond(self.cond(p, c)),
-                                    i => i,
-                                })
-                                .collect();
-                            (w, self.block(p, b))
-                        })
-                        .collect(),
-                    other: self.opt(p, other),
-                },
+                } => {
+                    // A WHEN with a range GnuCOBOL 3.2 decides wrongly: the
+                    // whole EVALUATE is written as EVALUATE TRUE over the
+                    // comparisons, which `cond` then puts right.
+                    let rewritten = if self.keep_rounding {
+                        None
+                    } else {
+                        crate::check::whens_as_conds(p, &subject, &whens)
+                    };
+                    let (subject, whens) = match rewritten {
+                        Some(ws) => (
+                            EvalSubject::True,
+                            ws.into_iter()
+                                .zip(whens)
+                                .map(|(w, (_, b))| (w, b))
+                                .collect::<Vec<_>>(),
+                        ),
+                        None => (subject, whens),
+                    };
+                    S::Evaluate {
+                        subject,
+                        whens: whens
+                            .into_iter()
+                            .map(|(w, b)| {
+                                let w = w
+                                    .into_iter()
+                                    .map(|i| match i {
+                                        WhenItem::Cond(c) => WhenItem::Cond(self.cond(p, c)),
+                                        i => i,
+                                    })
+                                    .collect();
+                                (w, self.block(p, b))
+                            })
+                            .collect(),
+                        other: self.opt(p, other),
+                    }
+                }
                 S::PerformInline(b, ctl) => {
                     let ctl = self.ctl(p, ctl);
                     S::PerformInline(self.block(p, b), ctl)
@@ -310,6 +334,7 @@ impl<'a> L<'a> {
                     Box::new(Cond::Rel(r(), RelOp::Lt, Expr::Op(Operand::Num(lo)))),
                     Box::new(Cond::Rel(r(), RelOp::Gt, Expr::Op(Operand::Num(hi)))),
                 );
+                let test = self.cond(p, test);
                 let no = set(p, "N");
                 ranges.push(p.new_stmt(line, S::If(test, vec![no], None)));
             }

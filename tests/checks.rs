@@ -2264,3 +2264,21 @@ fn neo5_a_file_with_no_status_goes_on_only_with_a_record() {
     ];
     s.finds("NEO5", "MOVE REC TO W");
 }
+
+#[test]
+fn text_cut_at_column_72_is_reported() {
+    let src = "       IDENTIFICATION DIVISION.\n       PROGRAM-ID. CUT.\n       DATA DIVISION.\n       WORKING-STORAGE SECTION.\n       01  TOTAL-AMOUNT PIC 9(4) VALUE 1.\n       01  OTHER-AMOUNT PIC 9(4) VALUE 2.                               PAY00010\n       PROCEDURE DIVISION.\n       MAIN-PARA.\n           IF TOTAL-AMOUNT = 1 DISPLAY \"ONE\" ELSE DISPLAY \"NOT ONE, BUT\" OTHER-AMOUNT\n           END-IF.\n           DISPLAY TOTAL-AMOUNT                                          UPON X.\n           STOP RUN.\n";
+    let c = cobol_neo::check_source(src, cobol_neo::diag::Level::Warn).unwrap();
+    let cut: Vec<u32> = c
+        .analysis
+        .diags
+        .iter()
+        .filter(|d| d.msg.contains("column 72"))
+        .map(|d| d.line)
+        .collect();
+    assert_eq!(
+        cut,
+        [9, 11],
+        "the cut line, and not the sequence number in 73 to 80"
+    );
+}

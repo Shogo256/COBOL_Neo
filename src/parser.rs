@@ -104,6 +104,7 @@ pub fn parse(src: &str) -> Result<Program, Diag> {
         nest: 0,
     };
     p.prog.comments = lexed.comments;
+    p.prog.cut = lexed.cut;
     p.program()?;
     Ok(p.prog)
 }

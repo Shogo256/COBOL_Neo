@@ -332,6 +332,15 @@ pub fn check_with(p: &Program, options: &Options) -> Analysis {
         }
     }
     let mut diags = c.diags;
+    for &line in &p.cut {
+        diags.push(Diag {
+            line,
+            sev: Sev::Warning,
+            code: crate::diag::SYNTAX,
+            msg: "this line has text after column 72 that does not look like a sequence number (it runs on from column 72, or is more than one word of eight characters, or ends in a period or has a quotation mark). Columns 73 and after are not read, in COBOL Neo as in any fixed-format COBOL, so the line was cut at column 72".into(),
+            fix: "break the line before column 73; if what starts in column 73 is a sequence number, this warning can be ignored".into(),
+        });
+    }
     diags.sort_by(|a, b| (a.line, a.code, &a.msg).cmp(&(b.line, b.code, &b.msg)));
     Analysis {
         diags,
@@ -477,6 +486,11 @@ impl<'a> C<'a> {
                 self.miscompares(a, line);
                 self.miscompares(b, line);
             }
+            Cond::Name(cid, r) => {
+                if let Some(c) = name_as_cond(self.p, *cid, r) {
+                    self.miscompares(&c, line);
+                }
+            }
             _ => {}
         }
     }
@@ -541,6 +555,32 @@ impl<'a> C<'a> {
         for s in stmts {
             for c in conds_of(&s.kind) {
                 self.miscompares(c, s.line);
+            }
+            if let S::Validate { target, .. } = &s.kind {
+                for f in self.p.validate_set(target.item) {
+                    if let Some((lo, hi)) = self.p.items[f].range.clone() {
+                        let me = Expr::Op(Operand::Ref(Ref {
+                            item: f,
+                            text: self.p.items[f].name.clone(),
+                            quals: Vec::new(),
+                            subs: Vec::new(),
+                            line: s.line,
+                        }));
+                        for (op, v) in [(RelOp::Lt, lo), (RelOp::Gt, hi)] {
+                            let c = Cond::Rel(me.clone(), op, Expr::Op(Operand::Num(v)));
+                            self.miscompares(&c, s.line);
+                        }
+                    }
+                }
+            }
+            if let S::Evaluate { subject, whens, .. } = &s.kind {
+                for w in whens_as_conds(self.p, subject, whens).unwrap_or_default() {
+                    for i in w {
+                        if let WhenItem::Cond(c) = i {
+                            self.miscompares(&c, s.line);
+                        }
+                    }
+                }
             }
             match &s.kind {
                 S::GoTo(t) => {
@@ -2659,6 +2699,111 @@ pub fn miscompared(p: &Program, l: &Expr, op: RelOp, r: &Expr) -> Option<Cond> {
         op,
         Expr::Op(Operand::Num(bound)),
     ))
+}
+
+fn lit_expr(l: &Lit) -> Expr {
+    Expr::Op(match l {
+        Lit::Num(n) => Operand::Num(n.clone()),
+        Lit::Str(s) => Operand::Str(s.clone()),
+        Lit::Fig(f) => Operand::Fig(f.clone()),
+    })
+}
+
+/// A value, or a range of values, as the comparison it stands for.
+fn range_cond(subject: &Expr, lo: &Expr, hi: Option<&Expr>) -> Cond {
+    let rel = |op, v: &Expr| Cond::Rel(subject.clone(), op, v.clone());
+    match hi {
+        None => rel(RelOp::Eq, lo),
+        Some(hi) => Cond::Paren(Box::new(Cond::And(
+            Box::new(rel(RelOp::Ge, lo)),
+            Box::new(rel(RelOp::Le, hi)),
+        ))),
+    }
+}
+
+/// A THRU range has the two comparisons of `miscompared` in it, unwritten.
+fn range_miscompared(p: &Program, subject: &Expr, lo: &Expr, hi: Option<&Expr>) -> bool {
+    hi.is_some_and(|hi| {
+        miscompared(p, subject, RelOp::Ge, lo).is_some()
+            || miscompared(p, subject, RelOp::Le, hi).is_some()
+    })
+}
+
+/// A level-88 name with a THRU range GnuCOBOL 3.2 decides wrongly, as the
+/// comparisons with its item that the name stands for. None for any other.
+pub fn name_as_cond(p: &Program, cid: usize, r: &Ref) -> Option<Cond> {
+    let name = p.items[r.item].name.clone();
+    let mut me = Ref {
+        text: name.clone(),
+        ..r.clone()
+    };
+    // NAME OF ITEM names the item itself.
+    if me
+        .quals
+        .first()
+        .is_some_and(|q| q.eq_ignore_ascii_case(&name))
+    {
+        me.quals.remove(0);
+    }
+    let me = Expr::Op(Operand::Ref(me));
+    let values = &p.conds[cid].values;
+    if !values.iter().any(|(lo, hi)| {
+        range_miscompared(p, &me, &lit_expr(lo), hi.as_ref().map(lit_expr).as_ref())
+    }) {
+        return None;
+    }
+    let mut all: Option<Cond> = None;
+    for (lo, hi) in values {
+        let c = range_cond(&me, &lit_expr(lo), hi.as_ref().map(lit_expr).as_ref());
+        all = Some(match all {
+            None => c,
+            Some(a) => Cond::Or(Box::new(a), Box::new(c)),
+        });
+    }
+    all.map(|c| match c {
+        Cond::Or(..) => Cond::Paren(Box::new(c)),
+        c => c,
+    })
+}
+
+/// The WHENs of an EVALUATE of an item, when one has a THRU range GnuCOBOL
+/// 3.2 decides wrongly: each as the condition it stands for, for an
+/// EVALUATE TRUE that says the same. None for any other EVALUATE.
+pub fn whens_as_conds(
+    p: &Program,
+    subject: &EvalSubject,
+    whens: &[(Vec<WhenItem>, Vec<Stmt>)],
+) -> Option<Vec<Vec<WhenItem>>> {
+    let EvalSubject::Expr(e) = subject else {
+        return None;
+    };
+    let hit = whens.iter().flat_map(|(w, _)| w.iter()).any(|i| match i {
+        WhenItem::Value(_, lo, hi) => range_miscompared(p, e, lo, hi.as_ref()),
+        _ => false,
+    });
+    if !hit {
+        return None;
+    }
+    Some(
+        whens
+            .iter()
+            .map(|(w, _)| {
+                w.iter()
+                    .map(|i| match i {
+                        WhenItem::Value(not, lo, hi) => {
+                            let c = range_cond(e, lo, hi.as_ref());
+                            WhenItem::Cond(if *not {
+                                Cond::Not(Box::new(Cond::Paren(Box::new(c))))
+                            } else {
+                                c
+                            })
+                        }
+                        i => i.clone(),
+                    })
+                    .collect()
+            })
+            .collect(),
+    )
 }
 
 /// The conditions a statement tests itself (not those of statements in it).

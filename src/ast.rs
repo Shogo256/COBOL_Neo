@@ -389,6 +389,8 @@ pub struct Program {
     pub paras: Vec<Para>,
     pub proc_line: Line,
     pub comments: Vec<(Line, String)>,
+    /// Lines with text after column 72 that is not a sequence number, and is not read.
+    pub cut: Vec<Line>,
     /// Bytes of storage: file records, then WORKING-STORAGE.
     pub storage: usize,
     pub next_stmt_id: usize,

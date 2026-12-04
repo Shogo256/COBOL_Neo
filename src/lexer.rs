@@ -36,6 +36,9 @@ pub struct Lexed {
     pub toks: Vec<Token>,
     /// Comment lines and inline comments, with their line numbers.
     pub comments: Vec<(u32, String)>,
+    /// Lines with text after column 72 that does not look like a sequence
+    /// number: it is not read, so the line was cut.
+    pub cut: Vec<u32>,
 }
 
 fn word_char(c: char) -> bool {
@@ -51,6 +54,7 @@ struct OpenLit {
 pub fn lex(src: &str) -> Result<Lexed, Diag> {
     let mut toks: Vec<Token> = Vec::new();
     let mut comments = Vec::new();
+    let mut cut = Vec::new();
     let mut open: Option<OpenLit> = None;
     let mut expect_pic = false;
     let mut last_line = 0u32;
@@ -73,6 +77,24 @@ pub fn lex(src: &str) -> Result<Lexed, Diag> {
             continue;
         }
         let ind = chars[6];
+        if chars.len() > 72 && ind != '*' && ind != '/' {
+            // Columns 73 to 80 are for a sequence number or a name: one
+            // word of up to eight characters. Anything else there is text
+            // of the program that will not be read.
+            let rest: String = chars[72..].iter().collect();
+            let rest = rest.trim_end();
+            let word = rest.trim_start();
+            if !word.is_empty()
+                && (chars[71] != ' ' && chars[72] != ' '
+                    || rest.chars().count() > 8
+                    || word.contains(' ')
+                    || word.contains('"')
+                    || word.contains('\'')
+                    || word.ends_with('.'))
+            {
+                cut.push(ln);
+            }
+        }
         let end = chars.len().min(72);
         let area: Vec<char> = chars[7.min(end)..end].to_vec();
         let mut i = 0usize;
@@ -318,7 +340,11 @@ pub fn lex(src: &str) -> Result<Lexed, Diag> {
         up: String::new(),
         line: last_line,
     });
-    Ok(Lexed { toks, comments })
+    Ok(Lexed {
+        toks,
+        comments,
+        cut,
+    })
 }
 
 #[cfg(test)]
