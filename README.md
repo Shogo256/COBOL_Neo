@@ -539,12 +539,17 @@ says, notes each place, and the generated tests cover them. The other four are t
 tests keep away from the second and third. The first is known to GnuCOBOL's maintainers (their
 bug #934, "BCD ADD/SUBTRACT does not apply default ROUNDED mode") and is
 put right in the development branch (r5289, July 2024), but not in 3.2,
-which is still the newest release. For the fourth and the sixth no report
-was found in GnuCOBOL's bug tracker, and the code that causes them
+which is still the newest release. The fourth and the sixth were
+reported on 2026-12-05 as GnuCOBOL bugs
+[#1311](https://sourceforge.net/p/gnucobol/bugs/1311/) and
+[#1310](https://sourceforge.net/p/gnucobol/bugs/1310/); the reports as
+filed, and the programs that show them, are under
+[gnucobol-reports/](gnucobol-reports/). Both go away with
+`-fno-constant-folding`. The code that causes them
 (`cb_build_binary_op` and `compare_field_literal` in cobc/tree.c) reads
 the same in the 3.2 release, the 3.x branch and trunk as of 2026-12-05;
 this is from reading the source, not from building the development
-branch. They have not been reported yet.
+branch. Neither has been answered yet.
 
 1. ADD or SUBTRACT of one operand (or of literals only) into a COMP-3
    item with `ROUNDED` and no `MODE`: GnuCOBOL cuts the fraction off
