@@ -1008,3 +1008,357 @@ fn long_programs_deep_nesting_and_large_tables() {
         7 * s.table as i64 + 7 - 1
     );
 }
+
+// ---- soundness on generated programs that use files ----
+
+/// A program that writes a few records, then reads them back in one of
+/// several ways, some careful and some not: with and without a look at
+/// the FILE STATUS, with AT END, with GO TO, past the end of the file.
+fn file_program(seed: u64) -> String {
+    let mut r = Rng::new(seed);
+    let mut l: Vec<String> = Vec::new();
+    let a = |l: &mut Vec<String>, t: &str| l.push(format!("       {}", t));
+    let b = |l: &mut Vec<String>, t: &str| l.push(format!("           {}", t));
+    for t in [
+        "IDENTIFICATION DIVISION.",
+        "PROGRAM-ID. FILED.",
+        "ENVIRONMENT DIVISION.",
+        "INPUT-OUTPUT SECTION.",
+        "FILE-CONTROL.",
+        "    SELECT OUT-F ASSIGN TO \"stress.dat\"",
+        "        ORGANIZATION IS LINE SEQUENTIAL",
+        "        FILE STATUS IS FS1.",
+        "    SELECT IN-F ASSIGN TO \"stress.dat\"",
+        "        ORGANIZATION IS LINE SEQUENTIAL",
+        "        FILE STATUS IS FS2.",
+        "DATA DIVISION.",
+        "FILE SECTION.",
+        "FD  OUT-F.",
+        "01  OUT-REC.",
+        "    05  O-N PIC 9(3).",
+        "    05  O-X PIC X(3).",
+        "FD  IN-F.",
+        "01  IN-REC.",
+        "    05  I-N PIC 9(3).",
+        "    05  I-X PIC X(3).",
+        "WORKING-STORAGE SECTION.",
+    ] {
+        a(&mut l, t);
+    }
+    a(
+        &mut l,
+        if r.chance(50) {
+            "01  FS1 PIC XX VALUE SPACES."
+        } else {
+            "01  FS1 PIC XX."
+        },
+    );
+    a(&mut l, "    88  OUT-OK VALUE \"00\".");
+    a(
+        &mut l,
+        if r.chance(50) {
+            "01  FS2 PIC XX VALUE SPACES."
+        } else {
+            "01  FS2 PIC XX."
+        },
+    );
+    a(&mut l, "    88  IN-OK VALUE \"00\".");
+    a(&mut l, "    88  IN-END VALUE \"10\".");
+    a(
+        &mut l,
+        if r.chance(60) {
+            "01  W-N PIC 9(4) VALUE 0."
+        } else {
+            "01  W-N PIC 9(4)."
+        },
+    );
+    a(
+        &mut l,
+        if r.chance(60) {
+            "01  W-X PIC X(3) VALUE \"...\"."
+        } else {
+            "01  W-X PIC X(3)."
+        },
+    );
+    a(&mut l, "01  W-REC.");
+    a(&mut l, "    05  WR-N PIC 9(3).");
+    a(&mut l, "    05  WR-X PIC X(3).");
+    a(&mut l, "01  CNT PIC 9(2) VALUE 0.");
+    a(&mut l, "01  SHAPE.");
+    a(&mut l, "    05  S-N PIC 9(4) VALUE 1234.");
+    a(&mut l, "    05  S-X REDEFINES S-N PIC X(4).");
+    a(&mut l, "PROCEDURE DIVISION.");
+    a(&mut l, "P-WRITE.");
+    b(&mut l, "OPEN OUTPUT OUT-F");
+    if r.chance(60) {
+        b(&mut l, "IF NOT OUT-OK STOP RUN END-IF");
+    }
+    let records = r.below(4);
+    for k in 0..records {
+        b(&mut l, &format!("MOVE {} TO O-N", 100 + 7 * k + r.below(5)));
+        if r.chance(85) {
+            b(&mut l, &format!("MOVE \"R{}\" TO O-X", k));
+        }
+        b(&mut l, "WRITE OUT-REC");
+        if r.chance(50) {
+            b(&mut l, "IF FS1 NOT = \"00\" STOP RUN END-IF");
+        }
+    }
+    b(&mut l, "CLOSE OUT-F");
+    if r.chance(50) {
+        b(&mut l, "IF NOT OUT-OK DISPLAY \"CLOSE \" FS1 END-IF");
+    }
+    b(&mut l, "OPEN INPUT IN-F");
+    match r.below(3) {
+        0 => b(&mut l, "IF NOT IN-OK STOP RUN END-IF"),
+        1 => b(&mut l, "IF FS2 NOT = \"00\" DISPLAY \"OPEN \" FS2 END-IF"),
+        _ => {}
+    }
+    b(&mut l, "CONTINUE.");
+
+    // What is done with a record: reads of its items, and of other things.
+    let uses = |r: &mut Rng, depth: &str| -> Vec<String> {
+        let mut out = Vec::new();
+        for _ in 0..1 + r.below(3) {
+            out.push(format!(
+                "{}{}",
+                depth,
+                match r.below(8) {
+                    0 => "MOVE I-N TO W-N",
+                    1 => "ADD I-N TO W-N ON SIZE ERROR CONTINUE END-ADD",
+                    2 => "DISPLAY \"REC \" I-N \" \" I-X",
+                    3 => "MOVE I-X TO W-X",
+                    4 => "ADD 1 TO CNT ON SIZE ERROR CONTINUE END-ADD",
+                    5 => "MOVE I-N TO S-N",
+                    6 => "DISPLAY \"S \" S-X \" \" W-N \" \" W-X",
+                    _ => "MOVE IN-REC TO W-REC",
+                }
+            ));
+        }
+        out
+    };
+
+    a(&mut l, "P-READ.");
+    match r.below(7) {
+        0 => {
+            // The careful loop, with or without the look for errors.
+            b(&mut l, "PERFORM P-ONE");
+            b(&mut l, "PERFORM UNTIL IN-END");
+            for u in uses(&mut r, "    ") {
+                b(&mut l, &u);
+            }
+            b(&mut l, "    PERFORM P-ONE");
+            b(&mut l, "END-PERFORM");
+            b(&mut l, "GO TO P-DONE.");
+            a(&mut l, "P-ONE.");
+            b(&mut l, "READ IN-F");
+            if r.chance(60) {
+                b(&mut l, "IF NOT IN-OK AND NOT IN-END STOP RUN END-IF");
+            }
+            b(&mut l, "CONTINUE.");
+        }
+        1 => {
+            for _ in 0..1 + r.below(4) {
+                b(&mut l, "READ IN-F");
+                b(&mut l, "    AT END DISPLAY \"END\"");
+                if r.chance(30) {
+                    for u in uses(&mut r, "        ") {
+                        b(&mut l, &u);
+                    }
+                }
+                b(&mut l, "    NOT AT END");
+                for u in uses(&mut r, "        ") {
+                    b(&mut l, &u);
+                }
+                b(&mut l, "END-READ");
+            }
+            b(&mut l, "CONTINUE.");
+        }
+        2 => {
+            for _ in 0..1 + r.below(4) {
+                b(&mut l, "READ IN-F");
+                for u in uses(&mut r, "") {
+                    b(&mut l, &u);
+                }
+            }
+            b(&mut l, "CONTINUE.");
+        }
+        3 => {
+            b(&mut l, "CONTINUE.");
+            a(&mut l, "P-LOOP.");
+            b(&mut l, "READ IN-F AT END GO TO P-DONE.");
+            for u in uses(&mut r, "") {
+                b(&mut l, &u);
+            }
+            b(&mut l, "GO TO P-LOOP.");
+        }
+        4 => {
+            for _ in 0..1 + r.below(3) {
+                b(&mut l, "READ IN-F INTO W-REC");
+                if r.chance(50) {
+                    b(&mut l, "IF IN-OK");
+                    b(&mut l, "    DISPLAY \"W \" WR-N \" \" WR-X");
+                    b(&mut l, "END-IF");
+                } else {
+                    b(&mut l, "DISPLAY \"W \" WR-N \" \" WR-X");
+                }
+            }
+            b(&mut l, "CONTINUE.");
+        }
+        5 => {
+            for _ in 0..1 + r.below(4) {
+                b(&mut l, "READ IN-F");
+                b(&mut l, "EVALUATE FS2");
+                b(&mut l, "    WHEN \"00\"");
+                for u in uses(&mut r, "        ") {
+                    b(&mut l, &u);
+                }
+                b(&mut l, "    WHEN \"10\"");
+                if r.chance(30) {
+                    b(&mut l, "        DISPLAY \"LAST \" I-N");
+                } else {
+                    b(&mut l, "        DISPLAY \"END\"");
+                }
+                b(&mut l, "    WHEN OTHER");
+                b(&mut l, "        STOP RUN");
+                b(&mut l, "END-EVALUATE");
+            }
+            b(&mut l, "CONTINUE.");
+        }
+        _ => {
+            for _ in 0..1 + r.below(3) {
+                b(&mut l, "READ IN-F");
+                let test = *r.pick(&[
+                    "IF IN-OK",
+                    "IF FS2 = \"00\"",
+                    "IF NOT IN-END",
+                    "IF FS2 NOT = \"10\" AND FS2 NOT = \"35\"",
+                    "IF IN-END OR IN-OK",
+                ]);
+                b(&mut l, test);
+                for u in uses(&mut r, "    ") {
+                    b(&mut l, &u);
+                }
+                if r.chance(40) {
+                    b(&mut l, "ELSE");
+                    for u in uses(&mut r, "    ") {
+                        b(&mut l, &u);
+                    }
+                }
+                b(&mut l, "END-IF");
+            }
+            b(&mut l, "CONTINUE.");
+        }
+    }
+    a(&mut l, "P-DONE.");
+    b(&mut l, "CLOSE IN-F");
+    if r.chance(50) {
+        b(&mut l, "IF NOT IN-OK DISPLAY \"CLOSE \" FS2 END-IF");
+    }
+    b(&mut l, "DISPLAY \"DONE \" CNT");
+    b(&mut l, "STOP RUN.");
+    let mut out = String::new();
+    for line in l {
+        assert!(
+            line.len() <= 72,
+            "the generator wrote a line past column 72: {}",
+            line
+        );
+        out.push_str(&line);
+        out.push('\n');
+    }
+    out
+}
+
+#[test]
+fn what_a_run_does_with_files_the_checks_have_reported() {
+    let s = strength();
+    let only: Option<u64> = std::env::var("COBNEO_STRESS_SEED")
+        .ok()
+        .and_then(|v| v.parse().ok());
+    let (mut unset, mut unread, mut compiled, mut clean) = (0u64, 0u64, 0u64, 0u64);
+    let start = Instant::now();
+    let programs = s.programs / 2;
+    for k in 0..programs {
+        let seed = 9_000_000 + k;
+        if only.is_some_and(|o| o != seed) {
+            continue;
+        }
+        let src = file_program(seed);
+        let fail = |what: String| -> ! {
+            panic!("seed {}: {}\n---- the program ----\n{}", seed, what, src)
+        };
+        let built = match cobol_neo::build(&src, "filed.cbl", Level::Warn) {
+            Ok(b) => b,
+            Err(d) => fail(format!("not translated: {:#?}", d)),
+        };
+        let dir = common::workdir("stress-files");
+        let run = cobol_neo::interp::run_limited(&built.lowered, &dir, 200_000);
+        if let Some(e) = &run.error {
+            fail(format!("the reference interpreter stopped: {}", e));
+        }
+        unset += run.trace.uninitialised.len() as u64;
+        unread += run.trace.unchecked_status.len() as u64;
+        for (seen, code, what) in [
+            (&run.trace.truncations, "NEO1", "digits were dropped"),
+            (
+                &run.trace.uninitialised,
+                "NEO5",
+                "storage never set, or a record no READ had found, was read",
+            ),
+            (
+                &run.trace.unchecked_status,
+                "NEO6",
+                "a FILE STATUS was left unread",
+            ),
+        ] {
+            let lost = missed(seen, &built.diags, code);
+            if !lost.is_empty() {
+                fail(format!(
+                    "{} on line(s) {:?} and {} said nothing there",
+                    what, lost, code
+                ));
+            }
+        }
+        // With GnuCOBOL too, where the run read nothing unset: what a
+        // record area holds before any READ is not the same everywhere.
+        let quiet = run.trace.uninitialised.is_empty();
+        clean += quiet as u64;
+        if quiet && (compiled < s.compiled / 2 || only.is_some()) {
+            let wd = common::workdir(&format!("stress-files-{}", k));
+            std::fs::write(wd.join("prog.source.cbl"), &src).unwrap();
+            let mut files = std::collections::BTreeMap::new();
+            if let Ok(data) = std::fs::read(dir.join("stress.dat")) {
+                files.insert("stress.dat".to_string(), data);
+            }
+            let reference = common::Ran {
+                stdout: run.stdout.clone(),
+                code: run.code,
+                files,
+            };
+            let gnu = common::run_cobol(&built.output.cobol, &wd, &[]);
+            if reference != gnu {
+                common::assert_same(&format!("seed {}", seed), &reference, &gnu);
+            }
+            compiled += 1;
+        }
+    }
+    if only.is_some() {
+        return;
+    }
+    println!(
+        "stress ({}): {} generated programs with files in {:.1} s: {} reads of unset storage or of a record not read and \
+         {} FILE STATUS left unread were seen, all reported; {} runs read nothing unset; {} also agreed with GnuCOBOL",
+        s.name,
+        programs,
+        start.elapsed().as_secs_f64(),
+        unset,
+        unread,
+        clean,
+        compiled
+    );
+    assert!(
+        unset > 0 && unread > 0 && clean > 0,
+        "the generator should reach every kind of run"
+    );
+}

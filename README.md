@@ -375,7 +375,7 @@ expansion to ICSF and PKCS #11 are planned for 0.2.
 ## Verification
 
 Measured on 2026-12-05, Linux x86-64, rustc 1.99.1, `cobc (GnuCOBOL) 3.2.0`
-with `-std=default`, cyclonedx-cli 0.30.0. `cargo test` runs 143 tests; all
+with `-std=default`, cyclonedx-cli 0.30.0. `cargo test` runs 144 tests; all
 pass.
 
 | Suite | Tests | What it shows |
@@ -385,7 +385,7 @@ pass.
 | `tests/differential.rs` | 16 | 15 written programs and the README example: the reference interpreter and the generated COBOL under GnuCOBOL display the same, leave the same files, exit the same |
 | `tests/generated.rs` | 6 | 104 generated programs, 3,600 arithmetic statements, compared the same way |
 | `tests/gnucobol_differences.rs` | 6 | the six differences listed below, as they stand, and that the first and the sixth do not reach a translated program |
-| `tests/stress.rs` | 3 | fuzzing, soundness against a monitored run, and scale, at the weak strength (see below) |
+| `tests/stress.rs` | 4 | fuzzing, soundness against a monitored run (with and without files), and scale, at the weak strength (see below) |
 | `tests/systems.rs` | 3 | three whole programs written in COBOL Neo (see below) |
 | `tests/legacy.rs` | 3 | three older-style programs that trip the checks: translated at `warn`, refused at `strict`, and under GnuCOBOL the translation does what the original does |
 | `tests/cli.rs` | 10 | the commands, exit statuses, the source map line by line, the CBOM and its validation against the CycloneDX 1.6 schema, the note and the option for rounding under GnuCOBOL, the first example above |
@@ -420,6 +420,8 @@ default; `medium`; `strong`). All three were run on 2026-12-05 and pass.
 | Sources damaged at random (lines dropped, swapped, words and characters changed) | 3,000 | 40,000 | 400,000 |
 | Generated programs with loops, tables, branches and paragraphs, run with the monitor | 150 | 2,000 | 20,000 |
 | Of those, also compiled and run by GnuCOBOL | 12 | 80 | 400 |
+| Generated programs that write a file and read it back, run with the monitor | 75 | 1,000 | 10,000 |
+| Of those, also compiled and run by GnuCOBOL | 6 | 40 | 200 |
 | Lines of the long program | 3,138 | 31,327 | 153,462 |
 | Depth of nesting tried | 40 | 150 | 2,000 (refused at 200) |
 | Elements of the large tables | 10,000 | 250,000 | 1,000,000 |
@@ -439,6 +441,14 @@ default; `medium`; `strong`). All three were run on 2026-12-05 and pass.
   none ran outside a table. This shows the checks did not miss what
   these runs did. It does not show they miss nothing: a run covers the
   paths it takes.
+- **Soundness with files.** The second kind of generated program writes
+  none to three records and reads them back in one of seven ways (a
+  loop on the status, AT END, READ INTO, GO TO, EVALUATE of the status,
+  reads with no test at all), then uses the record. Every read of a
+  record that no READ filled, and every FILE STATUS left unread, must
+  have been reported by NEO5 or NEO6. At strong, 8,092 such reads and
+  34,680 statuses left unread were seen in 10,000 programs, and every
+  one had been reported.
 - **Scale.** The long program is checked and translated in about 10
   seconds at strong (153,462 lines), and run in about 1.
 
@@ -488,9 +498,15 @@ The differential tests found these; `tests/gnucobol_differences.rs` shows
 each one. The first and the sixth do not reach a translated program
 unless asked to: COBOL Neo writes them so that GnuCOBOL does what COBOL
 says, notes each place, and the generated tests cover them. The other four are translated as they are written, and the generated
-tests keep away from the second and third. The first, the fourth and the
-sixth look like faults in GnuCOBOL; they have not been reported to its
-maintainers yet.
+tests keep away from the second and third. The first is known to GnuCOBOL's maintainers (their
+bug #934, "BCD ADD/SUBTRACT does not apply default ROUNDED mode") and is
+put right in the development branch (r5289, July 2024), but not in 3.2,
+which is still the newest release. For the fourth and the sixth no report
+was found in GnuCOBOL's bug tracker, and the code that causes them
+(`cb_build_binary_op` and `compare_field_literal` in cobc/tree.c) reads
+the same in the 3.2 release, the 3.x branch and trunk as of 2026-12-05;
+this is from reading the source, not from building the development
+branch. They have not been reported yet.
 
 1. ADD or SUBTRACT of one operand (or of literals only) into a COMP-3
    item with `ROUNDED` and no `MODE`: GnuCOBOL cuts the fraction off
