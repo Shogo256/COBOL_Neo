@@ -1019,6 +1019,10 @@ fn file_program(seed: u64) -> String {
     let mut l: Vec<String> = Vec::new();
     let a = |l: &mut Vec<String>, t: &str| l.push(format!("       {}", t));
     let b = |l: &mut Vec<String>, t: &str| l.push(format!("           {}", t));
+    // The way the file is read; the last three end on a switch of the
+    // program's own, and some of those have no FILE STATUS to go by.
+    let pattern = r.below(10);
+    let plain = pattern >= 7 && r.chance(40);
     for t in [
         "IDENTIFICATION DIVISION.",
         "PROGRAM-ID. FILED.",
@@ -1029,8 +1033,11 @@ fn file_program(seed: u64) -> String {
         "        ORGANIZATION IS LINE SEQUENTIAL",
         "        FILE STATUS IS FS1.",
         "    SELECT IN-F ASSIGN TO \"stress.dat\"",
-        "        ORGANIZATION IS LINE SEQUENTIAL",
-        "        FILE STATUS IS FS2.",
+        if plain {
+            "        ORGANIZATION IS LINE SEQUENTIAL."
+        } else {
+            "        ORGANIZATION IS LINE SEQUENTIAL FILE STATUS IS FS2."
+        },
         "DATA DIVISION.",
         "FILE SECTION.",
         "FD  OUT-F.",
@@ -1084,6 +1091,16 @@ fn file_program(seed: u64) -> String {
     a(&mut l, "    05  WR-N PIC 9(3).");
     a(&mut l, "    05  WR-X PIC X(3).");
     a(&mut l, "01  CNT PIC 9(2) VALUE 0.");
+    a(
+        &mut l,
+        r.pick(&[
+            "01  SW PIC X VALUE \"N\".",
+            "01  SW PIC X VALUE \"N\".",
+            "01  SW PIC X.",
+            "01  SW PIC X VALUE \"Y\".",
+        ]),
+    );
+    a(&mut l, "    88  SW-END VALUE \"Y\".");
     a(&mut l, "01  SHAPE.");
     a(&mut l, "    05  S-N PIC 9(4) VALUE 1234.");
     a(&mut l, "    05  S-X REDEFINES S-N PIC X(4).");
@@ -1110,6 +1127,7 @@ fn file_program(seed: u64) -> String {
     }
     b(&mut l, "OPEN INPUT IN-F");
     match r.below(3) {
+        _ if plain => {}
         0 => b(&mut l, "IF NOT IN-OK STOP RUN END-IF"),
         1 => b(&mut l, "IF FS2 NOT = \"00\" DISPLAY \"OPEN \" FS2 END-IF"),
         _ => {}
@@ -1138,8 +1156,124 @@ fn file_program(seed: u64) -> String {
         out
     };
 
+    // The look for an error after a READ, where there is a status to look at.
+    let look = |r: &mut Rng, l: &mut Vec<String>, depth: &str| {
+        if !plain && r.chance(60) {
+            b(
+                l,
+                &format!("{}IF NOT IN-OK AND NOT IN-END STOP RUN END-IF", depth),
+            );
+        }
+    };
+    let sets = ["MOVE \"Y\" TO SW", "SET SW-END TO TRUE"];
     a(&mut l, "P-READ.");
-    match r.below(7) {
+    match pattern {
+        7 => {
+            // A first READ, then a loop until the switch.
+            if r.chance(80) {
+                b(&mut l, "MOVE \"N\" TO SW");
+            }
+            b(
+                &mut l,
+                &format!("READ IN-F AT END {} END-READ", r.pick(&sets)),
+            );
+            look(&mut r, &mut l, "");
+            let until = *r.pick(&["SW = \"Y\"", "SW-END", "NOT SW = \"N\""]);
+            b(&mut l, &format!("PERFORM UNTIL {}", until));
+            if r.chance(10) {
+                b(&mut l, "    MOVE \"N\" TO SW");
+            }
+            for u in uses(&mut r, "    ") {
+                b(&mut l, &u);
+            }
+            b(
+                &mut l,
+                &format!("    READ IN-F AT END {} END-READ", r.pick(&sets)),
+            );
+            look(&mut r, &mut l, "    ");
+            b(&mut l, "END-PERFORM");
+            b(&mut l, "CONTINUE.");
+        }
+        8 => {
+            // READs one after another, each believed or not on the switch,
+            // and things in between that make the switch say nothing.
+            for _ in 0..1 + r.below(3) {
+                let into = r.chance(30);
+                b(
+                    &mut l,
+                    if into {
+                        "READ IN-F INTO W-REC"
+                    } else {
+                        "READ IN-F"
+                    },
+                );
+                let set = *r.pick(&[
+                    "MOVE \"Y\" TO SW",
+                    "MOVE \"Y\" TO SW",
+                    "SET SW-END TO TRUE",
+                    "MOVE \"N\" TO SW",
+                    "DISPLAY \"END\"",
+                ]);
+                b(&mut l, &format!("    AT END {}", set));
+                if r.chance(30) {
+                    b(&mut l, "    NOT AT END");
+                    for u in uses(&mut r, "        ") {
+                        b(&mut l, &u);
+                    }
+                }
+                b(&mut l, "END-READ");
+                look(&mut r, &mut l, "");
+                if r.chance(25) {
+                    let between = *r.pick(&[
+                        "MOVE \"N\" TO SW",
+                        "MOVE \"Y\" TO SW",
+                        "READ IN-F AT END DISPLAY \"E2\" END-READ",
+                        "MOVE W-X TO SW",
+                        "CLOSE IN-F OPEN INPUT IN-F",
+                    ]);
+                    b(&mut l, between);
+                }
+                let test = *r.pick(&[
+                    "IF SW NOT = \"Y\"",
+                    "IF NOT SW-END",
+                    "IF SW = \"N\"",
+                    "IF SW NOT = \"X\"",
+                    "IF SW = \"Y\"",
+                    "IF SW NOT = \"Y\" OR CNT = 0",
+                ]);
+                b(&mut l, test);
+                if into {
+                    b(&mut l, "    DISPLAY \"W \" WR-N \" \" WR-X");
+                } else {
+                    for u in uses(&mut r, "    ") {
+                        b(&mut l, &u);
+                    }
+                }
+                b(&mut l, "END-IF");
+            }
+            b(&mut l, "CONTINUE.");
+        }
+        9 => {
+            // The loop that reads first and tests the switch inside.
+            if r.chance(70) {
+                b(&mut l, "MOVE \"N\" TO SW");
+            }
+            b(&mut l, "PERFORM UNTIL SW-END OR CNT > 9");
+            b(&mut l, "    ADD 1 TO CNT ON SIZE ERROR CONTINUE END-ADD");
+            b(
+                &mut l,
+                &format!("    READ IN-F AT END {} END-READ", r.pick(&sets)),
+            );
+            look(&mut r, &mut l, "    ");
+            let test = *r.pick(&["IF NOT SW-END", "IF SW = \"N\"", "IF SW NOT = \"Y\""]);
+            b(&mut l, &format!("    {}", test));
+            for u in uses(&mut r, "        ") {
+                b(&mut l, &u);
+            }
+            b(&mut l, "    END-IF");
+            b(&mut l, "END-PERFORM");
+            b(&mut l, "CONTINUE.");
+        }
         0 => {
             // The careful loop, with or without the look for errors.
             b(&mut l, "PERFORM P-ONE");
@@ -1252,7 +1386,7 @@ fn file_program(seed: u64) -> String {
     }
     a(&mut l, "P-DONE.");
     b(&mut l, "CLOSE IN-F");
-    if r.chance(50) {
+    if !plain && r.chance(50) {
         b(&mut l, "IF NOT IN-OK DISPLAY \"CLOSE \" FS2 END-IF");
     }
     b(&mut l, "DISPLAY \"DONE \" CNT");
@@ -1294,9 +1428,13 @@ fn what_a_run_does_with_files_the_checks_have_reported() {
         };
         let dir = common::workdir("stress-files");
         let run = cobol_neo::interp::run_limited(&built.lowered, &dir, 200_000);
-        if let Some(e) = &run.error {
-            fail(format!("the reference interpreter stopped: {}", e));
-        }
+        // An I/O error on a file with no FILE STATUS ends the run, as
+        // COBOL has it. What the run did until then is still looked at.
+        let stopped = match &run.error {
+            Some(e) if e.contains("has no FILE STATUS") => true,
+            Some(e) => fail(format!("the reference interpreter stopped: {}", e)),
+            None => false,
+        };
         unset += run.trace.uninitialised.len() as u64;
         unread += run.trace.unchecked_status.len() as u64;
         for (seen, code, what) in [
@@ -1322,7 +1460,7 @@ fn what_a_run_does_with_files_the_checks_have_reported() {
         }
         // With GnuCOBOL too, where the run read nothing unset: what a
         // record area holds before any READ is not the same everywhere.
-        let quiet = run.trace.uninitialised.is_empty();
+        let quiet = run.trace.uninitialised.is_empty() && !stopped;
         clean += quiet as u64;
         if quiet && (compiled < s.compiled / 2 || only.is_some()) {
             let wd = common::workdir(&format!("stress-files-{}", k));

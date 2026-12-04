@@ -2282,3 +2282,176 @@ fn text_cut_at_column_72_is_reported() {
         "the cut line, and not the sequence number in 73 to 80"
     );
 }
+
+#[test]
+fn neo3_lets_an_unvalidated_record_out_by_write_from_and_no_other_way() {
+    let src = "       IDENTIFICATION DIVISION.
+       PROGRAM-ID. WF IS NEO PROGRAM.
+       ENVIRONMENT DIVISION.
+       INPUT-OUTPUT SECTION.
+       FILE-CONTROL.
+           SELECT OUT-F ASSIGN TO \"out.dat\"
+               ORGANIZATION IS LINE SEQUENTIAL
+               FILE STATUS IS FS.
+       DATA DIVISION.
+       FILE SECTION.
+       FD  OUT-F.
+       01  OUT-REC PIC X(4).
+       WORKING-STORAGE SECTION.
+       01  FS PIC XX.
+       01  IN-REC UNTRUSTED.
+           05  IN-N PIC 9(4) RANGE 1 THRU 500.
+       PROCEDURE DIVISION.
+       MAIN-PARA.
+           OPEN OUTPUT OUT-F.
+           IF FS NOT = \"00\" STOP RUN END-IF.
+           MOVE \"0042\" TO IN-REC.
+           WRITE OUT-REC FROM IN-REC.
+           IF FS NOT = \"00\" STOP RUN END-IF.
+           MOVE IN-REC TO OUT-REC.
+           VALIDATE IN-REC
+               INVALID DISPLAY \"BAD\"
+               NOT INVALID
+                   WRITE OUT-REC FROM IN-REC
+                   IF FS NOT = \"00\" STOP RUN END-IF
+           END-VALIDATE.
+           CLOSE OUT-F.
+           IF FS NOT = \"00\" STOP RUN END-IF.
+           STOP RUN.
+";
+    let c = cobol_neo::check_source(src, cobol_neo::diag::Level::Warn).unwrap();
+    let lines: Vec<u32> = c
+        .analysis
+        .diags
+        .iter()
+        .filter(|d| d.code == "NEO3")
+        .map(|d| d.line)
+        .collect();
+    assert_eq!(
+        lines,
+        [24],
+        "the MOVE, not the WRITE FROM: {:#?}",
+        c.analysis.diags
+    );
+}
+
+/// A program that reads a file with its own end-of-file switch. `sel` is
+/// the rest of the SELECT, `data` more WORKING-STORAGE, `body` the
+/// statements after the OPEN.
+fn switched(sel: &str, data: &str, body: &str) -> Vec<(String, u32)> {
+    let text = format!(
+        "       IDENTIFICATION DIVISION.
+       PROGRAM-ID. SW.
+       ENVIRONMENT DIVISION.
+       INPUT-OUTPUT SECTION.
+       FILE-CONTROL.
+           SELECT IN-F ASSIGN TO \"in.dat\"
+               ORGANIZATION IS LINE SEQUENTIAL{}.
+       DATA DIVISION.
+       FILE SECTION.
+       FD  IN-F.
+       01  IN-REC PIC X(4).
+       WORKING-STORAGE SECTION.
+       01  FS PIC XX.
+       01  W PIC X(4).
+{}       PROCEDURE DIVISION.
+       MAIN-PARA.
+           OPEN INPUT IN-F.
+{}           STOP RUN.
+",
+        sel, data, body
+    );
+    let c = cobol_neo::check_source(&text, cobol_neo::diag::Level::Warn).unwrap();
+    c.analysis
+        .diags
+        .iter()
+        .filter(|d| d.code == "NEO5")
+        .map(|d| (d.msg.clone(), d.line))
+        .collect()
+}
+
+const SWITCH: &str = "       01  EOF-SW PIC X VALUE \"N\".\n           88  AT-EOF VALUE \"Y\".\n";
+
+#[test]
+fn neo5_quiet_on_a_loop_that_ends_on_its_own_switch() {
+    // No FILE STATUS: an error stops the run, so the switch says it all.
+    let priming = "           READ IN-F AT END MOVE \"Y\" TO EOF-SW END-READ.
+           PERFORM UNTIL EOF-SW = \"Y\"
+               MOVE IN-REC TO W
+               READ IN-F AT END MOVE \"Y\" TO EOF-SW END-READ
+           END-PERFORM.
+";
+    assert_eq!(switched("", SWITCH, priming), []);
+    // The level-88 name, SET, and the test inside the loop.
+    let inside = "           PERFORM UNTIL AT-EOF
+               READ IN-F INTO W AT END SET AT-EOF TO TRUE END-READ
+               IF NOT AT-EOF
+                   DISPLAY IN-REC W
+               END-IF
+           END-PERFORM.
+";
+    assert_eq!(switched("", SWITCH, inside), []);
+    // With a FILE STATUS that is tested for an error first.
+    let careful = "           IF FS NOT = \"00\" STOP RUN END-IF.
+           READ IN-F AT END MOVE \"Y\" TO EOF-SW END-READ.
+           IF FS NOT = \"00\" AND FS NOT = \"10\" STOP RUN END-IF.
+           PERFORM UNTIL EOF-SW = \"Y\"
+               MOVE IN-REC TO W
+               READ IN-F AT END MOVE \"Y\" TO EOF-SW END-READ
+               IF FS NOT = \"00\" AND FS NOT = \"10\" STOP RUN END-IF
+           END-PERFORM.
+";
+    assert_eq!(
+        switched("\n               FILE STATUS IS FS", SWITCH, careful),
+        []
+    );
+}
+
+#[test]
+fn neo5_a_switch_is_believed_only_as_far_as_it_holds() {
+    let lines = |sel: &str, body: &str| -> Vec<u32> {
+        switched(sel, SWITCH, body)
+            .into_iter()
+            .map(|(_, l)| l)
+            .collect()
+    };
+    // The switch is put back after the READ: it says nothing of the record.
+    let reset = "           READ IN-F AT END MOVE \"Y\" TO EOF-SW END-READ.
+           MOVE \"N\" TO EOF-SW.
+           IF EOF-SW NOT = \"Y\"
+               MOVE IN-REC TO W
+           END-IF.
+";
+    assert_eq!(lines("", reset), [23]);
+    // Another READ, with no AT END that sets it.
+    let again = "           READ IN-F AT END MOVE \"Y\" TO EOF-SW END-READ.
+           IF EOF-SW NOT = \"Y\"
+               READ IN-F AT END DISPLAY \"END\" END-READ
+               MOVE IN-REC TO W
+           END-IF.
+";
+    assert_eq!(lines("", again), [23]);
+    // A FILE STATUS that may tell of an error, never looked at: after an
+    // error the switch is as it was and the record was not read.
+    let unseen = "           READ IN-F AT END MOVE \"Y\" TO EOF-SW END-READ.
+           IF EOF-SW NOT = \"Y\"
+               MOVE IN-REC TO W
+           END-IF.
+";
+    assert_eq!(lines("\n               FILE STATUS IS FS", unseen), [23]);
+    // AT END sets it to what it already was: it tells nothing apart.
+    let same = "           MOVE \"Y\" TO EOF-SW.
+           READ IN-F AT END MOVE \"Y\" TO EOF-SW END-READ.
+           IF EOF-SW NOT = \"N\"
+               MOVE IN-REC TO W
+           END-IF.
+";
+    assert_eq!(lines("", same), [23]);
+    // The test is of some other value.
+    let other = "           READ IN-F AT END MOVE \"Y\" TO EOF-SW END-READ.
+           IF EOF-SW NOT = \"X\"
+               MOVE IN-REC TO W
+           END-IF.
+";
+    assert_eq!(lines("", other), [22]);
+}

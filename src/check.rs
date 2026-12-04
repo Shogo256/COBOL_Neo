@@ -90,7 +90,7 @@ struct State {
     disc: Bits,
     /// FILE STATUS items set by an I/O statement and not looked at since,
     /// on some path: the line and the statement.
-    unchecked: BTreeMap<ItemId, (Line, String)>,
+    unchecked: BTreeMap<ItemId, BTreeSet<(Line, String)>>,
     /// Whole-number items known to lie in a range.
     ranges: BTreeMap<ItemId, (i64, i64)>,
     /// Elements of tables stored through a subscript that is not a
@@ -103,6 +103,13 @@ struct State {
     /// The READ such an item's value speaks for: the file, and the item of
     /// INTO. Once the status is known to be "00", the record was read.
     reads: BTreeMap<ItemId, (usize, Option<ItemId>)>,
+    /// Items a literal was moved to, or that a test compared with one: the
+    /// item holds that value (true) or does not hold it (false).
+    known: BTreeMap<ItemId, (bool, String)>,
+    /// A switch that a READ sets AT END: while the item does not hold the
+    /// value, and the file's status (if it has one) tells of no error,
+    /// the READ of that file found a record (and filled the item of INTO).
+    switches: BTreeMap<ItemId, (String, usize, Option<ItemId>)>,
 }
 
 const OK: u8 = 1;
@@ -143,10 +150,7 @@ fn join(a: &State, b: &State) -> State {
     s.validated.and(&b.validated);
     s.disc.and(&b.disc);
     for (k, v) in &b.unchecked {
-        let e = s.unchecked.entry(*k).or_insert_with(|| v.clone());
-        if v.0 < e.0 {
-            *e = v.clone();
-        }
+        s.unchecked.entry(*k).or_default().extend(v.iter().cloned());
     }
     s.elems = a.elems.intersection(&b.elems).cloned().collect();
     s.status = a
@@ -159,6 +163,28 @@ fn join(a: &State, b: &State) -> State {
         .iter()
         .filter(|(k, v)| b.reads.get(k) == Some(v))
         .map(|(k, v)| (*k, *v))
+        .collect();
+    s.known = a
+        .known
+        .iter()
+        .filter_map(|(k, x)| {
+            let y = b.known.get(k)?;
+            match (x, y) {
+                _ if x == y => Some((*k, x.clone())),
+                // It holds one value here and is known not to hold another
+                // there: either way it does not hold the other.
+                ((true, v), (false, w)) | ((false, w), (true, v)) if v != w => {
+                    Some((*k, (false, w.clone())))
+                }
+                _ => None,
+            }
+        })
+        .collect();
+    s.switches = a
+        .switches
+        .iter()
+        .filter(|(k, v)| b.switches.get(k) == Some(v))
+        .map(|(k, v)| (*k, v.clone()))
         .collect();
     s.ranges = a
         .ranges
@@ -305,11 +331,16 @@ pub fn check_with(p: &Program, options: &Options) -> Analysis {
         elems: BTreeSet::new(),
         status: BTreeMap::new(),
         reads: BTreeMap::new(),
+        known: BTreeMap::new(),
+        switches: BTreeMap::new(),
     };
     for (id, it) in p.items.iter().enumerate() {
-        if it.value.is_some() {
+        if let Some(v) = &it.value {
             for (off, len) in c.cells(id) {
                 init.assigned.set_range(off, len);
+            }
+            if let Some(key) = c.lit_key(id, v) {
+                init.known.insert(id, (true, key));
             }
         }
     }
@@ -755,9 +786,117 @@ impl<'a> C<'a> {
         }
     }
 
+    /// What an item surely holds once a literal has been stored into it,
+    /// as a key to compare: for an elementary item outside any table, and
+    /// a literal of its own kind that fits it.
+    fn value_key(&self, id: ItemId, o: &Operand) -> Option<String> {
+        let it = &self.p.items[id];
+        if !it.children.is_empty() || !self.p.dims(id).is_empty() {
+            return None;
+        }
+        match (&it.kind, o) {
+            (Kind::Alnum, Operand::Str(s)) if s.len() <= it.size => {
+                Some(format!("S{}", s.trim_end_matches(' ')))
+            }
+            (Kind::Num { digits, scale, .. }, Operand::Num(n))
+                if n.text.bytes().all(|b| b.is_ascii_digit()) =>
+            {
+                let t = n.text.trim_start_matches('0');
+                (t.len() as u32 <= digits - scale).then(|| format!("N{}", t))
+            }
+            _ => None,
+        }
+    }
+
+    fn lit_key(&self, id: ItemId, l: &Lit) -> Option<String> {
+        match lit_expr(l) {
+            Expr::Op(o) => self.value_key(id, &o),
+            _ => None,
+        }
+    }
+
+    /// The one value a level-88 name stands for, as a key.
+    fn name_key(&self, cid: usize, r: &Ref) -> Option<String> {
+        match self.p.conds[cid].values.as_slice() {
+            [(v, None)] if r.subs.is_empty() => self.lit_key(r.item, v),
+            _ => None,
+        }
+    }
+
+    fn know(st: &mut State, id: ItemId, key: String, equal: bool) {
+        if equal {
+            st.known.insert(id, (true, key));
+        } else if !matches!(st.known.get(&id), Some((true, _))) {
+            st.known.insert(id, (false, key));
+        }
+    }
+
+    /// What a condition, true or false, says an item holds.
+    fn refine_known(&self, st: &mut State, c: &Cond, truth: bool) {
+        match c {
+            Cond::Paren(c) => self.refine_known(st, c, truth),
+            Cond::Not(c) => self.refine_known(st, c, !truth),
+            Cond::And(a, b) if truth => {
+                self.refine_known(st, a, true);
+                self.refine_known(st, b, true);
+            }
+            Cond::Or(a, b) if !truth => {
+                self.refine_known(st, a, false);
+                self.refine_known(st, b, false);
+            }
+            Cond::Rel(l, op, r) if matches!(op, RelOp::Eq | RelOp::Ne) => {
+                let pair = |x: &Expr, y: &Expr| match (strip_expr(x), strip_expr(y)) {
+                    (Expr::Op(Operand::Ref(r)), Expr::Op(o)) if r.subs.is_empty() => {
+                        self.value_key(r.item, o).map(|k| (r.item, k))
+                    }
+                    _ => None,
+                };
+                if let Some((id, key)) = pair(l, r).or_else(|| pair(r, l)) {
+                    Self::know(st, id, key, (*op == RelOp::Eq) == truth);
+                }
+            }
+            Cond::Name(cid, r) => {
+                if let Some(key) = self.name_key(*cid, r) {
+                    Self::know(st, r.item, key, truth);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// A switch now known not to hold its end-of-file value: the READ it
+    /// speaks for found a record, unless the status can tell of an error.
+    fn switches(&self, st: &mut State) {
+        let found: Vec<(usize, Option<ItemId>)> = st
+            .switches
+            .iter()
+            .filter(|(x, (v, f, _))| {
+                let differs = match st.known.get(x) {
+                    Some((true, a)) => a != v,
+                    Some((false, a)) => a == v,
+                    None => false,
+                };
+                let no_error = match &self.p.files[*f].status {
+                    Some(s) => st.status.get(&s.item).is_some_and(|m| m & ERR == 0),
+                    None => true,
+                };
+                differs && no_error
+            })
+            .map(|(_, (_, f, into))| (*f, *into))
+            .collect();
+        for (f, into) in found {
+            self.record_read(st, f);
+            if let Some(i) = into {
+                let it = &self.p.items[i];
+                st.assigned.set_range(it.offset, it.total());
+            }
+        }
+    }
+
     /// Narrow the state by a condition known to be true or false.
     fn refine(&self, st: &mut State, c: &Cond, truth: bool) {
         self.refine_ranges(st, c, truth);
+        self.refine_known(st, c, truth);
         // What the condition says of a FILE STATUS item.
         let mut refs = Vec::new();
         cond_refs(c, &mut refs);
@@ -777,6 +916,7 @@ impl<'a> C<'a> {
             }
             self.status_is(st, s, allowed);
         }
+        self.switches(st);
     }
 
     /// The status item can only hold what `allowed` says. If that leaves
@@ -1241,6 +1381,8 @@ impl<'a> C<'a> {
         st.ranges.retain(|k, _| !overlap(p.span(*k), span));
         st.status.retain(|k, _| !overlap(p.span(*k), span));
         st.reads.retain(|k, _| !overlap(p.span(*k), span));
+        st.known.retain(|k, _| !overlap(p.span(*k), span));
+        st.switches.retain(|k, _| !overlap(p.span(*k), span));
         st.elems.retain(|(_, subs)| {
             !subs
                 .iter()
@@ -1741,7 +1883,12 @@ impl<'a> C<'a> {
     }
 
     fn program_end(&mut self, st: &State, _line: Line) {
-        for (item, (line, what)) in st.unchecked.clone() {
+        let left: Vec<(ItemId, Line, String)> = st
+            .unchecked
+            .iter()
+            .flat_map(|(i, set)| set.iter().map(|(l, w)| (*i, *l, w.clone())))
+            .collect();
+        for (item, line, what) in left {
             let sn = self.name(item).to_string();
             self.report(
                 6,
@@ -1849,11 +1996,17 @@ impl<'a> C<'a> {
     /// An I/O statement on a file: its FILE STATUS item is set, to one of
     /// the kinds of value in `can_be`.
     fn io_sets(&mut self, f: usize, line: Line, what: String, st: &mut State, can_be: u8) {
+        // What a switch said of a READ of this file, or of a file with the
+        // same status item, it says no longer.
+        let p = self.p;
+        let status_of = |f: usize| p.files[f].status.as_ref().map(|s| s.item);
+        st.switches
+            .retain(|_, v| v.1 != f && (status_of(f).is_none() || status_of(v.1) != status_of(f)));
         let status = match &self.p.files[f].status {
             Some(s) => s.item,
             None => return,
         };
-        if let Some((l0, w0)) = st.unchecked.get(&status).cloned() {
+        for (l0, w0) in st.unchecked.get(&status).cloned().unwrap_or_default() {
             let sn = self.name(status).to_string();
             self.report(
                 6,
@@ -1870,7 +2023,7 @@ impl<'a> C<'a> {
         }
         self.store_item(status, false, st);
         st.status.insert(status, can_be);
-        st.unchecked.insert(status, (line, what));
+        st.unchecked.insert(status, BTreeSet::from([(line, what)]));
     }
 
     fn walk_loop(&mut self, s: &Stmt, ctl: &PerfCtl, body: &Body, mut st: State) -> State {
@@ -2208,6 +2361,13 @@ impl<'a> C<'a> {
                         st.ranges.insert(d.item, r);
                     }
                 }
+                if let [(d, _)] = dst.as_slice() {
+                    if d.subs.is_empty() {
+                        if let Some(key) = self.value_key(d.item, src) {
+                            st.known.insert(d.item, (true, key));
+                        }
+                    }
+                }
                 st
             }
             S::Compute {
@@ -2530,8 +2690,8 @@ impl<'a> C<'a> {
                 if let Some(r) = into {
                     self.subscripts(r, &st, sid, true);
                 }
+                let whole_into = into.as_ref().filter(|r| r.subs.is_empty()).map(|r| r.item);
                 if let Some(si) = status {
-                    let whole_into = into.as_ref().filter(|r| r.subs.is_empty()).map(|r| r.item);
                     st.reads.insert(si, (*file, whole_into));
                 }
                 let dead = State {
@@ -2568,11 +2728,35 @@ impl<'a> C<'a> {
                     }
                     None => dead,
                 };
-                join(&join(&found, &ended), &failed)
+                let mut out = join(&join(&found, &ended), &failed);
+                // A switch the AT END statements set: from here on, while it
+                // does not hold that value, a record was found. This is so
+                // on each of the three ways out (after an error, as long as
+                // the status still says so), if the record is there on the
+                // way where one was found.
+                let filled = |s: &State| {
+                    let whole = |i: ItemId| {
+                        let it = &self.p.items[i];
+                        s.assigned.all(it.offset, it.total())
+                    };
+                    self.p.files[*file].records.iter().all(|&r| whole(r))
+                        && whole_into.is_none_or(whole)
+                };
+                if at_end.is_some() && !ended.dead && !out.dead && (found.dead || filled(&found)) {
+                    for (x, (is, v)) in &ended.known {
+                        if *is && st.known.get(x) != Some(&(true, v.clone())) {
+                            out.switches.insert(*x, (v.clone(), *file, whole_into));
+                        }
+                    }
+                }
+                out
             }
             S::Write { rec, from } | S::Rewrite { rec, from } => {
                 match from {
                     Some(o) => {
+                        // Not a use that NEO3 reports: a record that failed
+                        // VALIDATE, or never had it, goes to a reject file
+                        // this way, whole and as it came.
                         self.read_operand(o, &st, sid, true, Use::Other);
                         self.store(rec, &mut st, sid);
                     }
@@ -2602,6 +2786,15 @@ impl<'a> C<'a> {
             S::SetTrue(list) => {
                 for (_, r) in list {
                     self.store(r, &mut st, sid);
+                }
+                if let [(cid, r)] = list.as_slice() {
+                    // SET stores the first value of the name.
+                    let first = self.p.conds[*cid].values.first().map(|(v, _)| v.clone());
+                    if let Some(key) = first.and_then(|v| self.lit_key(r.item, &v)) {
+                        if r.subs.is_empty() {
+                            st.known.insert(r.item, (true, key));
+                        }
+                    }
                 }
                 st
             }
