@@ -1257,21 +1257,15 @@ impl<'a> I<'a> {
                 not_at_end,
             } => {
                 let st = self.read(*file);
-                // The checks take a READ to fill the record, and the item
-                // of INTO, whether or not it found one.
+                // A READ that finds a record fills the record area. One
+                // that does not (the end, an error) leaves nothing there
+                // that can be counted on, whatever was read before.
                 let (base, size) = (self.p.files[*file].offset, self.p.files[*file].rec_size);
-                self.wr(base, size);
-                if let Some(r) = into {
-                    if let Ok(off) = self.addr(r) {
-                        let it = &self.p.items[r.item];
-                        self.wr(
-                            off,
-                            if r.subs.is_empty() {
-                                it.total()
-                            } else {
-                                it.size
-                            },
-                        );
+                if st == "00" {
+                    self.wr(base, size);
+                } else {
+                    for w in &mut self.written[base..base + size] {
+                        *w = false;
                     }
                 }
                 self.status(*file, st, line, st == "10" && at_end.is_some())?;

@@ -165,7 +165,12 @@ Each finding gives its line, the reason, and a way to put it right.
    anything stored into it, and with no VALUE. Followed byte by byte, so a
    group with one unset FILLER is found, and a REDEFINES shares what was
    stored. A store that may not happen (a result too large with ON SIZE
-   ERROR, a divisor of zero) is not taken to have given a value.
+   ERROR, a divisor of zero) is not taken to have given a value. Nor is a
+   READ taken to have filled its record, or the item of INTO: at the end
+   of the file, or after an error, it has not. The record counts as read
+   where the program has made sure: under NOT AT END, or where the FILE
+   STATUS is known to be "00" (tested directly, by a condition name, by
+   EVALUATE, or because every other value has stopped the run).
 6. **NEO6, unchecked FILE STATUS.** After OPEN, READ, WRITE, REWRITE or
    CLOSE, the status item not looked at before the next such statement
    sets it again or the program ends. A file with no FILE STATUS at all is
@@ -198,6 +203,10 @@ What they do not do, in 0.1:
   statements scattered over paragraphs, is reported though it may be
   sound. A loop that may run no times is not taken to have assigned
   anything.
+- NEO5 knows a READ found a record only through the FILE STATUS or NOT AT
+  END. A program that keeps its own end-of-file switch (set in AT END,
+  tested later) is reported where it uses the record, though it may be
+  sound; so is one whose file has a FILE STATUS that it never tests.
 - NEO1 does not look at the item named by REMAINDER, and does not report
   alphanumeric data cut on the right.
 - NEO4 asks only that the discriminator is tested, not which value
@@ -366,13 +375,13 @@ expansion to ICSF and PKCS #11 are planned for 0.2.
 ## Verification
 
 Measured on 2026-12-05, Linux x86-64, rustc 1.99.1, `cobc (GnuCOBOL) 3.2.0`
-with `-std=default`, cyclonedx-cli 0.30.0. `cargo test` runs 140 tests; all
+with `-std=default`, cyclonedx-cli 0.30.0. `cargo test` runs 143 tests; all
 pass.
 
 | Suite | Tests | What it shows |
 |---|---|---|
 | `src` (unit) | 16 | decimal arithmetic against i128, rounding modes, the lexer, the reserved words, the table of ICSF entry points |
-| `tests/checks.rs` | 77 | each of the eight checks finds what it should and is quiet on sound code; the three levels; 36 unsupported constructs refused with their line |
+| `tests/checks.rs` | 80 | each of the eight checks finds what it should and is quiet on sound code; the three levels; 36 unsupported constructs refused with their line |
 | `tests/differential.rs` | 16 | 15 written programs and the README example: the reference interpreter and the generated COBOL under GnuCOBOL display the same, leave the same files, exit the same |
 | `tests/generated.rs` | 6 | 104 generated programs, 3,600 arithmetic statements, compared the same way |
 | `tests/gnucobol_differences.rs` | 6 | the six differences listed below, as they stand, and that the first and the sixth do not reach a translated program |
@@ -448,7 +457,8 @@ Under [systems/](systems/) are three whole programs written in COBOL Neo,
 each with its input data and the output it must produce. All three pass
 `strict` with no finding, and for each the reference interpreter, the
 translation under GnuCOBOL, and the expected output agree, file for file
-and byte for byte.
+and byte for byte. Run with the monitor, none of the three drops a digit,
+reads storage before it is set, or leaves a FILE STATUS unread.
 
 | | Lines | What it does | Data |
 |---|---|---|---|

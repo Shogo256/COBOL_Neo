@@ -62,6 +62,11 @@ impl Bits {
             self.set(i, true);
         }
     }
+    fn clear_range(&mut self, off: usize, len: usize) {
+        for i in off..off + len {
+            self.set(i, false);
+        }
+    }
     fn all(&self, off: usize, len: usize) -> bool {
         (off..off + len).all(|i| self.get(i))
     }
@@ -92,7 +97,17 @@ struct State {
     /// literal, on every path: the table item and the subscripts as they
     /// stand. Dropped when a subscript item changes.
     elems: BTreeSet<Elem>,
+    /// For a FILE STATUS item an I/O statement has just set: which of
+    /// "00" (OK), "10" (END) and anything else (ERR) it can hold.
+    status: BTreeMap<ItemId, u8>,
+    /// The READ such an item's value speaks for: the file, and the item of
+    /// INTO. Once the status is known to be "00", the record was read.
+    reads: BTreeMap<ItemId, (usize, Option<ItemId>)>,
 }
+
+const OK: u8 = 1;
+const END: u8 = 2;
+const ERR: u8 = 4;
 
 /// A subscript as a store left it.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -134,6 +149,17 @@ fn join(a: &State, b: &State) -> State {
         }
     }
     s.elems = a.elems.intersection(&b.elems).cloned().collect();
+    s.status = a
+        .status
+        .iter()
+        .filter_map(|(k, m)| b.status.get(k).map(|m2| (*k, m | m2)))
+        .collect();
+    s.reads = a
+        .reads
+        .iter()
+        .filter(|(k, v)| b.reads.get(k) == Some(v))
+        .map(|(k, v)| (*k, *v))
+        .collect();
     s.ranges = a
         .ranges
         .iter()
@@ -277,6 +303,8 @@ pub fn check_with(p: &Program, options: &Options) -> Analysis {
         unchecked: BTreeMap::new(),
         ranges: BTreeMap::new(),
         elems: BTreeSet::new(),
+        status: BTreeMap::new(),
+        reads: BTreeMap::new(),
     };
     for (id, it) in p.items.iter().enumerate() {
         if it.value.is_some() {
@@ -689,16 +717,155 @@ impl<'a> C<'a> {
 
     /// Narrow the state by a condition known to be true or false.
     fn refine(&self, st: &mut State, c: &Cond, truth: bool) {
+        self.refine_ranges(st, c, truth);
+        // What the condition says of a FILE STATUS item.
+        let mut refs = Vec::new();
+        cond_refs(c, &mut refs);
+        let items: Vec<ItemId> = st
+            .status
+            .keys()
+            .copied()
+            .filter(|s| refs.iter().any(|r| r.item == *s))
+            .collect();
+        for s in items {
+            let mut allowed = 0u8;
+            for v in [OK, END, ERR] {
+                let (may_hold, may_fail) = self.status_cond(c, s, v);
+                if (truth && may_hold) || (!truth && may_fail) {
+                    allowed |= v;
+                }
+            }
+            self.status_is(st, s, allowed);
+        }
+    }
+
+    /// The status item can only hold what `allowed` says. If that leaves
+    /// "00" alone, the READ it speaks for found a record.
+    fn status_is(&self, st: &mut State, s: ItemId, allowed: u8) {
+        let mask = match st.status.get(&s) {
+            Some(m) => m & allowed,
+            None => return,
+        };
+        if mask == 0 {
+            st.dead = true;
+            return;
+        }
+        st.status.insert(s, mask);
+        if mask == OK {
+            if let Some(&(f, into)) = st.reads.get(&s) {
+                self.record_read(st, f);
+                if let Some(i) = into {
+                    let it = &self.p.items[i];
+                    st.assigned.set_range(it.offset, it.total());
+                }
+            }
+        }
+    }
+
+    fn record_read(&self, st: &mut State, f: usize) {
+        for &r in &self.p.files[f].records {
+            let it = &self.p.items[r];
+            st.assigned.set_range(it.offset, it.total());
+        }
+    }
+
+    /// Which of "00", "10" and the rest a literal is.
+    fn status_literal(e: &Expr) -> Option<u8> {
+        match e {
+            Expr::Paren(e) => Self::status_literal(e),
+            Expr::Op(Operand::Str(t)) => Some(match t.as_str() {
+                "00" => OK,
+                "10" => END,
+                _ => ERR,
+            }),
+            Expr::Op(Operand::Num(n)) => Some(
+                match n.val.to_scale(0, crate::num::Round::Truncation).0.to_i64() {
+                    Some(0) => OK,
+                    Some(10) => END,
+                    _ => ERR,
+                },
+            ),
+            _ => None,
+        }
+    }
+
+    /// For the status item `s` holding a value of kind `v`: can the
+    /// condition hold, and can it fail?
+    fn status_cond(&self, c: &Cond, s: ItemId, v: u8) -> (bool, bool) {
+        let is = |e: &Expr| matches!(strip_expr(e), Expr::Op(Operand::Ref(r)) if r.item == s && r.subs.is_empty());
         match c {
-            Cond::Paren(c) => self.refine(st, c, truth),
-            Cond::Not(c) => self.refine(st, c, !truth),
+            Cond::Paren(c) => self.status_cond(c, s, v),
+            Cond::Not(c) => {
+                let (h, f) = self.status_cond(c, s, v);
+                (f, h)
+            }
+            Cond::And(a, b) => {
+                let ((ah, af), (bh, bf)) = (self.status_cond(a, s, v), self.status_cond(b, s, v));
+                (ah && bh, af || bf)
+            }
+            Cond::Or(a, b) => {
+                let ((ah, af), (bh, bf)) = (self.status_cond(a, s, v), self.status_cond(b, s, v));
+                (ah || bh, af && bf)
+            }
+            Cond::Rel(l, op, r) if matches!(op, RelOp::Eq | RelOp::Ne) => {
+                let lit = if is(l) {
+                    Self::status_literal(r)
+                } else if is(r) {
+                    Self::status_literal(l)
+                } else {
+                    return (true, true);
+                };
+                let equal = match lit {
+                    // One of the values that are not "00" or "10" against
+                    // another of them: equal or not, it cannot be told.
+                    Some(ERR) if v == ERR => return (true, true),
+                    Some(m) => m == v,
+                    None => return (true, true),
+                };
+                if *op == RelOp::Eq {
+                    (equal, !equal)
+                } else {
+                    (!equal, equal)
+                }
+            }
+            Cond::Name(cid, r) if r.item == s && r.subs.is_empty() => {
+                let mut mask = 0u8;
+                for (lo, hi) in &self.p.conds[*cid].values {
+                    let e = match lo {
+                        Lit::Num(n) => Expr::Op(Operand::Num(n.clone())),
+                        Lit::Str(t) => Expr::Op(Operand::Str(t.clone())),
+                        Lit::Fig(_) => return (true, true),
+                    };
+                    match (Self::status_literal(&e), hi) {
+                        (Some(m), None) => mask |= m,
+                        _ => return (true, true),
+                    }
+                }
+                if v == ERR {
+                    if mask & ERR != 0 {
+                        (true, true)
+                    } else {
+                        (false, true)
+                    }
+                } else {
+                    (mask & v != 0, mask & v == 0)
+                }
+            }
+            _ => (true, true),
+        }
+    }
+
+    fn refine_ranges(&self, st: &mut State, c: &Cond, truth: bool) {
+        match c {
+            Cond::Paren(c) => self.refine_ranges(st, c, truth),
+            Cond::Not(c) => self.refine_ranges(st, c, !truth),
             Cond::And(a, b) if truth => {
-                self.refine(st, a, true);
-                self.refine(st, b, true);
+                self.refine_ranges(st, a, true);
+                self.refine_ranges(st, b, true);
             }
             Cond::Or(a, b) if !truth => {
-                self.refine(st, a, false);
-                self.refine(st, b, false);
+                self.refine_ranges(st, a, false);
+                self.refine_ranges(st, b, false);
             }
             Cond::Rel(l, op, r) => {
                 let op = if truth { *op } else { op.negate() };
@@ -1032,6 +1199,8 @@ impl<'a> C<'a> {
         let span = self.p.span(id);
         let p = self.p;
         st.ranges.retain(|k, _| !overlap(p.span(*k), span));
+        st.status.retain(|k, _| !overlap(p.span(*k), span));
+        st.reads.retain(|k, _| !overlap(p.span(*k), span));
         st.elems.retain(|(_, subs)| {
             !subs
                 .iter()
@@ -1634,6 +1803,12 @@ impl<'a> C<'a> {
     }
 
     fn io(&mut self, f: usize, line: Line, what: String, st: &mut State) {
+        self.io_sets(f, line, what, st, OK | ERR)
+    }
+
+    /// An I/O statement on a file: its FILE STATUS item is set, to one of
+    /// the kinds of value in `can_be`.
+    fn io_sets(&mut self, f: usize, line: Line, what: String, st: &mut State, can_be: u8) {
         let status = match &self.p.files[f].status {
             Some(s) => s.item,
             None => return,
@@ -1654,6 +1829,7 @@ impl<'a> C<'a> {
             );
         }
         self.store_item(status, false, st);
+        st.status.insert(status, can_be);
         st.unchecked.insert(status, (line, what));
     }
 
@@ -2192,9 +2368,42 @@ impl<'a> C<'a> {
                         }
                     }
                 }
+                // EVALUATE of a FILE STATUS item: each WHEN says what it holds.
+                let status_subject = match subject {
+                    EvalSubject::Expr(e) => match strip_expr(e) {
+                        Expr::Op(Operand::Ref(r))
+                            if r.subs.is_empty() && inner.status.contains_key(&r.item) =>
+                        {
+                            Some(r.item)
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                let mut named = 0u8;
                 let mut out: Option<State> = None;
                 for (items, body) in whens {
                     let mut b = inner.clone();
+                    if let Some(si) = status_subject {
+                        let mut allowed = 0u8;
+                        for it in items {
+                            allowed |= match it {
+                                WhenItem::Value(false, lo, None) => {
+                                    match Self::status_literal(lo) {
+                                        Some(m) => {
+                                            if m != ERR {
+                                                named |= m;
+                                            }
+                                            m
+                                        }
+                                        None => OK | END | ERR,
+                                    }
+                                }
+                                _ => OK | END | ERR,
+                            };
+                        }
+                        self.status_is(&mut b, si, allowed);
+                    }
                     for it in items {
                         if let WhenItem::Cond(c) = it {
                             self.eval_cond(c, &inner, sid, false);
@@ -2209,9 +2418,13 @@ impl<'a> C<'a> {
                         None => b,
                     });
                 }
+                let mut rest = inner.clone();
+                if let Some(si) = status_subject {
+                    self.status_is(&mut rest, si, (OK | END | ERR) & !named);
+                }
                 let o = match other {
-                    Some(b) => self.walk_block(b, inner.clone()),
-                    None => inner.clone(),
+                    Some(b) => self.walk_block(b, rest),
+                    None => rest,
                 };
                 let mut out = match out {
                     Some(x) => join(&x, &o),
@@ -2264,16 +2477,58 @@ impl<'a> C<'a> {
                 not_at_end,
             } => {
                 let what = format!("READ {}", self.p.files[*file].name);
-                self.io(*file, s.line, what, &mut st);
+                self.io_sets(*file, s.line, what, &mut st, OK | END | ERR);
+                let status = self.p.files[*file].status.as_ref().map(|r| r.item);
+                // Until the READ is known to have found a record, the
+                // record area holds nothing that can be counted on: at the
+                // end of the file, or after an error, it was not filled.
                 for r in self.p.files[*file].records.clone() {
-                    self.store_item(r, false, &mut st);
+                    self.forget(r, &mut st);
+                    let it = &self.p.items[r];
+                    st.assigned.clear_range(it.offset, it.total());
                 }
                 if let Some(r) = into {
-                    self.store(r, &mut st, sid);
+                    self.subscripts(r, &st, sid, true);
                 }
-                let a = self.branch(at_end, &st);
-                let b = self.branch(not_at_end, &st);
-                join(&a, &b)
+                if let Some(si) = status {
+                    let whole_into = into.as_ref().filter(|r| r.subs.is_empty()).map(|r| r.item);
+                    st.reads.insert(si, (*file, whole_into));
+                }
+                let dead = State {
+                    dead: true,
+                    ..st.clone()
+                };
+                // A record was found.
+                let mut found = st.clone();
+                if let Some(si) = status {
+                    found.status.insert(si, OK);
+                }
+                self.record_read(&mut found, *file);
+                if let Some(r) = into {
+                    self.store(r, &mut found, sid);
+                }
+                let found = self.branch(not_at_end, &found);
+                // The end of the file. With no FILE STATUS and no AT END,
+                // the run stops there.
+                let mut ended = st.clone();
+                if let Some(si) = status {
+                    ended.status.insert(si, END);
+                }
+                let ended = match at_end {
+                    Some(b) => self.walk_block(b, ended),
+                    None if status.is_some() => ended,
+                    None => dead.clone(),
+                };
+                // An error: only a FILE STATUS lets the run go on.
+                let failed = match status {
+                    Some(si) => {
+                        let mut e = st.clone();
+                        e.status.insert(si, ERR);
+                        e
+                    }
+                    None => dead,
+                };
+                join(&join(&found, &ended), &failed)
             }
             S::Write { rec, from } | S::Rewrite { rec, from } => {
                 match from {
@@ -2451,6 +2706,13 @@ fn fig_text(f: &Fig) -> String {
         Fig::Low => "LOW-VALUES".into(),
         Fig::Quote => "QUOTE".into(),
         Fig::All(s) => format!("ALL \"{}\"", s),
+    }
+}
+
+fn strip_expr(e: &Expr) -> &Expr {
+    match e {
+        Expr::Paren(e) => strip_expr(e),
+        e => e,
     }
 }
 

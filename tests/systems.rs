@@ -112,6 +112,23 @@ fn system(name: &str, program: &str) -> common::Ran {
             }
         }
     }
+    // A program with no finding does none of the things the checks are
+    // there for: the monitored run saw no digit dropped, no storage read
+    // before it was set, no FILE STATUS left unread.
+    let built = cobol_neo::build(&src, program, Level::Strict).expect("strict builds");
+    let dir = common::workdir(&format!("system-{}-monitored", name));
+    for (file, bytes) in &data {
+        std::fs::write(dir.join(file), bytes).unwrap();
+    }
+    let run = cobol_neo::interp::run(&built.lowered, &dir);
+    assert!(run.error.is_none(), "{:?}", run.error);
+    assert_eq!(
+        run.trace,
+        cobol_neo::interp::Trace::default(),
+        "{}: the run did what no check reported",
+        name
+    );
+
     // Nothing is written that the model does not expect.
     for f in ran.files.keys() {
         assert!(

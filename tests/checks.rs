@@ -2083,3 +2083,184 @@ fn a_name_is_a_paragraph_or_data_not_both() {
         d
     );
 }
+
+// ---- 5: the record after a READ ----
+
+fn reading(body: &[&'static str]) -> Src {
+    let mut b = vec!["@P0", "OPEN INPUT F", "IF NOT FS-OK STOP RUN END-IF"];
+    b.extend_from_slice(body);
+    Src {
+        neo: false,
+        files: vec![
+            "SELECT F ASSIGN TO \"f.dat\"",
+            "    ORGANIZATION IS LINE SEQUENTIAL",
+            "    FILE STATUS IS FS.",
+        ],
+        fd: vec!["FD  F.", "01  REC PIC X(10)."],
+        data: vec![
+            "01  FS PIC XX.",
+            "    88  FS-OK VALUE \"00\".",
+            "    88  FS-EOF VALUE \"10\".",
+            "01  W PIC X(10).",
+            "01  INTO-W PIC X(10).",
+        ],
+        body: b,
+    }
+}
+
+#[test]
+fn neo5_the_record_is_not_there_until_the_read_is_known_to_have_found_one() {
+    // Straight after a READ nothing says it found a record.
+    let s = reading(&["READ F", "MOVE REC TO W", "STOP RUN."]);
+    s.finds("NEO5", "MOVE REC TO W");
+    // At the end of the file there is none, whatever was read before.
+    let s = reading(&[
+        "READ F",
+        "IF FS-OK",
+        "    MOVE REC TO W",
+        "END-IF",
+        "READ F",
+        "IF FS-EOF",
+        "    MOVE REC TO W TRUNCATED",
+        "END-IF",
+        "STOP RUN.",
+    ]);
+    assert_eq!(s.findings("NEO5").len(), 1, "{:#?}", s.findings("NEO5"));
+    s.finds("NEO5", "MOVE REC TO W TRUNCATED");
+    let s = reading(&[
+        "READ F",
+        "    AT END MOVE REC TO W",
+        "END-READ",
+        "STOP RUN.",
+    ]);
+    s.finds("NEO5", "AT END MOVE REC TO W");
+    // An error that is not the end leaves none either.
+    let s = reading(&[
+        "READ F",
+        "IF NOT FS-EOF",
+        "    MOVE REC TO W",
+        "END-IF",
+        "STOP RUN.",
+    ]);
+    s.finds("NEO5", "MOVE REC TO W");
+    // INTO is filled only when the record is.
+    let s = reading(&["READ F INTO INTO-W", "MOVE INTO-W TO W", "STOP RUN."]);
+    s.finds("NEO5", "MOVE INTO-W TO W");
+}
+
+#[test]
+fn neo5_quiet_where_the_read_is_known_to_have_found_a_record() {
+    for body in [
+        // The usual loop: errors stop the run, the end stops the loop.
+        vec![
+            "PERFORM READ-ONE",
+            "PERFORM UNTIL FS-EOF",
+            "    MOVE REC TO W",
+            "    PERFORM READ-ONE",
+            "END-PERFORM",
+            "STOP RUN.",
+            "@READ-ONE",
+            "READ F",
+            "IF NOT FS-OK AND NOT FS-EOF",
+            "    STOP RUN",
+            "END-IF.",
+        ],
+        vec![
+            "READ F",
+            "IF FS = \"00\"",
+            "    MOVE REC TO W",
+            "END-IF",
+            "STOP RUN.",
+        ],
+        vec![
+            "READ F",
+            "IF FS NOT = \"00\"",
+            "    STOP RUN",
+            "END-IF",
+            "MOVE REC TO W",
+            "STOP RUN.",
+        ],
+        vec![
+            "READ F",
+            "    NOT AT END MOVE REC TO W",
+            "END-READ",
+            "STOP RUN.",
+        ],
+        vec![
+            "READ F",
+            "EVALUATE FS",
+            "    WHEN \"00\" MOVE REC TO W",
+            "    WHEN \"10\" CONTINUE",
+            "    WHEN OTHER STOP RUN",
+            "END-EVALUATE",
+            "STOP RUN.",
+        ],
+        vec![
+            "READ F",
+            "EVALUATE TRUE",
+            "    WHEN FS-OK MOVE REC TO W",
+            "    WHEN OTHER CONTINUE",
+            "END-EVALUATE",
+            "STOP RUN.",
+        ],
+        vec![
+            "READ F INTO INTO-W",
+            "IF FS-OK",
+            "    MOVE INTO-W TO W",
+            "    MOVE REC TO W",
+            "END-IF",
+            "STOP RUN.",
+        ],
+        vec![
+            "READ F",
+            "IF FS-EOF OR NOT FS-OK",
+            "    STOP RUN",
+            "END-IF",
+            "MOVE REC TO W",
+            "STOP RUN.",
+        ],
+    ] {
+        let s = reading(&body);
+        let about: Vec<_> = s.findings("NEO5");
+        assert!(about.is_empty(), "{:?}: {:#?}", body, about);
+    }
+}
+
+#[test]
+fn neo5_a_file_with_no_status_goes_on_only_with_a_record() {
+    // With no FILE STATUS an error stops the run, and so does the end of
+    // the file unless AT END takes it.
+    let mut s = reading(&[
+        "READ F",
+        "    AT END GO TO DONE",
+        "END-READ",
+        "MOVE REC TO W.",
+        "@DONE",
+        "STOP RUN.",
+    ]);
+    s.files = vec![
+        "SELECT F ASSIGN TO \"f.dat\"",
+        "    ORGANIZATION IS LINE SEQUENTIAL.",
+    ];
+    s.body = vec![
+        "@P0",
+        "OPEN INPUT F",
+        "READ F",
+        "    AT END GO TO DONE",
+        "END-READ",
+        "MOVE REC TO W.",
+        "@DONE",
+        "STOP RUN.",
+    ];
+    s.clean("NEO5");
+    s.body = vec![
+        "@P0",
+        "OPEN INPUT F",
+        "READ F",
+        "    AT END DISPLAY \"END\"",
+        "END-READ",
+        "MOVE REC TO W",
+        "STOP RUN.",
+    ];
+    s.finds("NEO5", "MOVE REC TO W");
+}

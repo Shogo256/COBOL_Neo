@@ -144,7 +144,10 @@ fn part_lookup_with_alter_and_subscripts() {
 #[test]
 fn pay_file_of_packed_decimal() {
     let o = same_as_original("payslip.cbl", &[]);
-    assert_eq!(o.codes, ["NEO1", "NEO2", "NEO6", "NEO8"]);
+    // NEO5: the READ has AT END for the end of the file, but nothing looks
+    // at the FILE STATUS, so after an error the record would be used
+    // though it was never filled.
+    assert_eq!(o.codes, ["NEO1", "NEO2", "NEO5", "NEO6", "NEO8"]);
     assert!(
         o.displayed.lines().count() == 7 && o.displayed.contains("DEPT "),
         "{}",
