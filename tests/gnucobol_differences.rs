@@ -1,0 +1,178 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! Where GnuCOBOL 3.2 and the reference interpreter part. The differential
+//! tests found these; the generated tests stay away from them, and the
+//! README lists them. Each test here shows one difference as it stands, so
+//! that a GnuCOBOL that behaves otherwise is noticed.
+mod common;
+
+use cobol_neo::diag::Level;
+
+/// What a program displays in the reference interpreter and under GnuCOBOL.
+fn both(name: &str, data: &[&str], body: &[&str]) -> (String, String) {
+    let mut src = String::from("       IDENTIFICATION DIVISION.\n       PROGRAM-ID. DIFFERS.\n       DATA DIVISION.\n       WORKING-STORAGE SECTION.\n");
+    for l in data {
+        src.push_str(&format!("       {}\n", l));
+    }
+    src.push_str("       PROCEDURE DIVISION.\n       MAIN-PARA.\n");
+    for l in body {
+        src.push_str(&format!("           {}\n", l));
+    }
+    src.push_str("           STOP RUN.\n");
+    assert!(
+        src.lines().all(|l| l.len() <= 72),
+        "a line of the test program passes column 72"
+    );
+    let built = cobol_neo::build(&src, name, Level::Warn).unwrap_or_else(|d| panic!("{:#?}", d));
+    let dir = common::workdir(name);
+    let (rd, gd) = (dir.join("reference"), dir.join("gnucobol"));
+    std::fs::create_dir_all(&rd).unwrap();
+    std::fs::create_dir_all(&gd).unwrap();
+    let r = common::run_reference(&built.lowered, &rd, &[]);
+    let g = common::run_cobol(&built.output.cobol, &gd, &[]);
+    (
+        String::from_utf8_lossy(&r.stdout).into_owned(),
+        String::from_utf8_lossy(&g.stdout).into_owned(),
+    )
+}
+
+/// ADD or SUBTRACT of one operand into a COMP-3 item, with ROUNDED and no
+/// MODE: GnuCOBOL 3.2 cuts the fraction off instead of rounding. Literals
+/// alone count as one operand, since the compiler adds them up first. A
+/// zoned receiver, a MODE, GIVING and COMPUTE all round.
+#[test]
+fn rounded_is_ignored_adding_one_operand_to_comp_3() {
+    let (r, g) = both(
+        "differs-rounded",
+        &[
+            "01  P PIC 9 COMP-3 VALUE 2.",
+            "01  Z PIC 9 VALUE 2.",
+            "01  Q PIC 9 COMP-3 VALUE 2.",
+            "01  M PIC 9 COMP-3 VALUE 2.",
+            "01  C PIC 9 COMP-3 VALUE 2.",
+        ],
+        &[
+            "SUBTRACT 0.333 FROM P ROUNDED",
+            "SUBTRACT 0.333 FROM Z ROUNDED",
+            "ADD 0.25 0.25 TO Q ROUNDED",
+            "SUBTRACT 0.333 FROM M ROUNDED MODE IS NEAREST-AWAY-FROM-ZERO",
+            "COMPUTE C ROUNDED = C - 0.333",
+            "DISPLAY P \" \" Z \" \" Q \" \" M \" \" C",
+        ],
+    );
+    assert_eq!(r, "2 2 3 2 2\n", "1.667 rounds to 2, and 2.5 to 3");
+    assert_eq!(
+        g, "1 2 2 2 2\n",
+        "GnuCOBOL 3.2: no rounding into COMP-3 in the first and third"
+    );
+}
+
+/// A COMP-3 item of an even number of digits has room for one more in its
+/// bytes. MOVE, and ADD or SUBTRACT of one operand, can leave a digit there
+/// under GnuCOBOL 3.2. The value read back is the same (the digit is
+/// ignored); the bytes are not, which a group move or a file would show.
+#[test]
+fn comp_3_of_even_length_keeps_a_digit_in_its_bytes() {
+    let (r, g) = both(
+        "differs-even",
+        &[
+            "01  G.",
+            "    05  P PIC S9(2) COMP-3 VALUE 5.",
+            "01  H.",
+            "    05  Q PIC S9(2) COMP-3 VALUE 5.",
+            "01  W PIC S9(4).",
+        ],
+        &[
+            "ADD 123 TO P",
+            "COMPUTE Q = Q + 123",
+            "MOVE P TO W",
+            "DISPLAY P \" \" Q \" \" W",
+            "IF G = H DISPLAY \"SAME BYTES\" END-IF",
+            "MOVE 123 TO P",
+            "MOVE 23 TO Q",
+            "IF G = H DISPLAY \"SAME BYTES AFTER MOVE\" END-IF",
+        ],
+    );
+    assert_eq!(
+        r, "+28 +28 +0028\nSAME BYTES\nSAME BYTES AFTER MOVE\n",
+        "128 and 123 cut to two digits"
+    );
+    assert_eq!(
+        g, "+28 +28 +0028\n",
+        "GnuCOBOL 3.2: the same values, but a third digit in the bytes"
+    );
+}
+
+/// ROUNDED MODE IS PROHIBITED: a result that fits exactly is stored. Under
+/// GnuCOBOL 3.2 the item is left alone whenever the expression has more
+/// fraction digits than the item, even if they are all zero.
+#[test]
+fn prohibited_refuses_an_exact_result() {
+    let (r, g) = both(
+        "differs-prohibited",
+        &[
+            "01  A PIC 9V9 VALUE 5.5.",
+            "01  R PIC 99 VALUE 10.",
+            "01  S PIC 99 VALUE 10.",
+            "01  T PIC 99 VALUE 10.",
+        ],
+        &[
+            "COMPUTE R ROUNDED MODE IS PROHIBITED = A * 2",
+            "COMPUTE S ROUNDED MODE IS PROHIBITED = A",
+            "COMPUTE T ROUNDED MODE IS PROHIBITED = A * 200",
+            "DISPLAY R \" \" S \" \" T",
+        ],
+    );
+    assert_eq!(
+        r, "11 10 10\n",
+        "11.0 is exact and is stored; 5.5 and 1100 do not fit and are not"
+    );
+    assert_eq!(g, "10 10 10\n", "GnuCOBOL 3.2: 11.0 is refused as well");
+}
+
+/// A product with the literal 0 is worked out by GnuCOBOL 3.2 when it
+/// compiles, so a division by zero in the other factor is never seen.
+#[test]
+fn a_product_with_literal_zero_hides_a_division_by_zero() {
+    let (r, g) = both(
+        "differs-zero",
+        &[
+            "01  N PIC 9 VALUE 5.",
+            "01  Z PIC 9 VALUE 0.",
+            "01  R PIC 99 VALUE 77.",
+        ],
+        &[
+            "COMPUTE R = N / Z * 0",
+            "    ON SIZE ERROR DISPLAY \"SIZE ERROR\"",
+            "END-COMPUTE",
+            "DISPLAY R",
+        ],
+    );
+    assert_eq!(r, "SIZE ERROR\n77\n");
+    assert_eq!(g, "00\n", "GnuCOBOL 3.2: no size error, and zero is stored");
+}
+
+/// The sign of a zero. A negative value whose digits are all dropped is
+/// stored by GnuCOBOL 3.2 as zero with a negative sign; the reference
+/// interpreter stores zero positive. The two compare and display alike; the
+/// difference shows only in the bytes.
+#[test]
+fn a_zero_can_carry_a_negative_sign() {
+    let (r, g) = both(
+        "differs-negative-zero",
+        &[
+            "01  G.",
+            "    05  S PIC S9(2) VALUE 5.",
+            "01  T PIC S9(4) VALUE -1000.",
+        ],
+        &[
+            "MOVE T TO S",
+            "IF S = 0 DISPLAY \"ZERO\" END-IF",
+            "DISPLAY S \" [\" G \"]\"",
+        ],
+    );
+    assert_eq!(r, "ZERO\n+00 [00]\n");
+    assert_eq!(
+        g, "ZERO\n+00 [0p]\n",
+        "GnuCOBOL 3.2: the zone of the last digit says negative"
+    );
+}

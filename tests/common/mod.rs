@@ -1,0 +1,222 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! What the tests share: GnuCOBOL, scratch directories, and the two ways of
+//! running a program. A missing GnuCOBOL fails the tests; it never skips
+//! them.
+#![allow(dead_code)]
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::OnceLock;
+
+use cobol_neo::diag::{Level, Sev};
+
+pub struct Cobc {
+    pub bin: String,
+    /// Where libcob is, when it is not on the loader's path.
+    pub libdir: Option<String>,
+    pub version: String,
+}
+
+pub fn cobc() -> &'static Cobc {
+    static C: OnceLock<Cobc> = OnceLock::new();
+    C.get_or_init(|| {
+        let bin = std::env::var("COBNEO_COBC").unwrap_or_else(|_| "cobc".to_string());
+        let out = Command::new(&bin).arg("--version").output().unwrap_or_else(|e| {
+            panic!(
+                "GnuCOBOL is required and was not found ({}: {}). These tests compile the generated COBOL; \
+                 they do not skip. Put cobc on the PATH or set COBNEO_COBC.",
+                bin, e
+            )
+        });
+        assert!(out.status.success(), "{} --version failed", bin);
+        let version = String::from_utf8_lossy(&out.stdout).lines().next().unwrap_or("").to_string();
+        let info = Command::new(&bin).arg("--info").output().expect("cobc --info");
+        let info = String::from_utf8_lossy(&info.stdout).into_owned();
+        let libdir = info
+            .lines()
+            .find(|l| l.trim_start().starts_with("COB_LIBS"))
+            .and_then(|l| l.split_whitespace().find(|w| w.starts_with("-L")))
+            .map(|w| w[2..].to_string());
+        Cobc { bin, libdir, version }
+    })
+}
+
+/// A fresh directory under the target directory.
+pub fn workdir(name: &str) -> PathBuf {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create a scratch directory");
+    dir
+}
+
+#[derive(Debug, PartialEq)]
+pub struct Ran {
+    pub stdout: Vec<u8>,
+    pub code: i32,
+    /// The files in the working directory afterwards, the program aside.
+    pub files: BTreeMap<String, Vec<u8>>,
+}
+
+fn files_in(dir: &Path) -> BTreeMap<String, Vec<u8>> {
+    let mut out = BTreeMap::new();
+    for e in std::fs::read_dir(dir).expect("read the scratch directory") {
+        let e = e.expect("a directory entry");
+        let name = e.file_name().to_string_lossy().into_owned();
+        if name == "prog" || name == "prog.cob" {
+            continue;
+        }
+        out.insert(name, std::fs::read(e.path()).expect("read a file"));
+    }
+    out
+}
+
+fn seed(dir: &Path, inputs: &[(&str, &[u8])]) {
+    for (name, data) in inputs {
+        std::fs::write(dir.join(name), data).expect("write an input file");
+    }
+}
+
+/// Compile COBOL with GnuCOBOL and run it in `dir`.
+pub fn run_cobol(cobol: &str, dir: &Path, inputs: &[(&str, &[u8])]) -> Ran {
+    let c = cobc();
+    seed(dir, inputs);
+    std::fs::write(dir.join("prog.cob"), cobol).expect("write the COBOL");
+    let mut cmd = Command::new(&c.bin);
+    cmd.current_dir(dir)
+        .args(["-x", "-std=default", "-o", "prog", "prog.cob"]);
+    if let Some(l) = &c.libdir {
+        cmd.arg("-Q").arg(format!("-Wl,-rpath,{}", l));
+    }
+    let out = cmd.output().expect("run cobc");
+    assert!(
+        out.status.success(),
+        "GnuCOBOL refused the COBOL:\n{}\n---- the COBOL ----\n{}",
+        String::from_utf8_lossy(&out.stderr),
+        cobol
+    );
+    let run = Command::new(dir.join("prog"))
+        .current_dir(dir)
+        .output()
+        .expect("run the compiled program");
+    Ran {
+        stdout: run.stdout,
+        code: run.status.code().unwrap_or(-1),
+        files: files_in(dir),
+    }
+}
+
+/// Run a lowered program in the reference interpreter, in `dir`.
+pub fn run_reference(p: &cobol_neo::ast::Program, dir: &Path, inputs: &[(&str, &[u8])]) -> Ran {
+    seed(dir, inputs);
+    let r = cobol_neo::interp::run(p, dir);
+    if let Some(e) = &r.error {
+        panic!("the reference interpreter stopped: {}", e);
+    }
+    Ran {
+        stdout: r.stdout,
+        code: r.code,
+        files: files_in(dir),
+    }
+}
+
+fn show(b: &[u8]) -> String {
+    b.iter()
+        .map(|&c| {
+            if (0x20..0x7f).contains(&c) || c == b'\n' {
+                (c as char).to_string()
+            } else {
+                format!("\\x{:02x}", c)
+            }
+        })
+        .collect()
+}
+
+/// The first line where two outputs part, each side shown.
+fn first_difference(a: &[u8], b: &[u8]) -> String {
+    let (la, lb): (Vec<&[u8]>, Vec<&[u8]>) = (
+        a.split(|c| *c == b'\n').collect(),
+        b.split(|c| *c == b'\n').collect(),
+    );
+    for i in 0..la.len().max(lb.len()) {
+        let (x, y) = (
+            la.get(i).copied().unwrap_or(b"<nothing>"),
+            lb.get(i).copied().unwrap_or(b"<nothing>"),
+        );
+        if x != y {
+            return format!(
+                "line {} of the output:\n  reference interpreter: {}\n  GnuCOBOL:              {}",
+                i + 1,
+                show(x),
+                show(y)
+            );
+        }
+    }
+    "no difference".to_string()
+}
+
+pub fn assert_same(what: &str, reference: &Ran, gnucobol: &Ran) {
+    assert!(
+        reference.stdout == gnucobol.stdout,
+        "{}: DISPLAY output differs at {}",
+        what,
+        first_difference(&reference.stdout, &gnucobol.stdout)
+    );
+    assert_eq!(
+        reference.code, gnucobol.code,
+        "{}: the exit status differs",
+        what
+    );
+    let names: Vec<&String> = reference.files.keys().collect();
+    let gnames: Vec<&String> = gnucobol.files.keys().collect();
+    assert_eq!(names, gnames, "{}: different files were left behind", what);
+    for (n, data) in &reference.files {
+        assert!(
+            *data == gnucobol.files[n],
+            "{}: file {} differs\n---- reference interpreter ----\n{}\n---- GnuCOBOL ----\n{}",
+            what,
+            n,
+            show(data),
+            show(&gnucobol.files[n])
+        );
+    }
+}
+
+/// Translate a source at `warn`, then run the result both ways and compare.
+/// Returns what the program displayed.
+pub fn differential(name: &str, src: &str, inputs: &[(&str, &[u8])]) -> Ran {
+    differential_at(name, src, inputs, Level::Warn)
+}
+
+/// The same at a given level. At `strict` the source must be free of
+/// findings (notes of generated checks aside).
+pub fn differential_at(name: &str, src: &str, inputs: &[(&str, &[u8])], level: Level) -> Ran {
+    let built = match cobol_neo::build(src, name, level) {
+        Ok(b) => b,
+        Err(d) => panic!(
+            "{}: not translated:\n{}",
+            name,
+            d.iter()
+                .map(|d| d.render(name))
+                .collect::<Vec<_>>()
+                .join("\n")
+        ),
+    };
+    assert!(built.diags.iter().all(|d| d.sev != Sev::Error));
+    if level == Level::Strict {
+        assert!(
+            built.diags.iter().all(|d| d.sev == Sev::Note),
+            "{}: findings at strict: {:#?}",
+            name,
+            built.diags
+        );
+    }
+    let dir = workdir(name);
+    let (rd, gd) = (dir.join("reference"), dir.join("gnucobol"));
+    std::fs::create_dir_all(&rd).unwrap();
+    std::fs::create_dir_all(&gd).unwrap();
+    let reference = run_reference(&built.lowered, &rd, inputs);
+    let gnu = run_cobol(&built.output.cobol, &gd, inputs);
+    assert_same(name, &reference, &gnu);
+    reference
+}

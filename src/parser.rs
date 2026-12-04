@@ -1,0 +1,2597 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! Tokens to a program. Anything outside the supported range is refused with
+//! its line; nothing is passed through unread.
+
+use std::collections::HashMap;
+
+use crate::ast::*;
+use crate::diag::Diag;
+use crate::lexer::{lex, Tk, Token};
+use crate::num::{Dec, Round};
+use crate::reserved::is_reserved;
+
+type R<T> = Result<T, Diag>;
+
+const VERBS: [&str; 21] = [
+    "MOVE", "COMPUTE", "ADD", "SUBTRACT", "MULTIPLY", "DIVIDE", "IF", "EVALUATE", "PERFORM", "GO",
+    "ALTER", "OPEN", "READ", "WRITE", "REWRITE", "CLOSE", "DISPLAY", "STOP", "GOBACK", "EXIT",
+    "CONTINUE",
+];
+const NEO_VERBS: [&str; 2] = ["SET", "VALIDATE"];
+const UNSUPPORTED_VERBS: [&str; 30] = [
+    "ACCEPT",
+    "CALL",
+    "CANCEL",
+    "COPY",
+    "DELETE",
+    "ENTRY",
+    "EXEC",
+    "EXECUTE",
+    "INITIALIZE",
+    "INSPECT",
+    "INVOKE",
+    "MERGE",
+    "RELEASE",
+    "RETURN",
+    "SEARCH",
+    "SORT",
+    "START",
+    "STRING",
+    "UNSTRING",
+    "XML",
+    "JSON",
+    "NEXT",
+    "ALLOCATE",
+    "FREE",
+    "GENERATE",
+    "INITIATE",
+    "TERMINATE",
+    "USE",
+    "REPLACE",
+    "UNLOCK",
+];
+
+fn is_verb(up: &str) -> bool {
+    VERBS.contains(&up) || NEO_VERBS.contains(&up) || UNSUPPORTED_VERBS.contains(&up)
+}
+
+/// A word that can stand alone before a period as a statement. VALIDATE and
+/// SET cannot (they need operands), so alone they are paragraph names, as
+/// they may be in COBOL written before COBOL Neo.
+fn is_statement_word(up: &str) -> bool {
+    is_verb(up) && up != "VALIDATE" && up != "SET"
+}
+
+enum Found {
+    Item(ItemId),
+    Cond(usize),
+}
+
+struct P {
+    t: Vec<Token>,
+    i: usize,
+    prog: Program,
+    names: HashMap<String, Vec<ItemId>>,
+    cond_names: HashMap<String, Vec<usize>>,
+    file_names: HashMap<String, usize>,
+    /// FILE STATUS names, resolved once the data division is read.
+    status_names: Vec<(usize, String, Line)>,
+    /// DISCRIMINATED BY names, resolved the same way.
+    disc_names: Vec<(ItemId, String, Line)>,
+    /// The subject and operator of the last relation, for abbreviated ones.
+    abbrev: Vec<Option<(Expr, RelOp)>>,
+}
+
+pub fn parse(src: &str) -> Result<Program, Diag> {
+    let lexed = lex(src)?;
+    let mut p = P {
+        t: lexed.toks,
+        i: 0,
+        prog: Program::default(),
+        names: HashMap::new(),
+        cond_names: HashMap::new(),
+        file_names: HashMap::new(),
+        status_names: Vec::new(),
+        disc_names: Vec::new(),
+        abbrev: Vec::new(),
+    };
+    p.prog.comments = lexed.comments;
+    p.program()?;
+    Ok(p.prog)
+}
+
+impl P {
+    // ---- the cursor ----
+
+    fn tok(&self) -> &Token {
+        &self.t[self.i]
+    }
+
+    fn at(&self, n: usize) -> &Token {
+        &self.t[(self.i + n).min(self.t.len() - 1)]
+    }
+
+    fn line(&self) -> Line {
+        self.tok().line
+    }
+
+    fn is(&self, w: &str) -> bool {
+        self.tok().kind == Tk::Word && self.tok().up == w
+    }
+
+    fn is_at(&self, n: usize, w: &str) -> bool {
+        self.at(n).kind == Tk::Word && self.at(n).up == w
+    }
+
+    fn is_any(&self, ws: &[&str]) -> bool {
+        self.tok().kind == Tk::Word && ws.contains(&self.tok().up.as_str())
+    }
+
+    fn is_op(&self, o: &str) -> bool {
+        self.tok().kind == Tk::Op && self.tok().text == o
+    }
+
+    fn eat(&mut self, w: &str) -> bool {
+        if self.is(w) {
+            self.i += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn eat_any(&mut self, ws: &[&str]) -> bool {
+        if self.is_any(ws) {
+            self.i += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn shown(&self) -> String {
+        match self.tok().kind {
+            Tk::Eof => "the end of the source".to_string(),
+            Tk::Str => format!("\"{}\"", self.tok().text),
+            _ => format!("'{}'", self.tok().text),
+        }
+    }
+
+    fn syntax<T>(&self, msg: impl Into<String>) -> R<T> {
+        Err(Diag::syntax(self.line(), msg))
+    }
+
+    fn unsupported<T>(&self, what: impl Into<String>) -> R<T> {
+        Err(Diag::unsupported(self.line(), what))
+    }
+
+    fn expect(&mut self, w: &str) -> R<()> {
+        if self.eat(w) {
+            Ok(())
+        } else {
+            self.syntax(format!("{} expected, found {}", w, self.shown()))
+        }
+    }
+
+    fn expect_dot(&mut self) -> R<()> {
+        if self.tok().kind == Tk::Dot {
+            self.i += 1;
+            Ok(())
+        } else {
+            self.syntax(format!("a period expected, found {}", self.shown()))
+        }
+    }
+
+    fn word(&mut self, what: &str) -> R<Token> {
+        if self.tok().kind == Tk::Word {
+            let t = self.tok().clone();
+            self.i += 1;
+            Ok(t)
+        } else {
+            self.syntax(format!("{} expected, found {}", what, self.shown()))
+        }
+    }
+
+    // ---- the divisions ----
+
+    fn program(&mut self) -> R<()> {
+        if !self.eat_any(&["IDENTIFICATION", "ID"]) {
+            if self.is_any(&["COPY", "REPLACE", "CBL", "PROCESS"]) {
+                return self.unsupported(format!(
+                    "{} before the IDENTIFICATION DIVISION",
+                    self.tok().up
+                ));
+            }
+            return self.syntax(format!(
+                "IDENTIFICATION DIVISION expected, found {}",
+                self.shown()
+            ));
+        }
+        self.expect("DIVISION")?;
+        self.expect_dot()?;
+        self.expect("PROGRAM-ID")?;
+        if self.tok().kind == Tk::Dot {
+            self.i += 1;
+        }
+        self.prog.line = self.line();
+        self.prog.name = match self.tok().kind {
+            Tk::Word | Tk::Str => self.tok().text.clone(),
+            _ => return self.syntax(format!("a program name expected, found {}", self.shown())),
+        };
+        self.i += 1;
+        self.eat("IS");
+        if self.eat("NEO") {
+            self.prog.neo = true;
+            self.eat("PROGRAM");
+        } else if self.is_any(&["INITIAL", "COMMON", "RECURSIVE"]) {
+            return self.unsupported(format!("PROGRAM-ID ... {}", self.tok().up));
+        }
+        self.expect_dot()?;
+
+        // Comment paragraphs of the identification division are read and dropped.
+        const HEADS: [&str; 9] = [
+            "AUTHOR",
+            "INSTALLATION",
+            "DATE-WRITTEN",
+            "DATE-COMPILED",
+            "SECURITY",
+            "REMARKS",
+            "ENVIRONMENT",
+            "DATA",
+            "PROCEDURE",
+        ];
+        while self.is_any(&HEADS[..6]) {
+            self.i += 1;
+            while self.tok().kind != Tk::Eof
+                && !(self.is_any(&HEADS)
+                    && (self.at(1).kind == Tk::Dot || self.is_at(1, "DIVISION")))
+            {
+                self.i += 1;
+            }
+        }
+
+        if self.is("ENVIRONMENT") {
+            self.i += 1;
+            self.expect("DIVISION")?;
+            self.expect_dot()?;
+            self.environment()?;
+        }
+        if self.is("DATA") {
+            self.i += 1;
+            self.expect("DIVISION")?;
+            self.expect_dot()?;
+            self.data_division()?;
+        }
+        self.finish_data()?;
+        if !self.is("PROCEDURE") {
+            return self.syntax(format!(
+                "PROCEDURE DIVISION expected, found {}",
+                self.shown()
+            ));
+        }
+        self.prog.proc_line = self.line();
+        self.i += 1;
+        self.expect("DIVISION")?;
+        if self.is_any(&["USING", "RETURNING"]) {
+            return self.unsupported("PROCEDURE DIVISION USING / RETURNING (parameters)");
+        }
+        self.expect_dot()?;
+        self.procedure()?;
+        if self.is("END") && self.is_at(1, "PROGRAM") {
+            self.i += 2;
+            if matches!(self.tok().kind, Tk::Word | Tk::Str) {
+                self.i += 1;
+            }
+            self.expect_dot()?;
+        }
+        if self.tok().kind != Tk::Eof {
+            if self.is_any(&["IDENTIFICATION", "ID"]) {
+                return self.unsupported("more than one program in a source file");
+            }
+            return self.syntax(format!(
+                "the end of the program expected, found {}",
+                self.shown()
+            ));
+        }
+        Ok(())
+    }
+
+    fn environment(&mut self) -> R<()> {
+        if self.is("CONFIGURATION") {
+            self.i += 1;
+            self.expect("SECTION")?;
+            self.expect_dot()?;
+            loop {
+                if self.is_any(&["SOURCE-COMPUTER", "OBJECT-COMPUTER"]) {
+                    // Documentation only; read and dropped.
+                    self.i += 1;
+                    self.expect_dot()?;
+                    const NEXT: [&str; 7] = [
+                        "SOURCE-COMPUTER",
+                        "OBJECT-COMPUTER",
+                        "SPECIAL-NAMES",
+                        "REPOSITORY",
+                        "INPUT-OUTPUT",
+                        "DATA",
+                        "PROCEDURE",
+                    ];
+                    while self.tok().kind != Tk::Eof && !self.is_any(&NEXT) {
+                        if self.is("DEBUGGING") {
+                            return self.unsupported("WITH DEBUGGING MODE");
+                        }
+                        self.i += 1;
+                    }
+                } else if self.is_any(&["SPECIAL-NAMES", "REPOSITORY"]) {
+                    return self.unsupported(format!("the {} paragraph", self.tok().up));
+                } else {
+                    break;
+                }
+            }
+        }
+        if self.is("INPUT-OUTPUT") {
+            self.i += 1;
+            self.expect("SECTION")?;
+            self.expect_dot()?;
+            if self.is("FILE-CONTROL") {
+                self.i += 1;
+                self.expect_dot()?;
+                while self.is("SELECT") {
+                    self.select()?;
+                }
+            }
+            if self.is("I-O-CONTROL") {
+                return self.unsupported("the I-O-CONTROL paragraph");
+            }
+        }
+        Ok(())
+    }
+
+    fn select(&mut self) -> R<()> {
+        let line = self.line();
+        self.i += 1;
+        if self.is("OPTIONAL") {
+            return self.unsupported("SELECT OPTIONAL");
+        }
+        let name = self.word("a file name")?;
+        if is_reserved(&name.up) {
+            return Err(Diag::syntax(
+                line,
+                format!("{} is a reserved word and cannot name a file", name.text),
+            ));
+        }
+        self.expect("ASSIGN")?;
+        self.eat("TO");
+        let assign = match self.tok().kind {
+            Tk::Str => Assign::Literal(self.tok().text.clone()),
+            Tk::Word => Assign::Name(self.tok().text.clone()),
+            _ => {
+                return self.syntax(format!(
+                    "a file assignment expected, found {}",
+                    self.shown()
+                ))
+            }
+        };
+        self.i += 1;
+        let mut f = FileDef {
+            line,
+            name: name.text.clone(),
+            assign,
+            line_sequential: false,
+            clauses: Vec::new(),
+            status: None,
+            fd_line: 0,
+            fd_clauses: Vec::new(),
+            records: Vec::new(),
+            rec_size: 0,
+            offset: 0,
+        };
+        let idx = self.prog.files.len();
+        while self.tok().kind != Tk::Dot {
+            if self.eat("ORGANIZATION") {
+                self.eat("IS");
+                if self.eat("LINE") {
+                    f.line_sequential = true;
+                }
+                if !self.eat("SEQUENTIAL") {
+                    return self.unsupported(format!(
+                        "ORGANIZATION {} (only SEQUENTIAL and LINE SEQUENTIAL)",
+                        self.tok().up
+                    ));
+                }
+                f.clauses.push(format!(
+                    "ORGANIZATION IS {}SEQUENTIAL",
+                    if f.line_sequential { "LINE " } else { "" }
+                ));
+            } else if self.eat("ACCESS") {
+                self.eat("MODE");
+                self.eat("IS");
+                if !self.eat("SEQUENTIAL") {
+                    return self
+                        .unsupported(format!("ACCESS MODE {} (only SEQUENTIAL)", self.tok().up));
+                }
+                f.clauses.push("ACCESS MODE IS SEQUENTIAL".to_string());
+            } else if self.is("STATUS") || (self.is("FILE") && self.is_at(1, "STATUS")) {
+                self.eat("FILE");
+                self.i += 1;
+                self.eat("IS");
+                let l = self.line();
+                let n = self.word("the FILE STATUS item")?;
+                self.status_names.push((idx, n.text, l));
+            } else if self.tok().kind == Tk::Word {
+                return self.unsupported(format!("the {} clause of SELECT", self.tok().up));
+            } else {
+                return self.syntax(format!("unexpected {} in SELECT", self.shown()));
+            }
+        }
+        self.expect_dot()?;
+        if self.file_names.insert(name.up.clone(), idx).is_some() {
+            return Err(Diag::syntax(
+                line,
+                format!("file {} is selected twice", name.text),
+            ));
+        }
+        self.prog.files.push(f);
+        Ok(())
+    }
+
+    fn data_division(&mut self) -> R<()> {
+        loop {
+            if self.is("FILE") && self.is_at(1, "SECTION") {
+                self.i += 2;
+                self.expect_dot()?;
+                while self.is_any(&["FD", "SD"]) {
+                    if self.is("SD") {
+                        return self.unsupported("SD (sort files)");
+                    }
+                    self.fd()?;
+                }
+            } else if self.is("WORKING-STORAGE") {
+                self.i += 1;
+                self.expect("SECTION")?;
+                self.expect_dot()?;
+                self.prog.has_working = true;
+                self.entries(Section::Working)?;
+            } else if self.is_any(&[
+                "LOCAL-STORAGE",
+                "LINKAGE",
+                "REPORT",
+                "SCREEN",
+                "COMMUNICATION",
+            ]) && self.is_at(1, "SECTION")
+            {
+                return self.unsupported(format!("the {} SECTION", self.tok().up));
+            } else {
+                return Ok(());
+            }
+        }
+    }
+
+    fn fd(&mut self) -> R<()> {
+        let line = self.line();
+        self.i += 1;
+        let name = self.word("a file name")?;
+        let idx = match self.file_names.get(&name.up) {
+            Some(&i) => i,
+            None => {
+                return Err(Diag::syntax(
+                    line,
+                    format!("FD {} has no SELECT", name.text),
+                ))
+            }
+        };
+        if self.prog.files[idx].fd_line != 0 {
+            return Err(Diag::syntax(
+                line,
+                format!("FD {} appears twice", name.text),
+            ));
+        }
+        let mut clauses: Vec<String> = Vec::new();
+        while self.tok().kind != Tk::Dot {
+            let start = self.i;
+            if self.eat("RECORD") {
+                self.eat("CONTAINS");
+                if self.tok().kind != Tk::Num || self.is_at(1, "TO") {
+                    return self.unsupported("RECORD clauses other than RECORD CONTAINS n CHARACTERS (variable-length records)");
+                }
+                self.i += 1;
+                self.eat("CHARACTERS");
+            } else if self.eat("BLOCK") {
+                self.eat("CONTAINS");
+                if self.tok().kind != Tk::Num || self.is_at(1, "TO") {
+                    return self.syntax("BLOCK CONTAINS needs a number");
+                }
+                self.i += 1;
+                self.eat_any(&["RECORDS", "CHARACTERS"]);
+            } else if self.eat("LABEL") {
+                self.eat_any(&["RECORD", "RECORDS"]);
+                self.eat_any(&["IS", "ARE"]);
+                if !self.eat_any(&["STANDARD", "OMITTED"]) {
+                    return self.unsupported("LABEL RECORDS other than STANDARD or OMITTED");
+                }
+            } else if self.eat("RECORDING") {
+                self.eat("MODE");
+                self.eat("IS");
+                if !self.eat("F") {
+                    return self.unsupported(format!("RECORDING MODE {} (only F)", self.tok().up));
+                }
+            } else if self.eat("DATA") {
+                self.eat_any(&["RECORD", "RECORDS"]);
+                self.eat_any(&["IS", "ARE"]);
+                while self.tok().kind == Tk::Word
+                    && !self.is_any(&["RECORD", "BLOCK", "LABEL", "RECORDING", "DATA"])
+                {
+                    self.i += 1;
+                }
+            } else if self.tok().kind == Tk::Word {
+                return self.unsupported(format!("the {} clause of FD", self.tok().up));
+            } else {
+                return self.syntax(format!("unexpected {} in FD", self.shown()));
+            }
+            let text: Vec<String> = self.t[start..self.i]
+                .iter()
+                .map(|t| t.text.to_ascii_uppercase())
+                .collect();
+            clauses.push(text.join(" "));
+        }
+        self.expect_dot()?;
+        self.prog.files[idx].fd_line = line;
+        self.prog.files[idx].fd_clauses = clauses;
+        self.entries(Section::File(idx))?;
+        if self.prog.files[idx].records.is_empty() {
+            return Err(Diag::syntax(
+                line,
+                format!("FD {} has no record", name.text),
+            ));
+        }
+        Ok(())
+    }
+
+    fn literal(&mut self) -> R<Lit> {
+        let neg = if self.tok().kind == Tk::Op
+            && (self.tok().text == "-" || self.tok().text == "+")
+            && self.at(1).kind == Tk::Num
+        {
+            let s = self.tok().text.clone();
+            self.i += 1;
+            s
+        } else {
+            String::new()
+        };
+        let t = self.tok().clone();
+        match t.kind {
+            Tk::Num => {
+                self.i += 1;
+                let text = format!("{}{}", neg, t.text);
+                match Dec::parse(&text) {
+                    Some(val) => Ok(Lit::Num(NumLit { text, val })),
+                    None => Err(Diag::syntax(
+                        t.line,
+                        format!("'{}' is not a numeric literal", text),
+                    )),
+                }
+            }
+            Tk::Str => {
+                self.i += 1;
+                if t.text.is_empty() {
+                    return Err(Diag::syntax(t.line, "an empty literal"));
+                }
+                Ok(Lit::Str(t.text))
+            }
+            Tk::Word => match self.figurative()? {
+                Some(f) => Ok(Lit::Fig(f)),
+                None => self.syntax(format!("a literal expected, found {}", self.shown())),
+            },
+            _ => self.syntax(format!("a literal expected, found {}", self.shown())),
+        }
+    }
+
+    fn figurative(&mut self) -> R<Option<Fig>> {
+        let f = match self.tok().up.as_str() {
+            _ if self.tok().kind != Tk::Word => return Ok(None),
+            "ZERO" | "ZEROS" | "ZEROES" => Fig::Zero,
+            "SPACE" | "SPACES" => Fig::Space,
+            "HIGH-VALUE" | "HIGH-VALUES" => Fig::High,
+            "LOW-VALUE" | "LOW-VALUES" => Fig::Low,
+            "QUOTE" | "QUOTES" => Fig::Quote,
+            "ALL" => {
+                if self.at(1).kind != Tk::Str || self.at(1).text.is_empty() {
+                    self.i += 1;
+                    return match self.figurative()? {
+                        Some(f) => Ok(Some(f)),
+                        None => self.syntax("ALL needs a literal"),
+                    };
+                }
+                self.i += 1;
+                Fig::All(self.tok().text.clone())
+            }
+            "NULL" | "NULLS" => return self.unsupported("NULL"),
+            _ => return Ok(None),
+        };
+        self.i += 1;
+        Ok(Some(f))
+    }
+
+    fn entries(&mut self, section: Section) -> R<()> {
+        // The open groups: (level, item).
+        let mut stack: Vec<(u32, ItemId)> = Vec::new();
+        let mut last: Option<ItemId> = None;
+        loop {
+            if self.is_any(&["COPY", "REPLACE", "EXEC"]) {
+                return self.unsupported(format!("{} in the DATA DIVISION", self.tok().up));
+            }
+            if self.tok().kind != Tk::Num {
+                return Ok(());
+            }
+            let line = self.line();
+            let level: u32 = match self.tok().text.parse() {
+                Ok(l) => l,
+                Err(_) => {
+                    return self.syntax(format!("'{}' is not a level number", self.tok().text))
+                }
+            };
+            self.i += 1;
+            if level == 88 {
+                let parent = match last {
+                    Some(p) => p,
+                    None => {
+                        return Err(Diag::syntax(
+                            line,
+                            "a level-88 entry needs an item before it",
+                        ))
+                    }
+                };
+                let name = self.word("a condition name")?;
+                if is_reserved(&name.up) {
+                    return Err(Diag::syntax(
+                        line,
+                        format!(
+                            "{} is a reserved word and cannot name a condition",
+                            name.text
+                        ),
+                    ));
+                }
+                if !self.eat_any(&["VALUE", "VALUES"]) {
+                    return self.syntax("a level-88 entry needs VALUE");
+                }
+                self.eat_any(&["IS", "ARE"]);
+                let mut values = Vec::new();
+                while self.tok().kind != Tk::Dot {
+                    let lo = self.literal()?;
+                    let hi = if self.eat_any(&["THRU", "THROUGH"]) {
+                        Some(self.literal()?)
+                    } else {
+                        None
+                    };
+                    values.push((lo, hi));
+                }
+                if values.is_empty() {
+                    return self.syntax("a level-88 entry needs a value");
+                }
+                self.expect_dot()?;
+                let cid = self.prog.conds.len();
+                self.prog.conds.push(Cond88 {
+                    line,
+                    name: name.text.clone(),
+                    parent,
+                    values,
+                });
+                self.prog.items[parent].conds.push(cid);
+                self.cond_names.entry(name.up).or_default().push(cid);
+                continue;
+            }
+            if level == 66 {
+                return Err(Diag::unsupported(line, "level 66 (RENAMES)"));
+            }
+            if !((1..=49).contains(&level) || level == 77) {
+                return Err(Diag::syntax(
+                    line,
+                    format!("{} is not a level number", level),
+                ));
+            }
+            let is_root = level == 1 || level == 77;
+            const CLAUSES: [&str; 22] = [
+                "PIC",
+                "PICTURE",
+                "USAGE",
+                "VALUE",
+                "VALUES",
+                "OCCURS",
+                "REDEFINES",
+                "DISPLAY",
+                "COMP-3",
+                "COMPUTATIONAL-3",
+                "PACKED-DECIMAL",
+                "COMP",
+                "BINARY",
+                "SIGN",
+                "JUSTIFIED",
+                "JUST",
+                "BLANK",
+                "SYNCHRONIZED",
+                "SYNC",
+                "EXTERNAL",
+                "GLOBAL",
+                "INDEXED",
+            ];
+            let name = if self.tok().kind == Tk::Word && !self.is_any(&CLAUSES) {
+                let t = self.tok().text.clone();
+                if is_reserved(&self.tok().up) && self.tok().up != "FILLER" {
+                    return self.syntax(format!(
+                        "{} is a reserved word and cannot name a data item",
+                        t
+                    ));
+                }
+                self.i += 1;
+                t
+            } else {
+                "FILLER".to_string()
+            };
+            while let Some(&(l, _)) = stack.last() {
+                if is_root || l >= level {
+                    stack.pop();
+                } else {
+                    break;
+                }
+            }
+            if is_root {
+                stack.clear();
+            }
+            let parent = stack.last().map(|&(_, id)| id);
+            if !is_root && parent.is_none() {
+                return Err(Diag::syntax(
+                    line,
+                    format!("level {:02} {} is not inside a level-01 item", level, name),
+                ));
+            }
+            let mut it = Item {
+                line,
+                level,
+                name: name.clone(),
+                parent,
+                children: Vec::new(),
+                pic: None,
+                usage: Usage::Display,
+                usage_text: None,
+                occurs: None,
+                redefines: None,
+                discriminator: None,
+                value: None,
+                conds: Vec::new(),
+                untrusted: false,
+                range: None,
+                section,
+                kind: Kind::Group,
+                offset: 0,
+                size: 0,
+                generated: false,
+            };
+            let id = self.prog.items.len();
+            while self.tok().kind != Tk::Dot {
+                let cl = self.line();
+                if self.eat_any(&["PIC", "PICTURE"]) {
+                    self.eat("IS");
+                    if self.tok().kind != Tk::Pic {
+                        return self.syntax("a PICTURE string expected");
+                    }
+                    it.pic = Some(self.tok().up.clone());
+                    self.i += 1;
+                } else if self.is_any(&[
+                    "USAGE",
+                    "DISPLAY",
+                    "COMP-3",
+                    "COMPUTATIONAL-3",
+                    "PACKED-DECIMAL",
+                ]) {
+                    if self.eat("USAGE") {
+                        self.eat("IS");
+                    }
+                    let u = self.tok().up.clone();
+                    it.usage = match u.as_str() {
+                        "DISPLAY" => Usage::Display,
+                        "COMP-3" | "COMPUTATIONAL-3" | "PACKED-DECIMAL" => Usage::Comp3,
+                        _ => {
+                            return self
+                                .unsupported(format!("USAGE {} (only DISPLAY and COMP-3)", u))
+                        }
+                    };
+                    it.usage_text = Some(u);
+                    self.i += 1;
+                } else if self.is_any(&[
+                    "COMP",
+                    "COMPUTATIONAL",
+                    "BINARY",
+                    "COMP-1",
+                    "COMP-2",
+                    "COMP-4",
+                    "COMP-5",
+                    "COMPUTATIONAL-1",
+                    "COMPUTATIONAL-2",
+                    "COMPUTATIONAL-4",
+                    "COMPUTATIONAL-5",
+                    "INDEX",
+                    "POINTER",
+                    "NATIONAL",
+                    "DISPLAY-1",
+                ]) {
+                    return self
+                        .unsupported(format!("USAGE {} (only DISPLAY and COMP-3)", self.tok().up));
+                } else if self.eat_any(&["VALUE", "VALUES"]) {
+                    self.eat_any(&["IS", "ARE"]);
+                    it.value = Some(self.literal()?);
+                } else if self.eat("OCCURS") {
+                    if self.tok().kind != Tk::Num || self.tok().text.contains('.') {
+                        return self.syntax("OCCURS needs a whole number");
+                    }
+                    let n: u32 = self
+                        .tok()
+                        .text
+                        .parse()
+                        .map_err(|_| Diag::syntax(cl, "OCCURS count is too large"))?;
+                    self.i += 1;
+                    if self.is("TO") || self.is("DEPENDING") {
+                        return self
+                            .unsupported("OCCURS ... DEPENDING ON (only fixed-length tables)");
+                    }
+                    self.eat("TIMES");
+                    if self.is_any(&["INDEXED", "ASCENDING", "DESCENDING", "DEPENDING"]) {
+                        return self.unsupported(format!("OCCURS ... {}", self.tok().up));
+                    }
+                    if n == 0 {
+                        return Err(Diag::syntax(cl, "OCCURS 0"));
+                    }
+                    if is_root {
+                        return Err(Diag::syntax(cl, "OCCURS is not allowed at level 01 or 77"));
+                    }
+                    it.occurs = Some(n);
+                } else if self.eat("REDEFINES") {
+                    let target = self.word("the redefined item")?;
+                    let found = self.names.get(&target.up).and_then(|c| {
+                        c.iter()
+                            .rev()
+                            .find(|&&o| {
+                                self.prog.items[o].parent == parent
+                                    && self.prog.items[o].level == level
+                            })
+                            .copied()
+                    });
+                    let found = match found {
+                        Some(f) if is_root && self.prog.items[f].section != section => None,
+                        f => f,
+                    };
+                    match found {
+                        Some(f) => {
+                            if self.prog.items[f].redefines.is_some() {
+                                return Err(Diag::unsupported(cl, "REDEFINES of an item that itself redefines (name the first item)"));
+                            }
+                            it.redefines = Some(f)
+                        }
+                        None => {
+                            return Err(Diag::syntax(
+                                cl,
+                                format!(
+                                    "{} is not an earlier item of level {:02} in the same group",
+                                    target.text, level
+                                ),
+                            ))
+                        }
+                    }
+                    if self.eat("DISCRIMINATED") {
+                        self.eat("BY");
+                        let d = self.word("the discriminating item")?;
+                        self.disc_names.push((id, d.text, cl));
+                    }
+                } else if self.eat("UNTRUSTED") {
+                    if level != 1 {
+                        return Err(Diag::syntax(cl, "UNTRUSTED belongs on a level-01 record"));
+                    }
+                    it.untrusted = true;
+                } else if self.eat("RANGE") {
+                    let lo = self.literal()?;
+                    if !self.eat_any(&["THRU", "THROUGH"]) {
+                        return self.syntax("RANGE low THRU high expected");
+                    }
+                    let hi = self.literal()?;
+                    match (lo, hi) {
+                        (Lit::Num(lo), Lit::Num(hi)) => {
+                            if lo.val.cmp(&hi.val) == std::cmp::Ordering::Greater {
+                                return Err(Diag::syntax(
+                                    cl,
+                                    "RANGE: the low value is above the high value",
+                                ));
+                            }
+                            it.range = Some((lo, hi))
+                        }
+                        _ => return Err(Diag::syntax(cl, "RANGE needs numeric literals")),
+                    }
+                } else if self.tok().kind == Tk::Word {
+                    return self.unsupported(format!(
+                        "the {} clause of a data description",
+                        self.tok().up
+                    ));
+                } else {
+                    return self
+                        .syntax(format!("unexpected {} in a data description", self.shown()));
+                }
+            }
+            self.expect_dot()?;
+            if let Some(p) = parent {
+                self.prog.items[p].children.push(id);
+            } else {
+                match section {
+                    Section::Working => self.prog.working.push(id),
+                    Section::File(f) => {
+                        if level != 1 {
+                            return Err(Diag::syntax(line, "a record of a file must be level 01"));
+                        }
+                        self.prog.files[f].records.push(id)
+                    }
+                }
+            }
+            self.names
+                .entry(name.to_ascii_uppercase())
+                .or_default()
+                .push(id);
+            self.prog.items.push(it);
+            stack.push((level, id));
+            last = Some(id);
+        }
+    }
+
+    /// Types, layout and the cross-references that need the whole division.
+    fn finish_data(&mut self) -> R<()> {
+        let n = self.prog.items.len();
+        for id in 0..n {
+            let (line, name) = (self.prog.items[id].line, self.prog.items[id].name.clone());
+            // USAGE on a group reaches the items under it.
+            if let Some(p) = self.prog.items[id].parent {
+                if self.prog.items[id].usage_text.is_none() {
+                    self.prog.items[id].usage = self.prog.items[p].usage;
+                }
+            }
+            let group = !self.prog.items[id].children.is_empty();
+            let kind = match (&self.prog.items[id].pic, group) {
+                (Some(_), true) => {
+                    return Err(Diag::syntax(
+                        line,
+                        format!("{} has both a PICTURE and items under it", name),
+                    ))
+                }
+                (None, true) => Kind::Group,
+                (None, false) => {
+                    return Err(Diag::syntax(
+                        line,
+                        format!("{} has neither a PICTURE nor items under it", name),
+                    ))
+                }
+                (Some(p), false) => parse_pic(p, line)?,
+            };
+            let it = &mut self.prog.items[id];
+            if kind == Kind::Alnum && it.usage == Usage::Comp3 {
+                if it.usage_text.is_some() {
+                    return Err(Diag::syntax(
+                        line,
+                        format!("{} is alphanumeric and cannot be COMP-3", name),
+                    ));
+                }
+                it.usage = Usage::Display;
+            }
+            it.kind = kind;
+            if it.range.is_some() && !it.is_num() {
+                return Err(Diag::syntax(
+                    line,
+                    format!("RANGE on {}, which is not a numeric item", name),
+                ));
+            }
+            if let Some(v) = it.value.clone() {
+                if it.section != Section::Working {
+                    return Err(Diag::unsupported(line, "VALUE in the FILE SECTION"));
+                }
+                let ok = match (&it.kind, &v) {
+                    (Kind::Group, _) => {
+                        return Err(Diag::unsupported(line, "VALUE on a group item"))
+                    }
+                    (Kind::Num { .. }, Lit::Num(_)) | (Kind::Num { .. }, Lit::Fig(Fig::Zero)) => {
+                        true
+                    }
+                    (Kind::Alnum, Lit::Str(_)) | (Kind::Alnum, Lit::Fig(_)) => true,
+                    _ => false,
+                };
+                if !ok {
+                    return Err(Diag::syntax(
+                        line,
+                        format!("the VALUE of {} does not fit its PICTURE", name),
+                    ));
+                }
+                if let (
+                    Kind::Num {
+                        digits,
+                        scale,
+                        signed,
+                    },
+                    Lit::Num(nl),
+                ) = (&it.kind, &v)
+                {
+                    let (scaled, inexact) = nl.val.to_scale(*scale, Round::Truncation);
+                    let too_big = scaled.abs().cmp(&crate::num::BigInt::pow10(*digits))
+                        != std::cmp::Ordering::Less;
+                    if inexact || too_big || (nl.val.is_neg() && !*signed) {
+                        return Err(Diag::syntax(
+                            line,
+                            format!(
+                                "the VALUE {} does not fit {} (PIC {})",
+                                nl.text,
+                                name,
+                                it.pic.clone().unwrap_or_default()
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+        for id in 0..n {
+            if self.prog.items[id].value.is_some()
+                && self.prog.in_redefinition(id)
+                && self.redefining(id)
+            {
+                return Err(Diag::syntax(
+                    self.prog.items[id].line,
+                    "VALUE inside a REDEFINES",
+                ));
+            }
+        }
+
+        // Layout: file records first, then working storage.
+        let mut cursor = 0usize;
+        for f in 0..self.prog.files.len() {
+            if self.prog.files[f].fd_line == 0 {
+                return Err(Diag::syntax(
+                    self.prog.files[f].line,
+                    format!("file {} has no FD", self.prog.files[f].name),
+                ));
+            }
+            let recs = self.prog.files[f].records.clone();
+            let mut size = 0usize;
+            for (k, &r) in recs.iter().enumerate() {
+                self.layout(r, cursor)?;
+                let s = self.prog.items[r].size;
+                if k > 0 && s != size {
+                    return Err(Diag::unsupported(
+                        self.prog.items[r].line,
+                        format!(
+                            "records of different lengths under one FD ({} and {} bytes)",
+                            size, s
+                        ),
+                    ));
+                }
+                size = s;
+            }
+            for c in self.prog.files[f].fd_clauses.clone() {
+                if let Some(rest) = c.strip_prefix("RECORD ") {
+                    let num: Option<usize> = rest.split(' ').find_map(|w| w.parse().ok());
+                    if num != Some(size) {
+                        return Err(Diag::syntax(
+                            self.prog.files[f].fd_line,
+                            format!("{}, but the record is {} bytes", c, size),
+                        ));
+                    }
+                }
+            }
+            self.prog.files[f].offset = cursor;
+            self.prog.files[f].rec_size = size;
+            cursor += size;
+        }
+        for &r in &self.prog.working.clone() {
+            if let Some(t) = self.prog.items[r].redefines {
+                let off = self.prog.items[t].offset;
+                self.layout(r, off)?;
+                if self.prog.items[r].total() > self.prog.items[t].total() {
+                    return Err(Diag::unsupported(
+                        self.prog.items[r].line,
+                        "a REDEFINES larger than the item it redefines",
+                    ));
+                }
+            } else {
+                self.layout(r, cursor)?;
+                cursor += self.prog.items[r].total();
+            }
+        }
+        self.prog.storage = cursor;
+
+        for (f, name, line) in std::mem::take(&mut self.status_names) {
+            let id = match self.lookup(&name, &[], line)? {
+                Found::Item(id) => id,
+                Found::Cond(_) => {
+                    return Err(Diag::syntax(
+                        line,
+                        format!("{} is a condition name, not a FILE STATUS item", name),
+                    ))
+                }
+            };
+            let it = &self.prog.items[id];
+            let two = match it.kind {
+                Kind::Alnum => it.size == 2,
+                Kind::Num {
+                    digits: 2,
+                    scale: 0,
+                    signed: false,
+                } => it.usage == Usage::Display,
+                _ => false,
+            };
+            if !two || !self.prog.dims(id).is_empty() || it.section != Section::Working {
+                return Err(Diag::syntax(
+                    line,
+                    format!(
+                        "the FILE STATUS item {} must be a two-character item of WORKING-STORAGE",
+                        name
+                    ),
+                ));
+            }
+            self.prog.files[f].status = Some(Ref {
+                item: id,
+                text: name,
+                quals: Vec::new(),
+                subs: Vec::new(),
+                line,
+            });
+        }
+        for (id, name, line) in std::mem::take(&mut self.disc_names) {
+            let d = match self.lookup(&name, &[], line)? {
+                Found::Item(d) => d,
+                Found::Cond(_) => {
+                    return Err(Diag::syntax(
+                        line,
+                        format!(
+                            "{} is a condition name; DISCRIMINATED BY needs the item",
+                            name
+                        ),
+                    ))
+                }
+            };
+            let target = self.prog.items[id]
+                .redefines
+                .expect("only set with REDEFINES");
+            let inside = |a: ItemId| a == d || self.prog.descendants(a).contains(&d);
+            if inside(id)
+                || inside(target)
+                || !self.prog.items[d].children.is_empty()
+                || !self.prog.dims(d).is_empty()
+            {
+                return Err(Diag::syntax(
+                    line,
+                    format!("the discriminator {} must be an elementary item outside the redefined storage, and not in a table", name),
+                ));
+            }
+            self.prog.items[id].discriminator = Some(d);
+        }
+        Ok(())
+    }
+
+    /// True when the item lies in an entry that has a REDEFINES clause.
+    fn redefining(&self, id: ItemId) -> bool {
+        let mut chain = self.prog.ancestors(id);
+        chain.push(id);
+        chain
+            .iter()
+            .any(|&a| self.prog.items[a].redefines.is_some())
+    }
+
+    fn layout(&mut self, id: ItemId, base: usize) -> R<()> {
+        self.prog.items[id].offset = base;
+        let kids = self.prog.items[id].children.clone();
+        if kids.is_empty() {
+            let it = &mut self.prog.items[id];
+            it.size = match it.kind {
+                Kind::Num { digits, .. } => match it.usage {
+                    Usage::Display => digits as usize,
+                    Usage::Comp3 => digits as usize / 2 + 1,
+                },
+                Kind::Alnum => pic_len(it.pic.as_deref().unwrap_or("")),
+                Kind::Group => 0,
+            };
+            return Ok(());
+        }
+        let mut cur = base;
+        for c in kids {
+            if let Some(t) = self.prog.items[c].redefines {
+                let off = self.prog.items[t].offset;
+                self.layout(c, off)?;
+                if self.prog.items[c].total() > self.prog.items[t].total() {
+                    return Err(Diag::unsupported(
+                        self.prog.items[c].line,
+                        "a REDEFINES larger than the item it redefines",
+                    ));
+                }
+            } else {
+                self.layout(c, cur)?;
+                cur += self.prog.items[c].total();
+            }
+        }
+        self.prog.items[id].size = cur - base;
+        Ok(())
+    }
+
+    // ---- names ----
+
+    fn lookup(&self, name: &str, quals: &[String], line: Line) -> R<Found> {
+        let up = name.to_ascii_uppercase();
+        let chain_ok = |start: ItemId, include_self: bool| -> bool {
+            let mut chain: Vec<String> = Vec::new();
+            if include_self {
+                chain.push(self.prog.items[start].name.to_ascii_uppercase());
+            }
+            for a in self.prog.ancestors(start) {
+                chain.push(self.prog.items[a].name.to_ascii_uppercase());
+            }
+            if let Section::File(f) = self.prog.items[start].section {
+                chain.push(self.prog.files[f].name.to_ascii_uppercase());
+            }
+            let mut k = 0;
+            for q in quals {
+                let q = q.to_ascii_uppercase();
+                match chain[k..].iter().position(|c| *c == q) {
+                    Some(p) => k += p + 1,
+                    None => return false,
+                }
+            }
+            true
+        };
+        let mut found: Vec<Found> = Vec::new();
+        if let Some(c) = self.names.get(&up) {
+            found.extend(
+                c.iter()
+                    .filter(|&&id| chain_ok(id, false))
+                    .map(|&id| Found::Item(id)),
+            );
+        }
+        if let Some(c) = self.cond_names.get(&up) {
+            found.extend(
+                c.iter()
+                    .filter(|&&cid| chain_ok(self.prog.conds[cid].parent, true))
+                    .map(|&cid| Found::Cond(cid)),
+            );
+        }
+        match found.len() {
+            1 => Ok(found.pop().expect("one")),
+            0 => Err(Diag::syntax(line, format!("{} is not defined", name))),
+            _ => Err(Diag::syntax(
+                line,
+                format!("{} is defined more than once; qualify it with OF", name),
+            )),
+        }
+    }
+
+    fn known_name(&self) -> bool {
+        self.tok().kind == Tk::Word
+            && (self.names.contains_key(&self.tok().up)
+                || self.cond_names.contains_key(&self.tok().up))
+    }
+
+    fn reference(&mut self) -> R<(Found, Ref)> {
+        let t = self.word("a data name")?;
+        if t.up == "FUNCTION" {
+            return Err(Diag::unsupported(t.line, "intrinsic functions"));
+        }
+        if matches!(t.up.as_str(), "LENGTH" | "ADDRESS") && self.is("OF") {
+            return Err(Diag::unsupported(t.line, format!("{} OF", t.up)));
+        }
+        let mut quals = Vec::new();
+        while self.is_any(&["OF", "IN"]) {
+            self.i += 1;
+            quals.push(self.word("a qualifying name")?.text);
+        }
+        let found = self.lookup(&t.text, &quals, t.line)?;
+        let item = match found {
+            Found::Item(id) => id,
+            Found::Cond(c) => self.prog.conds[c].parent,
+        };
+        let need = self.prog.dims(item).len();
+        let mut subs = Vec::new();
+        if self.tok().kind == Tk::LParen {
+            // A colon before the closing parenthesis is reference modification.
+            let mut k = 1;
+            while !matches!(self.at(k).kind, Tk::RParen | Tk::Eof | Tk::Dot) {
+                if self.at(k).kind == Tk::Colon {
+                    return Err(Diag::unsupported(
+                        t.line,
+                        "reference modification (name(start:length))",
+                    ));
+                }
+                k += 1;
+            }
+            if need == 0 {
+                return Err(Diag::syntax(
+                    t.line,
+                    format!("{} is not in a table and takes no subscript", t.text),
+                ));
+            }
+            self.i += 1;
+            while self.tok().kind != Tk::RParen {
+                let sl = self.line();
+                match self.tok().kind {
+                    Tk::Num => {
+                        let v: i64 =
+                            self.tok().text.parse().map_err(|_| {
+                                Diag::syntax(sl, "a subscript must be a whole number")
+                            })?;
+                        self.i += 1;
+                        subs.push(Sub::Lit(v));
+                    }
+                    Tk::Word => {
+                        if self.is("ALL") {
+                            return self.unsupported("the subscript ALL");
+                        }
+                        let (f, r) = self.reference()?;
+                        let ok = matches!(f, Found::Item(_))
+                            && matches!(self.prog.items[r.item].kind, Kind::Num { scale: 0, .. })
+                            && r.subs.is_empty();
+                        if !ok {
+                            return Err(Diag::syntax(sl, format!("the subscript {} must be a whole-number item that is not itself subscripted", r.text)));
+                        }
+                        let mut off = 0i64;
+                        if self.is_op("+") || self.is_op("-") {
+                            let neg = self.is_op("-");
+                            self.i += 1;
+                            if self.tok().kind != Tk::Num || self.tok().text.contains('.') {
+                                return self
+                                    .syntax("a whole number expected after + or - in a subscript");
+                            }
+                            off = self.tok().text.parse().map_err(|_| {
+                                Diag::syntax(sl, "the subscript offset is too large")
+                            })?;
+                            if neg {
+                                off = -off;
+                            }
+                            self.i += 1;
+                        }
+                        subs.push(Sub::Var(Box::new(r), off));
+                    }
+                    _ => {
+                        return self.syntax(format!("a subscript expected, found {}", self.shown()))
+                    }
+                }
+            }
+            self.i += 1;
+            if self.tok().kind == Tk::LParen {
+                return Err(Diag::unsupported(
+                    t.line,
+                    "reference modification (name(start:length))",
+                ));
+            }
+        }
+        if subs.len() != need {
+            return Err(Diag::syntax(
+                t.line,
+                format!(
+                    "{} needs {} subscript{}, but {} given",
+                    t.text,
+                    need,
+                    if need == 1 { "" } else { "s" },
+                    subs.len()
+                ),
+            ));
+        }
+        Ok((
+            found,
+            Ref {
+                item,
+                text: t.text,
+                quals,
+                subs,
+                line: t.line,
+            },
+        ))
+    }
+
+    fn item_ref(&mut self) -> R<Ref> {
+        let line = self.line();
+        match self.reference()? {
+            (Found::Item(_), r) => Ok(r),
+            (Found::Cond(_), r) => Err(Diag::syntax(
+                line,
+                format!("{} is a condition name, not a data item", r.text),
+            )),
+        }
+    }
+
+    fn operand(&mut self) -> R<Operand> {
+        match self.tok().kind {
+            Tk::Num | Tk::Str | Tk::Op => match self.literal()? {
+                Lit::Num(n) => Ok(Operand::Num(n)),
+                Lit::Str(s) => Ok(Operand::Str(s)),
+                Lit::Fig(f) => Ok(Operand::Fig(f)),
+            },
+            Tk::Word => {
+                if let Some(f) = self.figurative()? {
+                    return Ok(Operand::Fig(f));
+                }
+                Ok(Operand::Ref(self.item_ref()?))
+            }
+            _ => self.syntax(format!("an operand expected, found {}", self.shown())),
+        }
+    }
+
+    fn operand_starts(&self) -> bool {
+        match self.tok().kind {
+            Tk::Num | Tk::Str => true,
+            Tk::Op => (self.is_op("-") || self.is_op("+")) && self.at(1).kind == Tk::Num,
+            Tk::Word => {
+                self.names.contains_key(&self.tok().up)
+                    || matches!(
+                        self.tok().up.as_str(),
+                        "ZERO"
+                            | "ZEROS"
+                            | "ZEROES"
+                            | "SPACE"
+                            | "SPACES"
+                            | "HIGH-VALUE"
+                            | "HIGH-VALUES"
+                            | "LOW-VALUE"
+                            | "LOW-VALUES"
+                            | "QUOTE"
+                            | "QUOTES"
+                            | "ALL"
+                    )
+            }
+            _ => false,
+        }
+    }
+
+    fn numeric_operand(&mut self, what: &str) -> R<Operand> {
+        let line = self.line();
+        let o = self.operand()?;
+        self.need_numeric(&o, line, what)?;
+        Ok(o)
+    }
+
+    fn need_numeric(&self, o: &Operand, line: Line, what: &str) -> R<()> {
+        let ok = match o {
+            Operand::Num(_) | Operand::Fig(Fig::Zero) => true,
+            Operand::Ref(r) => self.prog.items[r.item].is_num(),
+            _ => false,
+        };
+        if ok {
+            Ok(())
+        } else {
+            Err(Diag::syntax(line, format!("{} must be numeric", what)))
+        }
+    }
+
+    // ---- expressions and conditions ----
+
+    fn expr(&mut self) -> R<Expr> {
+        let mut left = self.term()?;
+        while self.is_op("+") || self.is_op("-") {
+            let op = self.tok().text.chars().next().expect("operator");
+            let line = self.line();
+            self.i += 1;
+            let right = self.term()?;
+            self.arith_ok(&left, line)?;
+            self.arith_ok(&right, line)?;
+            left = Expr::Bin(Box::new(left), op, Box::new(right));
+        }
+        Ok(left)
+    }
+
+    fn term(&mut self) -> R<Expr> {
+        let mut left = self.factor()?;
+        loop {
+            if self.is_op("**") {
+                return self.unsupported("exponentiation (**)");
+            }
+            if !(self.is_op("*") || self.is_op("/")) {
+                return Ok(left);
+            }
+            let op = self.tok().text.chars().next().expect("operator");
+            let line = self.line();
+            self.i += 1;
+            let right = self.factor()?;
+            self.arith_ok(&left, line)?;
+            self.arith_ok(&right, line)?;
+            left = Expr::Bin(Box::new(left), op, Box::new(right));
+        }
+    }
+
+    fn factor(&mut self) -> R<Expr> {
+        let line = self.line();
+        if self.is_op("-") || self.is_op("+") {
+            let neg = self.is_op("-");
+            self.i += 1;
+            let e = self.factor()?;
+            self.arith_ok(&e, line)?;
+            return Ok(if neg { Expr::Neg(Box::new(e)) } else { e });
+        }
+        if self.tok().kind == Tk::LParen {
+            self.i += 1;
+            let e = self.expr()?;
+            if self.tok().kind != Tk::RParen {
+                return self.syntax(format!("')' expected, found {}", self.shown()));
+            }
+            self.i += 1;
+            return Ok(Expr::Paren(Box::new(e)));
+        }
+        Ok(Expr::Op(self.operand()?))
+    }
+
+    fn arith_ok(&self, e: &Expr, line: Line) -> R<()> {
+        match e {
+            Expr::Op(o) => self.need_numeric(o, line, "an operand of arithmetic"),
+            _ => Ok(()),
+        }
+    }
+
+    fn relop_starts(&self, n: usize) -> bool {
+        let t = self.at(n);
+        match t.kind {
+            Tk::Op => matches!(t.text.as_str(), "=" | "<" | ">" | "<=" | ">=" | "<>"),
+            Tk::Word => matches!(t.up.as_str(), "EQUAL" | "EQUALS" | "GREATER" | "LESS"),
+            _ => false,
+        }
+    }
+
+    fn relop(&mut self) -> R<RelOp> {
+        let t = self.tok().clone();
+        self.i += 1;
+        let or_equal = |p: &mut P| {
+            p.eat("THAN");
+            if p.is("OR") && p.is_at(1, "EQUAL") {
+                p.i += 2;
+                p.eat("TO");
+                true
+            } else {
+                false
+            }
+        };
+        Ok(match t.up.as_str() {
+            "=" => RelOp::Eq,
+            "<>" => RelOp::Ne,
+            "<" => RelOp::Lt,
+            ">" => RelOp::Gt,
+            "<=" => RelOp::Le,
+            ">=" => RelOp::Ge,
+            "EQUAL" | "EQUALS" => {
+                self.eat("TO");
+                RelOp::Eq
+            }
+            "GREATER" => {
+                if or_equal(self) {
+                    RelOp::Ge
+                } else {
+                    RelOp::Gt
+                }
+            }
+            "LESS" => {
+                if or_equal(self) {
+                    RelOp::Le
+                } else {
+                    RelOp::Lt
+                }
+            }
+            _ => {
+                return Err(Diag::syntax(
+                    t.line,
+                    format!("a relational operator expected, found '{}'", t.text),
+                ))
+            }
+        })
+    }
+
+    fn cond(&mut self) -> R<Cond> {
+        self.abbrev.push(None);
+        let c = self.cond_or();
+        self.abbrev.pop();
+        c
+    }
+
+    fn cond_or(&mut self) -> R<Cond> {
+        let mut left = self.cond_and()?;
+        while self.eat("OR") {
+            let right = self.cond_and()?;
+            left = Cond::Or(Box::new(left), Box::new(right));
+        }
+        Ok(left)
+    }
+
+    fn cond_and(&mut self) -> R<Cond> {
+        let mut left = self.cond_not()?;
+        while self.eat("AND") {
+            let right = self.cond_not()?;
+            left = Cond::And(Box::new(left), Box::new(right));
+        }
+        Ok(left)
+    }
+
+    fn cond_not(&mut self) -> R<Cond> {
+        if self.is("NOT") && !self.relop_starts(1) {
+            self.i += 1;
+            return Ok(Cond::Not(Box::new(self.cond_not()?)));
+        }
+        if self.tok().kind == Tk::LParen {
+            // Either a condition in parentheses or the start of an expression.
+            let (save, saved) = (self.i, self.abbrev.last().cloned().flatten());
+            self.i += 1;
+            let tried = self.cond_or();
+            if let Ok(c) = tried {
+                if self.tok().kind == Tk::RParen {
+                    self.i += 1;
+                    let goes_on =
+                        self.tok().kind == Tk::Op || self.relop_starts(0) || self.is("IS");
+                    if !goes_on {
+                        return Ok(Cond::Paren(Box::new(c)));
+                    }
+                }
+            }
+            self.i = save;
+            *self.abbrev.last_mut().expect("in a condition") = saved;
+        }
+        self.cond_simple()
+    }
+
+    fn cond_simple(&mut self) -> R<Cond> {
+        let line = self.line();
+        let last = self.abbrev.last().cloned().flatten();
+        // An abbreviated relation that brings its own operator.
+        if let Some((subject, _)) = &last {
+            let not = self.is("NOT") && self.relop_starts(1);
+            if not || self.relop_starts(0) {
+                if not {
+                    self.i += 1;
+                }
+                let op = self.relop()?;
+                let op = if not { op.negate() } else { op };
+                let rhs = self.expr()?;
+                *self.abbrev.last_mut().expect("in a condition") = Some((subject.clone(), op));
+                return Ok(Cond::Rel(subject.clone(), op, rhs));
+            }
+        }
+        if self.tok().kind == Tk::Word
+            && self.cond_names.contains_key(&self.tok().up)
+            && !self.names.contains_key(&self.tok().up)
+        {
+            let (f, r) = self.reference()?;
+            if let Found::Cond(c) = f {
+                return Ok(Cond::Name(c, r));
+            }
+        }
+        let lhs = self.expr()?;
+        let save = self.i;
+        self.eat("IS");
+        let not = self.eat("NOT");
+        if self.eat("NUMERIC") {
+            return match lhs {
+                Expr::Op(Operand::Ref(r)) => Ok(Cond::Numeric(r, not)),
+                _ => Err(Diag::syntax(line, "IS NUMERIC needs a data item")),
+            };
+        }
+        if self.is_any(&[
+            "ALPHABETIC",
+            "ALPHABETIC-LOWER",
+            "ALPHABETIC-UPPER",
+            "DBCS",
+            "KANJI",
+        ]) {
+            return self.unsupported(format!("the class test {}", self.tok().up));
+        }
+        if self.is_any(&["POSITIVE", "NEGATIVE", "ZERO", "ZEROS", "ZEROES"]) {
+            let k = match self.tok().up.as_str() {
+                "POSITIVE" => SignKind::Positive,
+                "NEGATIVE" => SignKind::Negative,
+                _ => SignKind::Zero,
+            };
+            self.i += 1;
+            self.arith_ok(&lhs, line)?;
+            return Ok(Cond::Sign(lhs, k, not));
+        }
+        if self.relop_starts(0) {
+            let op = self.relop()?;
+            let op = if not { op.negate() } else { op };
+            let rhs = self.expr()?;
+            *self.abbrev.last_mut().expect("in a condition") = Some((lhs.clone(), op));
+            return Ok(Cond::Rel(lhs, op, rhs));
+        }
+        self.i = save;
+        match last {
+            Some((subject, op)) => Ok(Cond::Rel(subject, op, lhs)),
+            None => Err(Diag::syntax(
+                line,
+                format!(
+                    "a condition expected, but no relation follows; found {}",
+                    self.shown()
+                ),
+            )),
+        }
+    }
+
+    // ---- the procedure division ----
+
+    fn procedure(&mut self) -> R<()> {
+        if self.is("DECLARATIVES") {
+            return self.unsupported("DECLARATIVES");
+        }
+        // Paragraph names first: PERFORM and GO TO may name a later one.
+        let mut k = self.i;
+        let mut after_dot = true;
+        let mut names: Vec<(String, Line)> = Vec::new();
+        while self.t[k].kind != Tk::Eof {
+            let t = &self.t[k];
+            if after_dot && t.kind == Tk::Word && t.up == "END" && self.t[k + 1].up == "PROGRAM" {
+                break;
+            }
+            if after_dot
+                && t.kind == Tk::Word
+                && (t.up == "IDENTIFICATION" || t.up == "ID")
+                && self.t[k + 1].up == "DIVISION"
+            {
+                // A second program: refused where the statements are read.
+                break;
+            }
+            // END-IF and its kind after a period are not names; END-PARA is.
+            let terminator = t.up.starts_with("END-") && is_reserved(&t.up);
+            if after_dot && t.kind == Tk::Word && !is_statement_word(&t.up) && !terminator {
+                let next = &self.t[k + 1];
+                if next.kind == Tk::Dot {
+                    if is_reserved(&t.up) {
+                        return Err(Diag::syntax(t.line, format!("{} is not a statement, and as a reserved word cannot name a paragraph", t.text)));
+                    }
+                    names.push((t.text.clone(), t.line));
+                } else if next.kind == Tk::Word && next.up == "SECTION" {
+                    return Err(Diag::unsupported(
+                        t.line,
+                        "sections in the PROCEDURE DIVISION",
+                    ));
+                }
+            }
+            after_dot = t.kind == Tk::Dot;
+            k += 1;
+        }
+        let first_named = self.tok().kind == Tk::Word
+            && self.at(1).kind == Tk::Dot
+            && !is_statement_word(&self.tok().up);
+        if !first_named {
+            self.prog.paras.push(Para {
+                line: self.line(),
+                name: String::new(),
+                stmts: Vec::new(),
+            });
+        }
+        for (n, l) in &names {
+            if self.prog.para_index(n).is_some() {
+                return Err(Diag::syntax(
+                    *l,
+                    format!("paragraph {} is defined twice", n),
+                ));
+            }
+            self.prog.paras.push(Para {
+                line: *l,
+                name: n.clone(),
+                stmts: Vec::new(),
+            });
+        }
+        let mut cur = 0usize;
+        loop {
+            if self.tok().kind == Tk::Eof || (self.is("END") && self.is_at(1, "PROGRAM")) {
+                return Ok(());
+            }
+            if self.tok().kind == Tk::Word
+                && self.at(1).kind == Tk::Dot
+                && !is_statement_word(&self.tok().up)
+            {
+                cur = match self.prog.para_index(&self.tok().text) {
+                    Some(c) => c,
+                    None => return self.syntax(format!("{} is not a statement", self.shown())),
+                };
+                self.i += 2;
+                continue;
+            }
+            if self.tok().kind == Tk::Dot {
+                self.i += 1;
+                continue;
+            }
+            let mut stmts = self.block()?;
+            if stmts.is_empty() {
+                if self.is_any(&["IDENTIFICATION", "ID"]) {
+                    return self.unsupported("more than one program in a source file");
+                }
+                return self.syntax(format!("a statement expected, found {}", self.shown()));
+            }
+            self.expect_dot()?;
+            stmts.last_mut().expect("not empty").period = true;
+            self.prog.paras[cur].stmts.extend(stmts);
+        }
+    }
+
+    fn block(&mut self) -> R<Vec<Stmt>> {
+        let mut out = Vec::new();
+        while self.tok().kind == Tk::Word && is_verb(&self.tok().up) {
+            // A paragraph named like a Neo verb, not a statement.
+            if self.at(1).kind == Tk::Dot && !is_statement_word(&self.tok().up) {
+                break;
+            }
+            out.push(self.statement()?);
+        }
+        Ok(out)
+    }
+
+    fn para(&mut self) -> R<usize> {
+        let t = self.word("a paragraph name")?;
+        match self.prog.para_index(&t.text) {
+            Some(p) => Ok(p),
+            None => Err(Diag::syntax(
+                t.line,
+                format!("{} is not a paragraph", t.text),
+            )),
+        }
+    }
+
+    fn file(&mut self) -> R<usize> {
+        let t = self.word("a file name")?;
+        match self.file_names.get(&t.up) {
+            Some(&f) => Ok(f),
+            None => Err(Diag::syntax(t.line, format!("{} is not a file", t.text))),
+        }
+    }
+
+    fn target(&mut self) -> R<Target> {
+        let line = self.line();
+        let r = self.item_ref()?;
+        if !self.prog.items[r.item].is_num() {
+            return Err(Diag::syntax(
+                line,
+                format!(
+                    "{} receives an arithmetic result but is not numeric",
+                    r.text
+                ),
+            ));
+        }
+        let mut t = Target {
+            r,
+            rounded: None,
+            mode_written: false,
+            truncated: false,
+        };
+        loop {
+            if self.eat("ROUNDED") {
+                t.rounded = Some(Round::NearestAwayFromZero);
+                if self.eat("MODE") {
+                    self.eat("IS");
+                    match Round::from_name(&self.tok().up) {
+                        Some(m) => t.rounded = Some(m),
+                        None => {
+                            return self.syntax(format!(
+                                "a rounding mode expected, found {}",
+                                self.shown()
+                            ))
+                        }
+                    }
+                    t.mode_written = true;
+                    self.i += 1;
+                }
+            } else if self.is("TRUNCATED") && !self.names.contains_key("TRUNCATED") {
+                self.i += 1;
+                t.truncated = true;
+            } else {
+                return Ok(t);
+            }
+        }
+    }
+
+    fn targets(&mut self) -> R<Vec<Target>> {
+        let mut out = vec![self.target()?];
+        while self.tok().kind == Tk::Word && self.names.contains_key(&self.tok().up) {
+            out.push(self.target()?);
+        }
+        Ok(out)
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn size_handlers(&mut self) -> R<(Option<Vec<Stmt>>, Option<Vec<Stmt>>)> {
+        let mut on = None;
+        let mut not = None;
+        if self.is("SIZE") || (self.is("ON") && self.is_at(1, "SIZE")) {
+            self.eat("ON");
+            self.i += 1;
+            self.expect("ERROR")?;
+            on = Some(self.block()?);
+        }
+        if self.is("NOT")
+            && (self.is_at(1, "SIZE") || (self.is_at(1, "ON") && self.is_at(2, "SIZE")))
+        {
+            self.i += 1;
+            self.eat("ON");
+            self.i += 1;
+            self.expect("ERROR")?;
+            not = Some(self.block()?);
+        }
+        Ok((on, not))
+    }
+
+    fn perf_ctl(&mut self) -> R<PerfCtl> {
+        let mut test_after = false;
+        let mut test = false;
+        if self.is("TEST") || (self.is("WITH") && self.is_at(1, "TEST")) {
+            self.eat("WITH");
+            self.i += 1;
+            if self.eat("AFTER") {
+                test_after = true;
+            } else {
+                self.expect("BEFORE")?;
+            }
+            test = true;
+        }
+        if self.eat("UNTIL") {
+            return Ok(PerfCtl::Until(self.cond()?, test_after));
+        }
+        if self.eat("VARYING") {
+            let line = self.line();
+            let var = self.item_ref()?;
+            if !self.prog.items[var.item].is_num() {
+                return Err(Diag::syntax(
+                    line,
+                    format!("VARYING {}: not a numeric item", var.text),
+                ));
+            }
+            self.expect("FROM")?;
+            let from = self.numeric_operand("the FROM value")?;
+            self.expect("BY")?;
+            let by = self.numeric_operand("the BY value")?;
+            self.expect("UNTIL")?;
+            let until = self.cond()?;
+            if self.is("AFTER") {
+                return self.unsupported("PERFORM VARYING ... AFTER");
+            }
+            return Ok(PerfCtl::Varying {
+                var,
+                from,
+                by,
+                until,
+                test_after,
+            });
+        }
+        if test {
+            return self.syntax("WITH TEST needs UNTIL or VARYING");
+        }
+        if self.is_at(1, "TIMES") && self.operand_starts() {
+            let n = self.numeric_operand("the number of TIMES")?;
+            self.i += 1;
+            return Ok(PerfCtl::Times(n));
+        }
+        Ok(PerfCtl::Once)
+    }
+
+    fn record_ref(&mut self, verb: &str) -> R<Ref> {
+        let line = self.line();
+        let r = self.item_ref()?;
+        let it = &self.prog.items[r.item];
+        if it.parent.is_some() || !matches!(it.section, Section::File(_)) {
+            return Err(Diag::syntax(
+                line,
+                format!(
+                    "{} needs a level-01 record of a file, and {} is not one",
+                    verb, r.text
+                ),
+            ));
+        }
+        Ok(r)
+    }
+
+    fn statement(&mut self) -> R<Stmt> {
+        let line = self.line();
+        let verb = self.tok().up.clone();
+        if UNSUPPORTED_VERBS.contains(&verb.as_str()) {
+            let what = match verb.as_str() {
+                "NEXT" => "NEXT SENTENCE".to_string(),
+                "EXEC" | "EXECUTE" => "EXEC (embedded SQL, CICS and the like)".to_string(),
+                v => format!("the {} statement", v),
+            };
+            return self.unsupported(what);
+        }
+        self.i += 1;
+        let id = self.prog.next_stmt_id;
+        self.prog.next_stmt_id += 1;
+        let kind = match verb.as_str() {
+            "MOVE" => {
+                if self.is_any(&["CORRESPONDING", "CORR"]) {
+                    return self.unsupported("MOVE CORRESPONDING");
+                }
+                let src = self.operand()?;
+                self.expect("TO")?;
+                let mut dst = Vec::new();
+                loop {
+                    let r = self.item_ref()?;
+                    let tr = self.is("TRUNCATED") && !self.names.contains_key("TRUNCATED");
+                    if tr {
+                        self.i += 1;
+                    }
+                    dst.push((r, tr));
+                    if !(self.tok().kind == Tk::Word && self.names.contains_key(&self.tok().up)) {
+                        break;
+                    }
+                }
+                S::Move(src, dst)
+            }
+            "COMPUTE" => {
+                let targets = self.targets()?;
+                if !(self.is_op("=") || self.is("EQUAL")) {
+                    return self.syntax(format!("'=' expected in COMPUTE, found {}", self.shown()));
+                }
+                self.i += 1;
+                let el = self.line();
+                let expr = self.expr()?;
+                self.arith_ok(&expr, el)?;
+                let (on_error, not_error) = self.size_handlers()?;
+                self.eat("END-COMPUTE");
+                S::Compute {
+                    targets,
+                    expr,
+                    on_error,
+                    not_error,
+                }
+            }
+            "ADD" | "SUBTRACT" | "MULTIPLY" | "DIVIDE" => self.arith(&verb)?,
+            "IF" => {
+                let c = self.cond()?;
+                self.eat("THEN");
+                if self.is("NEXT") {
+                    return self.unsupported("NEXT SENTENCE");
+                }
+                let then = self.block()?;
+                let els = if self.eat("ELSE") {
+                    if self.is("NEXT") {
+                        return self.unsupported("NEXT SENTENCE");
+                    }
+                    Some(self.block()?)
+                } else {
+                    None
+                };
+                if !self.eat("END-IF") && self.tok().kind != Tk::Dot {
+                    return self.syntax(format!(
+                        "END-IF or a period expected, found {}",
+                        self.shown()
+                    ));
+                }
+                S::If(c, then, els)
+            }
+            "EVALUATE" => self.evaluate()?,
+            "PERFORM" => {
+                let named = self.tok().kind == Tk::Word
+                    && self.prog.para_index(&self.tok().text).is_some()
+                    && !(self.is_at(1, "TIMES") && self.names.contains_key(&self.tok().up));
+                if named {
+                    let p = self.para()?;
+                    let thru = if self.eat_any(&["THRU", "THROUGH"]) {
+                        Some(self.para()?)
+                    } else {
+                        None
+                    };
+                    if let Some(q) = thru {
+                        if q < p {
+                            return Err(Diag::syntax(
+                                line,
+                                "PERFORM THRU: the second paragraph comes before the first",
+                            ));
+                        }
+                    }
+                    S::PerformPara(p, thru, self.perf_ctl()?)
+                } else {
+                    let ctl = self.perf_ctl()?;
+                    let body = self.block()?;
+                    if !self.eat("END-PERFORM") {
+                        if matches!(ctl, PerfCtl::Once)
+                            && body.is_empty()
+                            && self.tok().kind == Tk::Word
+                        {
+                            return self.syntax(format!("{} is not a paragraph", self.tok().text));
+                        }
+                        return self
+                            .syntax(format!("END-PERFORM expected, found {}", self.shown()));
+                    }
+                    S::PerformInline(body, ctl)
+                }
+            }
+            "GO" => {
+                self.eat("TO");
+                if self.tok().kind != Tk::Word {
+                    return self.unsupported("GO TO without a paragraph (for ALTER)");
+                }
+                let p = self.para()?;
+                if self.is("DEPENDING")
+                    || (self.tok().kind == Tk::Word
+                        && self.prog.para_index(&self.tok().text).is_some())
+                {
+                    return self.unsupported("GO TO ... DEPENDING ON");
+                }
+                S::GoTo(p)
+            }
+            "ALTER" => {
+                let p = self.para()?;
+                self.expect("TO")?;
+                if self.eat("PROCEED") {
+                    self.expect("TO")?;
+                }
+                let q = self.para()?;
+                if self.tok().kind == Tk::Word && self.prog.para_index(&self.tok().text).is_some() {
+                    return self
+                        .unsupported("ALTER with more than one paragraph (write one ALTER each)");
+                }
+                S::Alter(p, q)
+            }
+            "OPEN" => {
+                let mut list = Vec::new();
+                while self.is_any(&["INPUT", "OUTPUT", "I-O", "EXTEND"]) {
+                    let mode = match self.tok().up.as_str() {
+                        "INPUT" => OpenMode::Input,
+                        "OUTPUT" => OpenMode::Output,
+                        "I-O" => OpenMode::IO,
+                        _ => OpenMode::Extend,
+                    };
+                    self.i += 1;
+                    let mut any = false;
+                    while self.tok().kind == Tk::Word
+                        && self.file_names.contains_key(&self.tok().up)
+                    {
+                        let f = self.file()?;
+                        if mode == OpenMode::IO && self.prog.files[f].line_sequential {
+                            return Err(Diag::unsupported(
+                                line,
+                                "OPEN I-O on a LINE SEQUENTIAL file",
+                            ));
+                        }
+                        list.push((mode, f));
+                        any = true;
+                    }
+                    if !any {
+                        return self
+                            .syntax(format!("a file name expected, found {}", self.shown()));
+                    }
+                }
+                if list.is_empty() {
+                    return self.syntax("OPEN needs INPUT, OUTPUT, I-O or EXTEND");
+                }
+                S::Open(list)
+            }
+            "READ" => {
+                let file = self.file()?;
+                self.eat("NEXT");
+                self.eat("RECORD");
+                let into = if self.eat("INTO") {
+                    Some(self.item_ref()?)
+                } else {
+                    None
+                };
+                if self.is_any(&["KEY", "INVALID"]) {
+                    return self
+                        .unsupported("READ with KEY or INVALID KEY (indexed and relative files)");
+                }
+                let mut at_end = None;
+                let mut not_at_end = None;
+                if self.is("END") || (self.is("AT") && self.is_at(1, "END")) {
+                    self.eat("AT");
+                    self.i += 1;
+                    at_end = Some(self.block()?);
+                }
+                if self.is("NOT")
+                    && (self.is_at(1, "END") || (self.is_at(1, "AT") && self.is_at(2, "END")))
+                {
+                    self.i += 1;
+                    self.eat("AT");
+                    self.i += 1;
+                    not_at_end = Some(self.block()?);
+                }
+                self.eat("END-READ");
+                S::Read {
+                    file,
+                    into,
+                    at_end,
+                    not_at_end,
+                }
+            }
+            "WRITE" | "REWRITE" => {
+                let rec = self.record_ref(&verb)?;
+                let from = if self.eat("FROM") {
+                    Some(self.operand()?)
+                } else {
+                    None
+                };
+                if self.is_any(&["AFTER", "BEFORE", "INVALID", "AT", "END-OF-PAGE", "EOP"]) {
+                    return self.unsupported(format!("{} ... {}", verb, self.tok().up));
+                }
+                if verb == "WRITE" {
+                    self.eat("END-WRITE");
+                    S::Write { rec, from }
+                } else {
+                    if let Section::File(f) = self.prog.items[rec.item].section {
+                        if self.prog.files[f].line_sequential {
+                            return Err(Diag::unsupported(
+                                line,
+                                "REWRITE on a LINE SEQUENTIAL file",
+                            ));
+                        }
+                    }
+                    self.eat("END-REWRITE");
+                    S::Rewrite { rec, from }
+                }
+            }
+            "CLOSE" => {
+                let mut list = Vec::new();
+                while self.tok().kind == Tk::Word && self.file_names.contains_key(&self.tok().up) {
+                    list.push(self.file()?);
+                    if self.is_any(&["WITH", "LOCK", "REEL", "UNIT", "NO"]) {
+                        return self.unsupported(format!("CLOSE ... {}", self.tok().up));
+                    }
+                }
+                if list.is_empty() {
+                    return self.syntax(format!("a file name expected, found {}", self.shown()));
+                }
+                S::Close(list)
+            }
+            "DISPLAY" => {
+                let mut ops = Vec::new();
+                while self.operand_starts() {
+                    ops.push(self.operand()?);
+                }
+                if ops.is_empty() {
+                    return self.syntax(format!(
+                        "DISPLAY needs something to display, found {}",
+                        self.shown()
+                    ));
+                }
+                if self.eat("UPON") && !self.eat_any(&["CONSOLE", "SYSOUT"]) {
+                    return self.unsupported(format!("DISPLAY UPON {}", self.tok().up));
+                }
+                let mut no_adv = false;
+                if self.is("NO") || (self.is("WITH") && self.is_at(1, "NO")) {
+                    self.eat("WITH");
+                    self.i += 1;
+                    self.expect("ADVANCING")?;
+                    no_adv = true;
+                }
+                self.eat("END-DISPLAY");
+                S::Display(ops, no_adv)
+            }
+            "STOP" => {
+                if !self.eat("RUN") {
+                    return self.unsupported("STOP literal");
+                }
+                S::StopRun
+            }
+            "GOBACK" => S::Goback,
+            "EXIT" => {
+                if self.is_any(&["PARAGRAPH", "PERFORM", "SECTION", "METHOD", "FUNCTION"]) {
+                    return self.unsupported(format!("EXIT {}", self.tok().up));
+                }
+                if self.eat("PROGRAM") {
+                    S::Goback
+                } else {
+                    S::Exit
+                }
+            }
+            "CONTINUE" => S::Continue,
+            "SET" => {
+                let mut list = Vec::new();
+                while self.known_name() {
+                    match self.reference()? {
+                        (Found::Cond(c), r) => list.push((c, r)),
+                        _ => {
+                            return Err(Diag::unsupported(
+                                line,
+                                "SET for anything but a condition name TO TRUE",
+                            ))
+                        }
+                    }
+                }
+                if list.is_empty() {
+                    return self.unsupported("SET for anything but a condition name TO TRUE");
+                }
+                self.expect("TO")?;
+                if !self.eat("TRUE") {
+                    return self.unsupported("SET condition TO FALSE");
+                }
+                S::SetTrue(list)
+            }
+            "VALIDATE" => {
+                let target = self.item_ref()?;
+                let root = self.prog.root(target.item);
+                if !self.prog.items[root].untrusted {
+                    return Err(Diag::syntax(
+                        line,
+                        format!("VALIDATE {}: it is not in an UNTRUSTED record", target.text),
+                    ));
+                }
+                let mut all = self.prog.descendants(target.item);
+                all.push(target.item);
+                all.extend(self.prog.ancestors(target.item));
+                if all.iter().any(|&d| self.prog.items[d].occurs.is_some()) {
+                    return Err(Diag::unsupported(
+                        line,
+                        "VALIDATE of data in a table (OCCURS)",
+                    ));
+                }
+                self.eat("ON");
+                self.expect("INVALID")?;
+                let invalid = self.block()?;
+                let mut not_invalid = Vec::new();
+                if self.is("NOT") {
+                    self.i += 1;
+                    self.eat("ON");
+                    self.expect("INVALID")?;
+                    not_invalid = self.block()?;
+                }
+                self.expect("END-VALIDATE")?;
+                S::Validate {
+                    target,
+                    invalid,
+                    not_invalid,
+                }
+            }
+            _ => return Err(Diag::syntax(line, format!("{} is not a statement", verb))),
+        };
+        Ok(Stmt {
+            id,
+            line,
+            period: false,
+            generated: false,
+            kind,
+        })
+    }
+
+    fn arith(&mut self, verb: &str) -> R<S> {
+        if self.is_any(&["CORRESPONDING", "CORR"]) {
+            return self.unsupported(format!("{} CORRESPONDING", verb));
+        }
+        let (v, link): (Verb, &[&str]) = match verb {
+            "ADD" => (Verb::Add, &["TO"]),
+            "SUBTRACT" => (Verb::Subtract, &["FROM"]),
+            "MULTIPLY" => (Verb::Multiply, &["BY"]),
+            _ => (Verb::Divide, &["INTO", "BY"]),
+        };
+        let mut a = Arith {
+            verb: v,
+            ops: Vec::new(),
+            second: None,
+            by: false,
+            giving: false,
+            targets: Vec::new(),
+            remainder: None,
+            on_error: None,
+            not_error: None,
+        };
+        a.ops
+            .push(self.numeric_operand("an operand of arithmetic")?);
+        while self.operand_starts() {
+            a.ops
+                .push(self.numeric_operand("an operand of arithmetic")?);
+        }
+        if v != Verb::Add && v != Verb::Subtract && a.ops.len() != 1 {
+            return self.syntax(format!(
+                "{} takes one operand before {}",
+                verb,
+                link.join(" or ")
+            ));
+        }
+        if self.is_any(link) {
+            a.by = self.is("BY") && v == Verb::Divide;
+            self.i += 1;
+            // Either a receiver, or with GIVING the second operand.
+            let save = self.i;
+            let line = self.line();
+            let o = self.operand()?;
+            if self.is("GIVING") {
+                self.need_numeric(&o, line, "an operand of arithmetic")?;
+                a.second = Some(o);
+            } else {
+                self.i = save;
+                a.targets = self.targets()?;
+            }
+        } else if v != Verb::Add {
+            return self.syntax(format!(
+                "{} expected, found {}",
+                link.join(" or "),
+                self.shown()
+            ));
+        }
+        if self.eat("GIVING") {
+            a.giving = true;
+            a.targets = self.targets()?;
+            if self.eat("REMAINDER") {
+                if v != Verb::Divide {
+                    return self.syntax("REMAINDER belongs to DIVIDE");
+                }
+                let line = self.line();
+                let r = self.item_ref()?;
+                if !self.prog.items[r.item].is_num() {
+                    return Err(Diag::syntax(
+                        line,
+                        format!("the REMAINDER {} is not numeric", r.text),
+                    ));
+                }
+                if a.targets.len() != 1 {
+                    return Err(Diag::syntax(
+                        line,
+                        "DIVIDE with REMAINDER takes one GIVING item",
+                    ));
+                }
+                a.remainder = Some(r);
+            }
+        } else if a.by {
+            return self.syntax("DIVIDE ... BY needs GIVING");
+        }
+        if a.targets.is_empty() {
+            return self.syntax(format!("{} has nothing to receive the result", verb));
+        }
+        let (on, not) = self.size_handlers()?;
+        a.on_error = on;
+        a.not_error = not;
+        self.eat(&format!("END-{}", verb));
+        Ok(S::Arith(a))
+    }
+
+    fn evaluate(&mut self) -> R<S> {
+        let subject = if self.eat("TRUE") {
+            EvalSubject::True
+        } else if self.eat("FALSE") {
+            EvalSubject::False
+        } else {
+            EvalSubject::Expr(self.expr()?)
+        };
+        if self.is("ALSO") {
+            return self.unsupported("EVALUATE ... ALSO");
+        }
+        let mut whens = Vec::new();
+        let mut other = None;
+        while self.is("WHEN") {
+            if self.is_at(1, "OTHER") {
+                self.i += 2;
+                other = Some(self.block()?);
+                break;
+            }
+            let mut items = Vec::new();
+            while self.eat("WHEN") {
+                if self.is("OTHER") {
+                    return self.syntax("WHEN OTHER cannot share statements with another WHEN");
+                }
+                let item = if self.eat("ANY") {
+                    WhenItem::Any
+                } else if matches!(subject, EvalSubject::Expr(_)) {
+                    let not = self.eat("NOT");
+                    let lo = self.expr()?;
+                    let hi = if self.eat_any(&["THRU", "THROUGH"]) {
+                        Some(self.expr()?)
+                    } else {
+                        None
+                    };
+                    WhenItem::Value(not, lo, hi)
+                } else {
+                    WhenItem::Cond(self.cond()?)
+                };
+                if self.is("ALSO") {
+                    return self.unsupported("EVALUATE ... ALSO");
+                }
+                items.push(item);
+            }
+            whens.push((items, self.block()?));
+        }
+        if whens.is_empty() && other.is_none() {
+            return self.syntax("EVALUATE needs a WHEN");
+        }
+        if !self.eat("END-EVALUATE") && self.tok().kind != Tk::Dot {
+            return self.syntax(format!(
+                "END-EVALUATE or a period expected, found {}",
+                self.shown()
+            ));
+        }
+        Ok(S::Evaluate {
+            subject,
+            whens,
+            other,
+        })
+    }
+}
+
+fn pic_len(pic: &str) -> usize {
+    let b = pic.as_bytes();
+    let mut n = 0usize;
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'(' {
+            let end = pic[i..].find(')').map(|p| i + p).unwrap_or(b.len());
+            let rep: usize = pic[i + 1..end].parse().unwrap_or(1);
+            n += rep.saturating_sub(1);
+            i = end + 1;
+        } else {
+            if b[i] == b'X' || b[i] == b'9' {
+                n += 1;
+            }
+            i += 1;
+        }
+    }
+    n
+}
+
+/// PIC 9 / S9 / V / X only; anything else is refused.
+fn parse_pic(pic: &str, line: Line) -> R<Kind> {
+    let b = pic.as_bytes();
+    let mut i = 0;
+    let mut signed = false;
+    let (mut int, mut frac, mut alnum) = (0u32, 0u32, 0u32);
+    let mut seen_v = false;
+    if !b.is_empty() && b[0] == b'S' {
+        signed = true;
+        i = 1;
+    }
+    while i < b.len() {
+        let c = b[i];
+        i += 1;
+        let mut rep = 1u32;
+        if i < b.len() && b[i] == b'(' {
+            let end = match pic[i..].find(')') {
+                Some(p) => i + p,
+                None => {
+                    return Err(Diag::syntax(
+                        line,
+                        format!("PICTURE {}: '(' is not closed", pic),
+                    ))
+                }
+            };
+            rep = match pic[i + 1..end].parse() {
+                Ok(r) if r > 0 => r,
+                _ => {
+                    return Err(Diag::syntax(
+                        line,
+                        format!("PICTURE {}: a bad repeat count", pic),
+                    ))
+                }
+            };
+            i = end + 1;
+        }
+        match c {
+            b'9' => {
+                if seen_v {
+                    frac += rep
+                } else {
+                    int += rep
+                }
+            }
+            b'V' => {
+                if seen_v || rep != 1 {
+                    return Err(Diag::syntax(
+                        line,
+                        format!("PICTURE {}: more than one V", pic),
+                    ));
+                }
+                seen_v = true;
+            }
+            b'X' => alnum += rep,
+            _ => {
+                return Err(Diag::unsupported(
+                    line,
+                    format!(
+                        "PICTURE {} (only 9, S, V and X; '{}' is not one of them)",
+                        pic, c as char
+                    ),
+                ))
+            }
+        }
+    }
+    if alnum > 0 {
+        if int + frac > 0 || signed || seen_v {
+            return Err(Diag::unsupported(
+                line,
+                format!("PICTURE {} (X mixed with 9, S or V)", pic),
+            ));
+        }
+        return Ok(Kind::Alnum);
+    }
+    if int + frac == 0 {
+        return Err(Diag::syntax(line, format!("PICTURE {} holds nothing", pic)));
+    }
+    if int + frac > 18 {
+        return Err(Diag::unsupported(
+            line,
+            format!("PICTURE {}: more than 18 digits", pic),
+        ));
+    }
+    Ok(Kind::Num {
+        digits: int + frac,
+        scale: frac,
+        signed,
+    })
+}

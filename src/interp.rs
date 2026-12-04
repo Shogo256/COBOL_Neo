@@ -1,0 +1,1227 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! The reference interpreter: the meaning of a lowered program, with COBOL's
+//! decimal arithmetic done exactly. It keeps the program's storage as bytes
+//! (zoned and packed decimal as GnuCOBOL lays them out on an ASCII machine),
+//! so what it displays and writes can be compared byte for byte with the
+//! generated COBOL compiled by GnuCOBOL.
+//!
+//! Where COBOL leaves the result open (data that is not numeric in a numeric
+//! item, a subscript out of range) it stops with an error rather than guess.
+
+use std::cmp::Ordering;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+use crate::ast::*;
+use crate::num::{BigInt, Dec, Round};
+
+pub struct RunResult {
+    pub stdout: Vec<u8>,
+    pub code: i32,
+    /// Set when the interpreter refused to go on.
+    pub error: Option<String>,
+}
+
+enum Flow {
+    Next,
+    Goto(usize),
+    Stop,
+}
+
+type R<T> = Result<T, String>;
+
+enum Mode {
+    Closed,
+    Input {
+        data: Vec<u8>,
+        pos: usize,
+        at_end: bool,
+    },
+    Output {
+        path: PathBuf,
+        data: Vec<u8>,
+    },
+    IO {
+        path: PathBuf,
+        data: Vec<u8>,
+        pos: usize,
+        last: Option<usize>,
+        at_end: bool,
+    },
+}
+
+struct I<'a> {
+    p: &'a Program,
+    mem: Vec<u8>,
+    out: Vec<u8>,
+    files: Vec<Mode>,
+    altered: HashMap<usize, usize>,
+    rc: i32,
+    steps: u64,
+    depth: usize,
+    cur_para: usize,
+    dir: PathBuf,
+}
+
+const MAX_STEPS: u64 = 50_000_000;
+
+pub fn run(p: &Program, dir: &Path) -> RunResult {
+    let mut i = I {
+        p,
+        mem: vec![b' '; p.storage],
+        out: Vec::new(),
+        files: p.files.iter().map(|_| Mode::Closed).collect(),
+        altered: HashMap::new(),
+        rc: 0,
+        steps: 0,
+        depth: 0,
+        cur_para: 0,
+        dir: dir.to_path_buf(),
+    };
+    let error = i
+        .init()
+        .and_then(|_| {
+            if p.paras.is_empty() {
+                Ok(Flow::Stop)
+            } else {
+                i.run_range(0, usize::MAX)
+            }
+        })
+        .err();
+    let flush = i.close_all();
+    RunResult {
+        stdout: i.out,
+        code: if error.is_some() { 1 } else { i.rc },
+        error: error.or(flush.err()),
+    }
+}
+
+fn pow10(n: u32) -> BigInt {
+    BigInt::pow10(n)
+}
+
+/// A value as it sits in a numeric item: the digits and the sign.
+fn encode(kind: &Kind, usage: Usage, size: usize, mag: &BigInt, neg: bool) -> Vec<u8> {
+    let (digits, signed) = match kind {
+        Kind::Num { digits, signed, .. } => (*digits as usize, *signed),
+        _ => unreachable!("only numeric items are encoded"),
+    };
+    let d = mag.digits();
+    let d = format!("{}{}", "0".repeat(digits.saturating_sub(d.len())), d);
+    let d = &d.as_bytes()[d.len() - digits..];
+    match usage {
+        Usage::Display => {
+            let mut out = d.to_vec();
+            if signed && neg {
+                let last = out.len() - 1;
+                out[last] += 0x40;
+            }
+            out
+        }
+        Usage::Comp3 => {
+            let mut nibbles: Vec<u8> = vec![0; size * 2 - 1 - digits];
+            nibbles.extend(d.iter().map(|b| b - b'0'));
+            nibbles.push(if !signed {
+                0xF
+            } else if neg {
+                0xD
+            } else {
+                0xC
+            });
+            nibbles.chunks(2).map(|c| (c[0] << 4) | c[1]).collect()
+        }
+    }
+}
+
+/// The digits and sign in a numeric item, or None when it does not hold a number.
+fn decode(kind: &Kind, usage: Usage, bytes: &[u8]) -> Option<(String, bool)> {
+    let signed = matches!(kind, Kind::Num { signed: true, .. });
+    match usage {
+        Usage::Display => {
+            let mut s = String::new();
+            let mut neg = false;
+            for (i, &b) in bytes.iter().enumerate() {
+                if b.is_ascii_digit() {
+                    s.push(b as char);
+                } else if signed && i + 1 == bytes.len() && (0x70..=0x79).contains(&b) {
+                    s.push((b - 0x40) as char);
+                    neg = true;
+                } else {
+                    return None;
+                }
+            }
+            Some((s, neg))
+        }
+        Usage::Comp3 => {
+            let mut s = String::new();
+            for (i, &b) in bytes.iter().enumerate() {
+                let (hi, lo) = (b >> 4, b & 0xF);
+                if hi > 9 {
+                    return None;
+                }
+                s.push((b'0' + hi) as char);
+                if i + 1 == bytes.len() {
+                    // F in a signed item is what a MOVE from an unsigned
+                    // packed item leaves there; it reads as positive.
+                    return match (lo, signed) {
+                        (0xC, true) | (0xF, true) => Some((s, false)),
+                        (0xD, true) => Some((s, true)),
+                        (0xF, false) => Some((s, false)),
+                        _ => None,
+                    };
+                }
+                if lo > 9 {
+                    return None;
+                }
+                s.push((b'0' + lo) as char);
+            }
+            None
+        }
+    }
+}
+
+enum Val {
+    Bytes(Vec<u8>),
+    /// A figurative constant: repeated to whatever length is needed.
+    Fill(Vec<u8>),
+}
+
+impl<'a> I<'a> {
+    fn init(&mut self) -> R<()> {
+        for id in 0..self.p.items.len() {
+            let it = &self.p.items[id];
+            if !it.children.is_empty() {
+                continue;
+            }
+            let mut chain = self.p.ancestors(id);
+            chain.push(id);
+            if chain.iter().any(|&a| self.p.items[a].redefines.is_some()) {
+                continue;
+            }
+            let bytes: Vec<u8> = match (&it.kind, &it.value) {
+                (Kind::Num { scale, .. }, v) => {
+                    let val = match v {
+                        Some(Lit::Num(n)) => n.val.clone(),
+                        _ => Dec::zero(),
+                    };
+                    let (scaled, _) = val.to_scale(*scale, Round::Truncation);
+                    encode(&it.kind, it.usage, it.size, &scaled.abs(), scaled.is_neg())
+                }
+                (_, Some(Lit::Str(s))) => pad(s.as_bytes(), it.size),
+                (_, Some(Lit::Fig(f))) => fill(&fig_bytes(f), it.size),
+                _ => vec![b' '; it.size],
+            };
+            let mut offs = vec![it.offset];
+            for (n, size) in self.p.dims(id) {
+                offs = offs
+                    .iter()
+                    .flat_map(|o| (0..n as usize).map(move |k| o + k * size))
+                    .collect();
+            }
+            for o in offs {
+                self.mem[o..o + it.size].copy_from_slice(&bytes);
+            }
+        }
+        Ok(())
+    }
+
+    // ---- storage ----
+
+    fn addr(&mut self, r: &Ref) -> R<usize> {
+        let mut off = self.p.items[r.item].offset;
+        if r.subs.is_empty() {
+            return Ok(off);
+        }
+        let dims = self.p.dims(r.item);
+        for (k, sub) in r.subs.iter().enumerate() {
+            let v = match sub {
+                Sub::Lit(v) => *v,
+                Sub::Var(v, o) => {
+                    let d = self.num_of(v)?;
+                    let (n, _) = d.to_scale(0, Round::Truncation);
+                    n.to_i64().ok_or_else(|| {
+                        format!("line {}: subscript {} is out of range", r.line, v.text)
+                    })? + o
+                }
+            };
+            if v < 1 || v > dims[k].0 as i64 {
+                return Err(format!(
+                    "line {}: subscript {} of {} is outside 1 to {}",
+                    r.line, v, r.text, dims[k].0
+                ));
+            }
+            off += (v as usize - 1) * dims[k].1;
+        }
+        Ok(off)
+    }
+
+    fn bytes_of(&mut self, r: &Ref) -> R<Vec<u8>> {
+        let off = self.addr(r)?;
+        let it = &self.p.items[r.item];
+        let len = if r.subs.is_empty() {
+            it.total()
+        } else {
+            it.size
+        };
+        Ok(self.mem[off..off + len].to_vec())
+    }
+
+    fn num_at(&self, id: ItemId, off: usize, line: Line) -> R<Dec> {
+        let it = &self.p.items[id];
+        let scale = match it.kind {
+            Kind::Num { scale, .. } => scale,
+            _ => return Err(format!("line {}: {} is not numeric", line, it.name)),
+        };
+        match decode(&it.kind, it.usage, &self.mem[off..off + it.size]) {
+            Some((digits, neg)) => {
+                let v = BigInt::parse(&digits).expect("digits");
+                Ok(Dec {
+                    v: if neg { v.neg() } else { v },
+                    scale,
+                })
+            }
+            None => Err(format!(
+                "line {}: {} does not hold a number; what COBOL does with it is not defined",
+                line, it.name
+            )),
+        }
+    }
+
+    fn num_of(&mut self, r: &Ref) -> R<Dec> {
+        let off = self.addr(r)?;
+        self.num_at(r.item, off, r.line)
+    }
+
+    /// Store into a numeric item as COBOL does. True means a size error:
+    /// the item is left as it was.
+    fn store(&mut self, v: &Dec, r: &Ref, mode: Option<Round>, on_size_error: bool) -> R<bool> {
+        let off = self.addr(r)?;
+        let it = &self.p.items[r.item];
+        let (digits, scale, signed) = match it.kind {
+            Kind::Num {
+                digits,
+                scale,
+                signed,
+            } => (digits, scale, signed),
+            _ => return Err(format!("line {}: {} is not numeric", r.line, it.name)),
+        };
+        let (scaled, inexact) = v.to_scale(scale, mode.unwrap_or(Round::Truncation));
+        // ROUNDED MODE IS PROHIBITED: a value that does not fit exactly is a
+        // size error, with or without ON SIZE ERROR.
+        let prohibited = mode == Some(Round::Prohibited);
+        if prohibited && inexact {
+            return Ok(true);
+        }
+        let neg = scaled.is_neg();
+        let mut mag = scaled.abs();
+        let limit = pow10(digits);
+        if mag.cmp(&limit) != Ordering::Less {
+            if on_size_error || prohibited {
+                return Ok(true);
+            }
+            mag = mag.divrem(&limit).expect("not zero").1;
+        }
+        // Zero is stored with a positive sign, whatever sign the value had
+        // before its digits were dropped. (GnuCOBOL can store a negative
+        // zero there; the two compare and display alike.)
+        let bytes = encode(
+            &it.kind,
+            it.usage,
+            it.size,
+            &mag,
+            neg && signed && !mag.is_zero(),
+        );
+        self.mem[off..off + it.size].copy_from_slice(&bytes);
+        Ok(false)
+    }
+
+    fn put_bytes(&mut self, r: &Ref, src: &Val) -> R<()> {
+        let off = self.addr(r)?;
+        let it = &self.p.items[r.item];
+        let len = if r.subs.is_empty() {
+            it.total()
+        } else {
+            it.size
+        };
+        let bytes = match src {
+            Val::Bytes(b) => pad(b, len),
+            Val::Fill(f) => fill(f, len),
+        };
+        self.mem[off..off + len].copy_from_slice(&bytes);
+        Ok(())
+    }
+
+    // ---- values ----
+
+    fn operand_num(&mut self, o: &Operand, line: Line) -> R<Dec> {
+        match o {
+            Operand::Num(n) => Ok(n.val.clone()),
+            Operand::Fig(Fig::Zero) => Ok(Dec::zero()),
+            Operand::Ref(r) => self.num_of(r),
+            _ => Err(format!(
+                "line {}: an operand of arithmetic is not numeric",
+                line
+            )),
+        }
+    }
+
+    /// None is a size error: a division by zero.
+    fn eval(&mut self, e: &Expr, line: Line) -> R<Option<Dec>> {
+        Ok(match e {
+            Expr::Op(o) => Some(self.operand_num(o, line)?),
+            Expr::Paren(e) => self.eval(e, line)?,
+            Expr::Neg(e) => self.eval(e, line)?.map(|v| v.neg()),
+            Expr::Bin(a, op, b) => {
+                let (a, b) = match (self.eval(a, line)?, self.eval(b, line)?) {
+                    (Some(a), Some(b)) => (a, b),
+                    _ => return Ok(None),
+                };
+                match op {
+                    '+' => Some(a.add(&b)),
+                    '-' => Some(a.sub(&b)),
+                    '*' => Some(a.mul(&b)),
+                    _ => a.div(&b),
+                }
+            }
+        })
+    }
+
+    fn is_numeric_expr(&self, e: &Expr) -> bool {
+        match e {
+            Expr::Op(Operand::Num(_)) | Expr::Op(Operand::Fig(Fig::Zero)) => true,
+            Expr::Op(Operand::Ref(r)) => self.p.items[r.item].is_num(),
+            Expr::Op(_) => false,
+            _ => true,
+        }
+    }
+
+    fn alnum_val(&mut self, e: &Expr, line: Line) -> R<Val> {
+        match e {
+            Expr::Paren(e) => self.alnum_val(e, line),
+            Expr::Op(Operand::Str(s)) => Ok(Val::Bytes(s.as_bytes().to_vec())),
+            Expr::Op(Operand::Fig(f)) => Ok(Val::Fill(fig_bytes(f))),
+            Expr::Op(Operand::Num(n)) => {
+                if n.val.scale != 0 || n.val.is_neg() {
+                    return Err(format!(
+                        "line {}: {} compared with an alphanumeric operand",
+                        line, n.text
+                    ));
+                }
+                Ok(Val::Bytes(
+                    n.text.trim_start_matches('+').as_bytes().to_vec(),
+                ))
+            }
+            Expr::Op(Operand::Ref(r)) => {
+                let it = &self.p.items[r.item];
+                if let Kind::Num { scale, signed, .. } = it.kind {
+                    if scale != 0 || signed || it.usage != Usage::Display {
+                        return Err(format!(
+                            "line {}: {} compared with an alphanumeric operand",
+                            line, r.text
+                        ));
+                    }
+                }
+                Ok(Val::Bytes(self.bytes_of(r)?))
+            }
+            _ => Err(format!(
+                "line {}: arithmetic compared with an alphanumeric operand",
+                line
+            )),
+        }
+    }
+
+    fn compare(&mut self, l: &Expr, r: &Expr, line: Line) -> R<Ordering> {
+        if self.is_numeric_expr(l) && self.is_numeric_expr(r) {
+            return match (self.eval(l, line)?, self.eval(r, line)?) {
+                (Some(a), Some(b)) => Ok(a.cmp(&b)),
+                _ => Err(format!("line {}: division by zero in a condition", line)),
+            };
+        }
+        let (a, b) = (self.alnum_val(l, line)?, self.alnum_val(r, line)?);
+        let (a, b) = match (a, b) {
+            (Val::Bytes(a), Val::Bytes(b)) => {
+                let n = a.len().max(b.len());
+                (pad(&a, n), pad(&b, n))
+            }
+            (Val::Bytes(a), Val::Fill(f)) => {
+                let n = a.len();
+                (a, fill(&f, n))
+            }
+            (Val::Fill(f), Val::Bytes(b)) => (fill(&f, b.len()), b),
+            _ => return Err(format!("line {}: two figurative constants compared", line)),
+        };
+        Ok(a.cmp(&b))
+    }
+
+    fn rel(ord: Ordering, op: RelOp) -> bool {
+        match op {
+            RelOp::Eq => ord == Ordering::Equal,
+            RelOp::Ne => ord != Ordering::Equal,
+            RelOp::Lt => ord == Ordering::Less,
+            RelOp::Le => ord != Ordering::Greater,
+            RelOp::Gt => ord == Ordering::Greater,
+            RelOp::Ge => ord != Ordering::Less,
+        }
+    }
+
+    fn lit_expr(l: &Lit) -> Expr {
+        Expr::Op(match l {
+            Lit::Num(n) => Operand::Num(n.clone()),
+            Lit::Str(s) => Operand::Str(s.clone()),
+            Lit::Fig(f) => Operand::Fig(f.clone()),
+        })
+    }
+
+    fn cond(&mut self, c: &Cond, line: Line) -> R<bool> {
+        Ok(match c {
+            Cond::Rel(l, op, r) => Self::rel(self.compare(l, r, line)?, *op),
+            Cond::Numeric(r, not) => {
+                let it = &self.p.items[r.item];
+                let bytes = self.bytes_of(r)?;
+                let yes = match it.kind {
+                    Kind::Num { .. } => decode(&it.kind, it.usage, &bytes).is_some(),
+                    _ => bytes.iter().all(|b| b.is_ascii_digit()),
+                };
+                yes != *not
+            }
+            Cond::Sign(e, k, not) => {
+                let v = self
+                    .eval(e, line)?
+                    .ok_or_else(|| format!("line {}: division by zero in a condition", line))?;
+                let yes = match k {
+                    SignKind::Positive => !v.is_neg() && !v.is_zero(),
+                    SignKind::Negative => v.is_neg(),
+                    SignKind::Zero => v.is_zero(),
+                };
+                yes != *not
+            }
+            Cond::Name(cid, r) => {
+                let me = Expr::Op(Operand::Ref(Ref {
+                    text: self.p.items[r.item].name.clone(),
+                    ..r.clone()
+                }));
+                let mut hit = false;
+                for (lo, hi) in &self.p.conds[*cid].values {
+                    let lo_e = Self::lit_expr(lo);
+                    hit = match hi {
+                        None => self.compare(&me, &lo_e, line)? == Ordering::Equal,
+                        Some(hi) => {
+                            self.compare(&me, &lo_e, line)? != Ordering::Less
+                                && self.compare(&me, &Self::lit_expr(hi), line)?
+                                    != Ordering::Greater
+                        }
+                    };
+                    if hit {
+                        break;
+                    }
+                }
+                hit
+            }
+            Cond::Not(c) => !self.cond(c, line)?,
+            Cond::Paren(c) => self.cond(c, line)?,
+            Cond::And(a, b) => self.cond(a, line)? && self.cond(b, line)?,
+            Cond::Or(a, b) => self.cond(a, line)? || self.cond(b, line)?,
+        })
+    }
+
+    // ---- MOVE ----
+
+    fn do_move(&mut self, src: &Operand, dst: &Ref, line: Line) -> R<()> {
+        let d = &self.p.items[dst.item];
+        let undefined = |what: &str| -> R<()> {
+            Err(format!(
+                "line {}: MOVE of {} to {}: COBOL does not define the result",
+                line, what, dst.text
+            ))
+        };
+        match (&d.kind, src) {
+            (Kind::Num { .. }, Operand::Num(_)) | (Kind::Num { .. }, Operand::Fig(Fig::Zero)) => {
+                let v = self.operand_num(src, line)?;
+                self.store(&v, dst, None, false)?;
+            }
+            (Kind::Num { .. }, Operand::Ref(r)) => match self.p.items[r.item].kind {
+                Kind::Num { .. } => {
+                    let v = self.num_of(r)?;
+                    // Packed to packed, a sign of F in the source (an
+                    // unsigned item, or a signed one that was itself moved
+                    // from one) is carried into a signed receiver, as
+                    // GnuCOBOL does.
+                    let s = &self.p.items[r.item];
+                    let from = self.addr(r)? + s.size - 1;
+                    let carry = s.usage == Usage::Comp3
+                        && d.usage == Usage::Comp3
+                        && matches!(d.kind, Kind::Num { signed: true, .. })
+                        && self.mem[from] & 0x0F == 0x0F;
+                    self.store(&v, dst, None, false)?;
+                    if carry {
+                        let end = self.addr(dst)? + d.size - 1;
+                        self.mem[end] |= 0x0F;
+                    }
+                }
+                Kind::Alnum => {
+                    let b = self.bytes_of(r)?;
+                    if !b.iter().all(|c| c.is_ascii_digit()) {
+                        return undefined("characters that are not all digits");
+                    }
+                    let v = Dec {
+                        v: BigInt::parse(std::str::from_utf8(&b).expect("digits")).expect("digits"),
+                        scale: 0,
+                    };
+                    self.store(&v, dst, None, false)?;
+                }
+                Kind::Group => {
+                    let b = self.bytes_of(r)?;
+                    self.put_bytes(dst, &Val::Bytes(b))?;
+                }
+            },
+            (Kind::Num { .. }, Operand::Str(s)) => {
+                if !s.bytes().all(|c| c.is_ascii_digit()) {
+                    return undefined("a literal that is not all digits");
+                }
+                let v = Dec {
+                    v: BigInt::parse(s).expect("digits"),
+                    scale: 0,
+                };
+                self.store(&v, dst, None, false)?;
+            }
+            (Kind::Num { .. }, Operand::Fig(_)) => return undefined("a figurative constant"),
+            (_, Operand::Str(s)) => self.put_bytes(dst, &Val::Bytes(s.as_bytes().to_vec()))?,
+            (_, Operand::Fig(f)) => self.put_bytes(dst, &Val::Fill(fig_bytes(f)))?,
+            (k, Operand::Num(n)) => {
+                if n.val.scale != 0 || *k == Kind::Group {
+                    return undefined("a numeric literal");
+                }
+                let digits = n.text.trim_start_matches(['+', '-']).as_bytes().to_vec();
+                self.put_bytes(dst, &Val::Bytes(digits))?;
+            }
+            (k, Operand::Ref(r)) => {
+                let s = &self.p.items[r.item];
+                let bytes = match s.kind {
+                    Kind::Num { scale, .. } if *k == Kind::Alnum => {
+                        if scale != 0 {
+                            return undefined("a number with a fraction");
+                        }
+                        let off = self.addr(r)?;
+                        let v = self.num_at(r.item, off, line)?;
+                        let (digits, _) = match self.p.items[r.item].kind {
+                            Kind::Num { digits, .. } => (digits as usize, 0),
+                            _ => unreachable!(),
+                        };
+                        let text = v.v.digits();
+                        format!("{}{}", "0".repeat(digits.saturating_sub(text.len())), text)
+                            .into_bytes()
+                    }
+                    _ => self.bytes_of(r)?,
+                };
+                self.put_bytes(dst, &Val::Bytes(bytes))?;
+            }
+        }
+        Ok(())
+    }
+
+    // ---- DISPLAY ----
+
+    fn display(&mut self, o: &Operand, line: Line) -> R<Vec<u8>> {
+        Ok(match o {
+            Operand::Str(s) => s.as_bytes().to_vec(),
+            Operand::Num(n) => n.text.as_bytes().to_vec(),
+            Operand::Fig(f) => fig_bytes(f),
+            Operand::Ref(r) => {
+                let it = &self.p.items[r.item];
+                match it.kind {
+                    Kind::Num {
+                        digits,
+                        scale,
+                        signed,
+                    } => {
+                        let off = self.addr(r)?;
+                        let (text, neg) =
+                            match decode(&it.kind, it.usage, &self.mem[off..off + it.size]) {
+                                Some(x) => x,
+                                None => {
+                                    return Err(format!(
+                                "line {}: {} does not hold a number; DISPLAY of it is not defined",
+                                line, r.text
+                            ))
+                                }
+                            };
+                        let text = &text[text.len() - digits as usize..];
+                        let mut s = String::new();
+                        if signed {
+                            let zero = text.bytes().all(|b| b == b'0');
+                            s.push(if neg && !zero { '-' } else { '+' });
+                        }
+                        let int = (digits - scale) as usize;
+                        s.push_str(&text[..int]);
+                        if scale > 0 {
+                            s.push('.');
+                            s.push_str(&text[int..]);
+                        }
+                        s.into_bytes()
+                    }
+                    _ => self.bytes_of(r)?,
+                }
+            }
+        })
+    }
+
+    // ---- files ----
+
+    fn path(&self, f: usize) -> PathBuf {
+        match &self.p.files[f].assign {
+            Assign::Literal(s) => self.dir.join(s),
+            Assign::Name(n) => {
+                for key in [format!("DD_{}", n), format!("dd_{}", n), n.clone()] {
+                    if let Ok(v) = std::env::var(&key) {
+                        return self.dir.join(v);
+                    }
+                }
+                self.dir.join(n)
+            }
+        }
+    }
+
+    /// Record the status. An error with no FILE STATUS item stops the run,
+    /// as the COBOL runtime does.
+    fn status(&mut self, f: usize, code: &str, line: Line, handled: bool) -> R<()> {
+        if let Some(s) = &self.p.files[f].status {
+            let off = self.p.items[s.item].offset;
+            self.mem[off..off + 2].copy_from_slice(code.as_bytes());
+            return Ok(());
+        }
+        if code.as_bytes()[0] >= b'1' && !handled {
+            return Err(format!(
+                "line {}: I/O status {} on {}, which has no FILE STATUS",
+                line, code, self.p.files[f].name
+            ));
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self, f: usize) -> R<()> {
+        match std::mem::replace(&mut self.files[f], Mode::Closed) {
+            Mode::Output { path, data } | Mode::IO { path, data, .. } => {
+                std::fs::write(&path, data)
+                    .map_err(|e| format!("writing {}: {}", path.display(), e))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn close_all(&mut self) -> R<()> {
+        for f in 0..self.files.len() {
+            self.flush(f)?;
+        }
+        Ok(())
+    }
+
+    fn open(&mut self, mode: OpenMode, f: usize, line: Line) -> R<()> {
+        if !matches!(self.files[f], Mode::Closed) {
+            return self.status(f, "41", line, false);
+        }
+        let path = self.path(f);
+        match mode {
+            OpenMode::Output => {
+                self.files[f] = Mode::Output {
+                    path,
+                    data: Vec::new(),
+                }
+            }
+            OpenMode::Extend => match std::fs::read(&path) {
+                Ok(data) => self.files[f] = Mode::Output { path, data },
+                Err(_) => return self.status(f, "35", line, false),
+            },
+            OpenMode::Input | OpenMode::IO => match std::fs::read(&path) {
+                Ok(data) => {
+                    self.files[f] = if mode == OpenMode::Input {
+                        Mode::Input {
+                            data,
+                            pos: 0,
+                            at_end: false,
+                        }
+                    } else {
+                        Mode::IO {
+                            path,
+                            data,
+                            pos: 0,
+                            last: None,
+                            at_end: false,
+                        }
+                    }
+                }
+                Err(_) => return self.status(f, "35", line, false),
+            },
+        }
+        self.status(f, "00", line, false)
+    }
+
+    /// The status of the READ: "00", "10" at the end, or an error.
+    fn read(&mut self, f: usize) -> &'static str {
+        let fd = &self.p.files[f];
+        let (size, base, line_seq) = (fd.rec_size, fd.offset, fd.line_sequential);
+        let (data, pos, at_end, last) = match &mut self.files[f] {
+            Mode::Input { data, pos, at_end } => (data, pos, at_end, None),
+            Mode::IO {
+                data,
+                pos,
+                at_end,
+                last,
+                ..
+            } => (data, pos, at_end, Some(last)),
+            _ => return "47",
+        };
+        if *at_end {
+            return "46";
+        }
+        if *pos >= data.len() {
+            *at_end = true;
+            if let Some(l) = last {
+                *l = None;
+            }
+            return "10";
+        }
+        let rec: Vec<u8> = if line_seq {
+            let end = data[*pos..]
+                .iter()
+                .position(|b| *b == b'\n')
+                .map(|p| *pos + p)
+                .unwrap_or(data.len());
+            let mut l = data[*pos..end].to_vec();
+            if l.last() == Some(&b'\r') {
+                l.pop();
+            }
+            *pos = (end + 1).min(data.len());
+            pad(&l, size)
+        } else {
+            let end = (*pos + size).min(data.len());
+            let r = pad(&data[*pos..end], size);
+            if let Some(l) = last {
+                *l = Some(*pos);
+            }
+            *pos = end;
+            r
+        };
+        self.mem[base..base + size].copy_from_slice(&rec);
+        "00"
+    }
+
+    fn write(&mut self, f: usize, rewrite: bool) -> &'static str {
+        let fd = &self.p.files[f];
+        let rec = self.mem[fd.offset..fd.offset + fd.rec_size].to_vec();
+        match (&mut self.files[f], rewrite) {
+            (Mode::Output { data, .. }, false) => {
+                if fd.line_sequential {
+                    let end = rec
+                        .iter()
+                        .rposition(|b| *b != b' ')
+                        .map(|p| p + 1)
+                        .unwrap_or(0);
+                    data.extend_from_slice(&rec[..end]);
+                    data.push(b'\n');
+                } else {
+                    data.extend_from_slice(&rec);
+                }
+                "00"
+            }
+            (Mode::IO { data, last, .. }, true) => match last.take() {
+                Some(at) if at + rec.len() <= data.len() => {
+                    data[at..at + rec.len()].copy_from_slice(&rec);
+                    "00"
+                }
+                _ => "43",
+            },
+            (_, false) => "48",
+            (_, true) => "49",
+        }
+    }
+
+    // ---- control ----
+
+    fn run_range(&mut self, start: usize, end: usize) -> R<Flow> {
+        self.depth += 1;
+        if self.depth > 2000 {
+            return Err("PERFORM nested more than 2000 deep".into());
+        }
+        let saved = self.cur_para;
+        let mut pc = start;
+        let p = self.p;
+        let flow = loop {
+            if pc >= p.paras.len() {
+                break Flow::Stop;
+            }
+            self.cur_para = pc;
+            match self.block(&p.paras[pc].stmts)? {
+                Flow::Next => {
+                    if pc == end {
+                        break Flow::Next;
+                    }
+                    pc += 1;
+                }
+                Flow::Goto(t) => pc = t,
+                Flow::Stop => break Flow::Stop,
+            }
+        };
+        self.cur_para = saved;
+        self.depth -= 1;
+        Ok(flow)
+    }
+
+    fn block(&mut self, stmts: &[Stmt]) -> R<Flow> {
+        for s in stmts {
+            match self.stmt(s)? {
+                Flow::Next => {}
+                other => return Ok(other),
+            }
+        }
+        Ok(Flow::Next)
+    }
+
+    fn opt(&mut self, b: &Option<Vec<Stmt>>) -> R<Flow> {
+        match b {
+            Some(b) => self.block(b),
+            None => Ok(Flow::Next),
+        }
+    }
+
+    fn body(&mut self, inline: Option<&[Stmt]>, paras: Option<(usize, usize)>) -> R<Flow> {
+        match (inline, paras) {
+            (Some(b), _) => self.block(b),
+            (None, Some((a, z))) => self.run_range(a, z),
+            _ => Ok(Flow::Next),
+        }
+    }
+
+    fn perform(
+        &mut self,
+        ctl: &PerfCtl,
+        inline: Option<&[Stmt]>,
+        paras: Option<(usize, usize)>,
+        line: Line,
+    ) -> R<Flow> {
+        macro_rules! go {
+            () => {
+                match self.body(inline, paras)? {
+                    Flow::Next => {}
+                    other => return Ok(other),
+                }
+            };
+        }
+        match ctl {
+            PerfCtl::Once => go!(),
+            PerfCtl::Times(n) => {
+                let v = self.operand_num(n, line)?;
+                let (count, _) = v.to_scale(0, Round::Truncation);
+                let count = count.to_i64().unwrap_or(0);
+                for _ in 0..count.max(0) {
+                    go!();
+                }
+            }
+            PerfCtl::Until(c, after) => loop {
+                if !*after && self.cond(c, line)? {
+                    break;
+                }
+                go!();
+                if *after && self.cond(c, line)? {
+                    break;
+                }
+            },
+            PerfCtl::Varying {
+                var,
+                from,
+                by,
+                until,
+                test_after,
+            } => {
+                let v = self.operand_num(from, line)?;
+                self.store(&v, var, None, false)?;
+                loop {
+                    if !*test_after && self.cond(until, line)? {
+                        break;
+                    }
+                    go!();
+                    if *test_after && self.cond(until, line)? {
+                        break;
+                    }
+                    let step = self.operand_num(by, line)?;
+                    let cur = self.num_of(var)?;
+                    self.store(&cur.add(&step), var, None, false)?;
+                }
+            }
+        }
+        Ok(Flow::Next)
+    }
+
+    fn after_arith(
+        &mut self,
+        error: bool,
+        on: &Option<Vec<Stmt>>,
+        not: &Option<Vec<Stmt>>,
+    ) -> R<Flow> {
+        if error {
+            self.opt(on)
+        } else {
+            self.opt(not)
+        }
+    }
+
+    fn stmt(&mut self, s: &Stmt) -> R<Flow> {
+        self.steps += 1;
+        if self.steps > MAX_STEPS {
+            return Err(format!(
+                "line {}: more than {} statements run; the program does not seem to end",
+                s.line, MAX_STEPS
+            ));
+        }
+        let line = s.line;
+        match &s.kind {
+            S::Move(src, dst) => {
+                for (d, _) in dst {
+                    self.do_move(src, d, line)?;
+                }
+            }
+            S::Compute {
+                targets,
+                expr,
+                on_error,
+                not_error,
+            } => {
+                let v = self.eval(expr, line)?;
+                let mut error = v.is_none();
+                if let Some(v) = v {
+                    for t in targets {
+                        error |= self.store(&v, &t.r, t.rounded, on_error.is_some())?;
+                    }
+                }
+                return self.after_arith(error, on_error, not_error);
+            }
+            S::Arith(a) => {
+                let mut sum = Dec::zero();
+                for (k, o) in a.ops.iter().enumerate() {
+                    let v = self.operand_num(o, line)?;
+                    sum = if k == 0 { v } else { sum.add(&v) };
+                }
+                let second = match &a.second {
+                    Some(o) => Some(self.operand_num(o, line)?),
+                    None => None,
+                };
+                let mut error = false;
+                let keep = a.on_error.is_some();
+                for t in &a.targets {
+                    let other = match (&second, a.giving) {
+                        (Some(v), _) => Some(v.clone()),
+                        (None, true) => None,
+                        (None, false) => Some(self.num_of(&t.r)?),
+                    };
+                    let (dividend, divisor) = match (&other, a.by) {
+                        (Some(o), true) => (sum.clone(), o.clone()),
+                        (Some(o), false) => (o.clone(), sum.clone()),
+                        (None, _) => (sum.clone(), sum.clone()),
+                    };
+                    let v = match (a.verb, &other) {
+                        (Verb::Add, Some(o)) => Some(sum.add(o)),
+                        (Verb::Add, None) => Some(sum.clone()),
+                        (Verb::Subtract, Some(o)) => Some(o.sub(&sum)),
+                        (Verb::Multiply, Some(o)) => Some(sum.mul(o)),
+                        (Verb::Divide, Some(_)) => dividend.div(&divisor),
+                        _ => {
+                            return Err(format!(
+                                "line {}: an arithmetic statement without its second operand",
+                                line
+                            ))
+                        }
+                    };
+                    match v {
+                        None => error = true,
+                        Some(q) => {
+                            error |= self.store(&q, &t.r, t.rounded, keep)?;
+                            if let Some(r) = &a.remainder {
+                                // The remainder is taken from the quotient
+                                // cut to the scale of its item, before any
+                                // rounding.
+                                let qs = match self.p.items[t.r.item].kind {
+                                    Kind::Num { scale, .. } => scale,
+                                    _ => 0,
+                                };
+                                let (cut, _) = q.to_scale(qs, Round::Truncation);
+                                let rem = dividend.sub(&Dec { v: cut, scale: qs }.mul(&divisor));
+                                error |= self.store(&rem, r, None, keep)?;
+                            }
+                        }
+                    }
+                }
+                return self.after_arith(error, &a.on_error, &a.not_error);
+            }
+            S::If(c, then, els) => {
+                return if self.cond(c, line)? {
+                    self.block(then)
+                } else {
+                    self.opt(els)
+                };
+            }
+            S::Evaluate {
+                subject,
+                whens,
+                other,
+            } => {
+                for (items, body) in whens {
+                    let mut hit = false;
+                    for it in items {
+                        hit = match (it, subject) {
+                            (WhenItem::Any, _) => true,
+                            (WhenItem::Value(not, lo, hi), EvalSubject::Expr(e)) => {
+                                let yes = match hi {
+                                    None => self.compare(e, lo, line)? == Ordering::Equal,
+                                    Some(hi) => {
+                                        self.compare(e, lo, line)? != Ordering::Less
+                                            && self.compare(e, hi, line)? != Ordering::Greater
+                                    }
+                                };
+                                yes != *not
+                            }
+                            (WhenItem::Cond(c), EvalSubject::True) => self.cond(c, line)?,
+                            (WhenItem::Cond(c), EvalSubject::False) => !self.cond(c, line)?,
+                            _ => {
+                                return Err(format!(
+                                    "line {}: a WHEN that does not match its EVALUATE",
+                                    line
+                                ))
+                            }
+                        };
+                        if hit {
+                            break;
+                        }
+                    }
+                    if hit {
+                        return self.block(body);
+                    }
+                }
+                return self.opt(other);
+            }
+            S::PerformPara(a, z, ctl) => {
+                return self.perform(ctl, None, Some((*a, z.unwrap_or(*a))), line)
+            }
+            S::PerformInline(body, ctl) => return self.perform(ctl, Some(body), None, line),
+            S::GoTo(t) => {
+                let target = self.altered.get(&self.cur_para).copied().unwrap_or(*t);
+                return Ok(Flow::Goto(target));
+            }
+            S::Alter(a, b) => {
+                self.altered.insert(*a, *b);
+            }
+            S::Open(list) => {
+                for (m, f) in list {
+                    self.open(*m, *f, line)?;
+                }
+            }
+            S::Close(list) => {
+                for f in list {
+                    if matches!(self.files[*f], Mode::Closed) {
+                        self.status(*f, "42", line, false)?;
+                    } else {
+                        self.flush(*f)?;
+                        self.status(*f, "00", line, false)?;
+                    }
+                }
+            }
+            S::Read {
+                file,
+                into,
+                at_end,
+                not_at_end,
+            } => {
+                let st = self.read(*file);
+                self.status(*file, st, line, st == "10" && at_end.is_some())?;
+                if st == "00" {
+                    if let Some(r) = into {
+                        let rec = self.p.files[*file].records[0];
+                        let src = Operand::Ref(Ref {
+                            item: rec,
+                            text: self.p.items[rec].name.clone(),
+                            quals: Vec::new(),
+                            subs: Vec::new(),
+                            line,
+                        });
+                        self.do_move(&src, r, line)?;
+                    }
+                    return self.opt(not_at_end);
+                }
+                if st == "10" {
+                    return self.opt(at_end);
+                }
+            }
+            S::Write { rec, from } | S::Rewrite { rec, from } => {
+                if let Some(o) = from {
+                    self.do_move(o, rec, line)?;
+                }
+                let f = match self.p.items[rec.item].section {
+                    Section::File(f) => f,
+                    _ => {
+                        return Err(format!(
+                            "line {}: {} is not a record of a file",
+                            line, rec.text
+                        ))
+                    }
+                };
+                // Every record of a file shares its record area.
+                let (base, own) = (self.p.files[f].offset, self.p.items[rec.item].offset);
+                debug_assert_eq!(base, own);
+                let st = self.write(f, matches!(s.kind, S::Rewrite { .. }));
+                self.status(f, st, line, false)?;
+            }
+            S::Display(ops, no_adv) => {
+                for o in ops {
+                    let b = self.display(o, line)?;
+                    self.out.extend(b);
+                }
+                if !*no_adv {
+                    self.out.push(b'\n');
+                }
+            }
+            S::StopRun | S::Goback => return Ok(Flow::Stop),
+            S::Exit | S::Continue => {}
+            S::SetTrue(list) => {
+                for (cid, r) in list {
+                    let target = Ref {
+                        text: self.p.items[r.item].name.clone(),
+                        ..r.clone()
+                    };
+                    let src = match &self.p.conds[*cid].values[0].0 {
+                        Lit::Num(n) => Operand::Num(n.clone()),
+                        Lit::Str(s) => Operand::Str(s.clone()),
+                        Lit::Fig(f) => Operand::Fig(f.clone()),
+                    };
+                    self.do_move(&src, &target, line)?;
+                }
+            }
+            S::ReturnCode(n) => self.rc = *n,
+            S::Validate { .. } => {
+                return Err(format!(
+                    "line {}: VALIDATE reached the interpreter; lower the program first",
+                    line
+                ))
+            }
+        }
+        Ok(Flow::Next)
+    }
+}
+
+fn pad(b: &[u8], n: usize) -> Vec<u8> {
+    let mut out = b[..b.len().min(n)].to_vec();
+    out.resize(n, b' ');
+    out
+}
+
+fn fill(pattern: &[u8], n: usize) -> Vec<u8> {
+    pattern.iter().cycle().take(n).copied().collect()
+}
+
+fn fig_bytes(f: &Fig) -> Vec<u8> {
+    match f {
+        Fig::Zero => vec![b'0'],
+        Fig::Space => vec![b' '],
+        Fig::High => vec![0xFF],
+        Fig::Low => vec![0x00],
+        Fig::Quote => vec![b'"'],
+        Fig::All(s) => s.as_bytes().to_vec(),
+    }
+}

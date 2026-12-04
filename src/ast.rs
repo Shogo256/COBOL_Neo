@@ -1,0 +1,509 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! The program as COBOL Neo holds it: data items with their layout, and
+//! statements. The same tree is used before and after lowering; after it, no
+//! Neo construct is left.
+
+use crate::num::{Dec, Round};
+
+pub type Line = u32;
+pub type ItemId = usize;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Usage {
+    Display,
+    Comp3,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Group,
+    Alnum,
+    Num {
+        digits: u32,
+        scale: u32,
+        signed: bool,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Fig {
+    Zero,
+    Space,
+    High,
+    Low,
+    Quote,
+    All(String),
+}
+
+#[derive(Clone, Debug)]
+pub struct NumLit {
+    /// As written, with its sign.
+    pub text: String,
+    pub val: Dec,
+}
+
+#[derive(Clone, Debug)]
+pub enum Lit {
+    Num(NumLit),
+    Str(String),
+    Fig(Fig),
+}
+
+/// A level-88 condition name.
+#[derive(Clone, Debug)]
+pub struct Cond88 {
+    pub line: Line,
+    pub name: String,
+    pub parent: ItemId,
+    /// Values, each alone or as the start of a THRU range.
+    pub values: Vec<(Lit, Option<Lit>)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Section {
+    File(usize),
+    Working,
+}
+
+#[derive(Clone, Debug)]
+pub struct Item {
+    pub line: Line,
+    pub level: u32,
+    /// As written; "FILLER" when the entry has no name.
+    pub name: String,
+    pub parent: Option<ItemId>,
+    pub children: Vec<ItemId>,
+    pub pic: Option<String>,
+    pub usage: Usage,
+    /// The USAGE clause as written on this entry, if any.
+    pub usage_text: Option<String>,
+    pub occurs: Option<u32>,
+    pub redefines: Option<ItemId>,
+    /// Neo: the item that tells which view of the storage is live.
+    pub discriminator: Option<ItemId>,
+    pub value: Option<Lit>,
+    pub conds: Vec<usize>,
+    /// Neo: a record that may not be used until VALIDATE has passed it.
+    pub untrusted: bool,
+    /// Neo: the values VALIDATE accepts.
+    pub range: Option<(NumLit, NumLit)>,
+    pub section: Section,
+    pub kind: Kind,
+    /// Byte offset of the first occurrence in the program's storage.
+    pub offset: usize,
+    /// Bytes of one occurrence.
+    pub size: usize,
+    /// True for an entry COBOL Neo added.
+    pub generated: bool,
+}
+
+impl Item {
+    pub fn is_filler(&self) -> bool {
+        self.name.eq_ignore_ascii_case("FILLER")
+    }
+
+    /// Bytes of all occurrences.
+    pub fn total(&self) -> usize {
+        self.size * self.occurs.unwrap_or(1) as usize
+    }
+
+    pub fn is_num(&self) -> bool {
+        matches!(self.kind, Kind::Num { .. })
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum Sub {
+    Lit(i64),
+    /// A data name, plus or minus a constant.
+    Var(Box<Ref>, i64),
+}
+
+/// A reference to a data item, as written.
+#[derive(Clone, Debug)]
+pub struct Ref {
+    pub item: ItemId,
+    /// The name as written (for a condition name, that name).
+    pub text: String,
+    /// Qualifiers as written, innermost first.
+    pub quals: Vec<String>,
+    pub subs: Vec<Sub>,
+    pub line: Line,
+}
+
+#[derive(Clone, Debug)]
+pub enum Operand {
+    Ref(Ref),
+    Num(NumLit),
+    Str(String),
+    Fig(Fig),
+}
+
+#[derive(Clone, Debug)]
+pub enum Expr {
+    Op(Operand),
+    Neg(Box<Expr>),
+    Bin(Box<Expr>, char, Box<Expr>),
+    Paren(Box<Expr>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RelOp {
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+impl RelOp {
+    pub fn negate(self) -> RelOp {
+        match self {
+            RelOp::Eq => RelOp::Ne,
+            RelOp::Ne => RelOp::Eq,
+            RelOp::Lt => RelOp::Ge,
+            RelOp::Le => RelOp::Gt,
+            RelOp::Gt => RelOp::Le,
+            RelOp::Ge => RelOp::Lt,
+        }
+    }
+
+    pub fn text(self) -> &'static str {
+        match self {
+            RelOp::Eq => "=",
+            RelOp::Ne => "NOT =",
+            RelOp::Lt => "<",
+            RelOp::Le => "<=",
+            RelOp::Gt => ">",
+            RelOp::Ge => ">=",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SignKind {
+    Positive,
+    Negative,
+    Zero,
+}
+
+#[derive(Clone, Debug)]
+pub enum Cond {
+    Rel(Expr, RelOp, Expr),
+    /// IS [NOT] NUMERIC.
+    Numeric(Ref, bool),
+    /// IS [NOT] POSITIVE | NEGATIVE | ZERO.
+    Sign(Expr, SignKind, bool),
+    /// A level-88 name; the reference is to its parent, spelled as the name.
+    Name(usize, Ref),
+    Not(Box<Cond>),
+    And(Box<Cond>, Box<Cond>),
+    Or(Box<Cond>, Box<Cond>),
+    Paren(Box<Cond>),
+}
+
+/// A receiving item of an arithmetic statement.
+#[derive(Clone, Debug)]
+pub struct Target {
+    pub r: Ref,
+    pub rounded: Option<Round>,
+    /// True when ROUNDED was written with MODE IS.
+    pub mode_written: bool,
+    /// Neo: digits may be dropped here, on purpose.
+    pub truncated: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Verb {
+    Add,
+    Subtract,
+    Multiply,
+    Divide,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpenMode {
+    Input,
+    Output,
+    IO,
+    Extend,
+}
+
+#[derive(Clone, Debug)]
+pub enum EvalSubject {
+    Expr(Expr),
+    True,
+    False,
+}
+
+#[derive(Clone, Debug)]
+pub enum WhenItem {
+    Any,
+    /// [NOT] value [THRU value].
+    Value(bool, Expr, Option<Expr>),
+    Cond(Cond),
+}
+
+#[derive(Clone, Debug)]
+#[allow(clippy::large_enum_variant)]
+pub enum PerfCtl {
+    Once,
+    Times(Operand),
+    /// The condition, and true for WITH TEST AFTER.
+    Until(Cond, bool),
+    Varying {
+        var: Ref,
+        from: Operand,
+        by: Operand,
+        until: Cond,
+        test_after: bool,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub struct Arith {
+    pub verb: Verb,
+    /// The operands before TO, FROM, BY or INTO.
+    pub ops: Vec<Operand>,
+    /// With GIVING: the operand after TO, FROM, BY or INTO.
+    pub second: Option<Operand>,
+    /// DIVIDE a BY b rather than DIVIDE a INTO b.
+    pub by: bool,
+    pub giving: bool,
+    pub targets: Vec<Target>,
+    pub remainder: Option<Ref>,
+    pub on_error: Option<Vec<Stmt>>,
+    pub not_error: Option<Vec<Stmt>>,
+}
+
+#[derive(Clone, Debug)]
+pub enum S {
+    /// The source, and each receiver with its TRUNCATED mark.
+    Move(Operand, Vec<(Ref, bool)>),
+    Compute {
+        targets: Vec<Target>,
+        expr: Expr,
+        on_error: Option<Vec<Stmt>>,
+        not_error: Option<Vec<Stmt>>,
+    },
+    Arith(Arith),
+    If(Cond, Vec<Stmt>, Option<Vec<Stmt>>),
+    Evaluate {
+        subject: EvalSubject,
+        whens: Vec<(Vec<WhenItem>, Vec<Stmt>)>,
+        other: Option<Vec<Stmt>>,
+    },
+    /// An out-of-line PERFORM: the first paragraph, and the last with THRU.
+    PerformPara(usize, Option<usize>, PerfCtl),
+    PerformInline(Vec<Stmt>, PerfCtl),
+    GoTo(usize),
+    Alter(usize, usize),
+    Open(Vec<(OpenMode, usize)>),
+    Read {
+        file: usize,
+        into: Option<Ref>,
+        at_end: Option<Vec<Stmt>>,
+        not_at_end: Option<Vec<Stmt>>,
+    },
+    Write {
+        rec: Ref,
+        from: Option<Operand>,
+    },
+    Rewrite {
+        rec: Ref,
+        from: Option<Operand>,
+    },
+    Close(Vec<usize>),
+    /// The operands, and true for WITH NO ADVANCING.
+    Display(Vec<Operand>, bool),
+    StopRun,
+    Goback,
+    Exit,
+    Continue,
+    SetTrue(Vec<(usize, Ref)>),
+    /// Neo: check an UNTRUSTED record or a part of one.
+    Validate {
+        target: Ref,
+        invalid: Vec<Stmt>,
+        not_invalid: Vec<Stmt>,
+    },
+    /// Only after lowering: MOVE n TO RETURN-CODE.
+    ReturnCode(i32),
+}
+
+#[derive(Clone, Debug)]
+pub struct Stmt {
+    /// Unique in the program; survives lowering.
+    pub id: usize,
+    pub line: Line,
+    /// True when a period follows the statement.
+    pub period: bool,
+    /// True for a statement COBOL Neo generated.
+    pub generated: bool,
+    pub kind: S,
+}
+
+#[derive(Clone, Debug)]
+pub struct Para {
+    pub line: Line,
+    /// As written. Empty for statements before the first paragraph name.
+    pub name: String,
+    pub stmts: Vec<Stmt>,
+}
+
+#[derive(Clone, Debug)]
+pub enum Assign {
+    Literal(String),
+    Name(String),
+}
+
+#[derive(Clone, Debug)]
+pub struct FileDef {
+    pub line: Line,
+    pub name: String,
+    pub assign: Assign,
+    pub line_sequential: bool,
+    /// ORGANIZATION and ACCESS clauses as written, for the output.
+    pub clauses: Vec<String>,
+    pub status: Option<Ref>,
+    pub fd_line: Line,
+    pub fd_clauses: Vec<String>,
+    pub records: Vec<ItemId>,
+    pub rec_size: usize,
+    pub offset: usize,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Program {
+    pub name: String,
+    pub line: Line,
+    /// Marked NEO: under strict-new, findings here are errors.
+    pub neo: bool,
+    pub files: Vec<FileDef>,
+    pub items: Vec<Item>,
+    pub conds: Vec<Cond88>,
+    /// Level-01 and level-77 items of WORKING-STORAGE, in order.
+    pub working: Vec<ItemId>,
+    pub has_working: bool,
+    pub paras: Vec<Para>,
+    pub proc_line: Line,
+    pub comments: Vec<(Line, String)>,
+    /// Bytes of storage: file records, then WORKING-STORAGE.
+    pub storage: usize,
+    pub next_stmt_id: usize,
+}
+
+impl Program {
+    /// The level-01 (or 77) item an item belongs to.
+    pub fn root(&self, mut id: ItemId) -> ItemId {
+        while let Some(p) = self.items[id].parent {
+            id = p;
+        }
+        id
+    }
+
+    pub fn ancestors(&self, id: ItemId) -> Vec<ItemId> {
+        let mut out = Vec::new();
+        let mut cur = self.items[id].parent;
+        while let Some(p) = cur {
+            out.push(p);
+            cur = self.items[p].parent;
+        }
+        out
+    }
+
+    pub fn descendants(&self, id: ItemId) -> Vec<ItemId> {
+        let mut out = Vec::new();
+        let mut stack = self.items[id].children.clone();
+        while let Some(c) = stack.pop() {
+            out.push(c);
+            stack.extend(self.items[c].children.iter().copied());
+        }
+        out
+    }
+
+    /// The elementary items under an item, or the item itself, in storage order.
+    pub fn elementary(&self, id: ItemId) -> Vec<ItemId> {
+        if self.items[id].children.is_empty() {
+            return vec![id];
+        }
+        let mut out = Vec::new();
+        for &c in &self.items[id].children {
+            out.extend(self.elementary(c));
+        }
+        out
+    }
+
+    /// The OCCURS counts that apply to an item, outermost first, each with the
+    /// byte size of one of its elements.
+    pub fn dims(&self, id: ItemId) -> Vec<(u32, usize)> {
+        let mut chain = self.ancestors(id);
+        chain.reverse();
+        chain.push(id);
+        chain
+            .iter()
+            .filter_map(|&a| self.items[a].occurs.map(|n| (n, self.items[a].size)))
+            .collect()
+    }
+
+    /// The bytes an item can ever cover: from its first occurrence to the end
+    /// of the last one, across every enclosing table.
+    pub fn span(&self, id: ItemId) -> (usize, usize) {
+        let it = &self.items[id];
+        let mut len = it.total();
+        let mut top = id;
+        for a in self.ancestors(id) {
+            if self.items[a].occurs.is_some() {
+                top = a;
+            }
+        }
+        if top != id {
+            // Inside a table: any byte of the table from this item's offset on.
+            let t = &self.items[top];
+            len = t.offset + t.total() - it.offset;
+        }
+        (it.offset, len)
+    }
+
+    /// True when the item, or an item it lies in, redefines or is redefined.
+    pub fn in_redefinition(&self, id: ItemId) -> bool {
+        let mut chain = self.ancestors(id);
+        chain.push(id);
+        chain.iter().any(|&a| {
+            self.items[a].redefines.is_some() || self.items.iter().any(|o| o.redefines == Some(a))
+        })
+    }
+
+    /// What VALIDATE of an item covers: the item and what lies under it, but
+    /// not storage that is redefined, which has to be validated view by view.
+    pub fn validate_set(&self, id: ItemId) -> Vec<ItemId> {
+        let mut out = vec![id];
+        for &c in &self.items[id].children {
+            let family = self.items[c].redefines.is_some()
+                || self.items.iter().any(|o| o.redefines == Some(c));
+            if !family {
+                out.extend(self.validate_set(c));
+            }
+        }
+        out
+    }
+
+    pub fn para_index(&self, name: &str) -> Option<usize> {
+        self.paras
+            .iter()
+            .position(|p| !p.name.is_empty() && p.name.eq_ignore_ascii_case(name))
+    }
+
+    pub fn new_stmt(&mut self, line: Line, kind: S) -> Stmt {
+        let id = self.next_stmt_id;
+        self.next_stmt_id += 1;
+        Stmt {
+            id,
+            line,
+            period: false,
+            generated: true,
+            kind,
+        }
+    }
+}

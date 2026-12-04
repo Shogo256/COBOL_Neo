@@ -1,0 +1,1511 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! The eight checks: each finds what it should, stays quiet on code that is
+//! sound, and is a warning or an error as the level says.
+
+use cobol_neo::diag::{Diag, Level, Sev, UNSUPPORTED};
+use cobol_neo::{build, check_source};
+
+/// A program from data entries and statements. A line starting with '@' is
+/// a paragraph name; `files` goes into FILE-CONTROL and `fd` into the FILE
+/// SECTION.
+struct Src {
+    neo: bool,
+    files: Vec<&'static str>,
+    fd: Vec<&'static str>,
+    data: Vec<&'static str>,
+    body: Vec<&'static str>,
+}
+
+fn src(data: &[&'static str], body: &[&'static str]) -> Src {
+    Src {
+        neo: false,
+        files: Vec::new(),
+        fd: Vec::new(),
+        data: data.to_vec(),
+        body: body.to_vec(),
+    }
+}
+
+impl Src {
+    fn text(&self) -> String {
+        let mut s = String::new();
+        s.push_str("       IDENTIFICATION DIVISION.\n");
+        s.push_str(&format!(
+            "       PROGRAM-ID. T{}.\n",
+            if self.neo { " IS NEO PROGRAM" } else { "" }
+        ));
+        if !self.files.is_empty() {
+            s.push_str("       ENVIRONMENT DIVISION.\n       INPUT-OUTPUT SECTION.\n       FILE-CONTROL.\n");
+            for l in &self.files {
+                s.push_str(&format!("           {}\n", l));
+            }
+        }
+        s.push_str("       DATA DIVISION.\n");
+        if !self.fd.is_empty() {
+            s.push_str("       FILE SECTION.\n");
+            for l in &self.fd {
+                s.push_str(&format!("       {}\n", l));
+            }
+        }
+        s.push_str("       WORKING-STORAGE SECTION.\n");
+        for l in &self.data {
+            s.push_str(&format!("       {}\n", l));
+        }
+        s.push_str("       PROCEDURE DIVISION.\n");
+        if !self
+            .body
+            .first()
+            .map(|l| l.starts_with('@'))
+            .unwrap_or(false)
+        {
+            s.push_str("       MAIN-PARA.\n");
+        }
+        for l in &self.body {
+            match l.strip_prefix('@') {
+                Some(name) => s.push_str(&format!("       {}.\n", name)),
+                None => s.push_str(&format!("           {}\n", l)),
+            }
+        }
+        s
+    }
+
+    /// The line of the source (1-based) holding `needle`.
+    fn line_of(&self, needle: &str) -> u32 {
+        self.text()
+            .lines()
+            .position(|l| l.contains(needle))
+            .unwrap_or_else(|| panic!("no line has {}", needle)) as u32
+            + 1
+    }
+
+    fn diags(&self, level: Level) -> Vec<Diag> {
+        match check_source(&self.text(), level) {
+            Ok(c) => c.analysis.diags,
+            Err(d) => panic!("the test program was refused: {}\n{}", d, self.text()),
+        }
+    }
+
+    /// The findings of one check, notes aside.
+    fn findings(&self, code: &str) -> Vec<Diag> {
+        self.diags(Level::Warn)
+            .into_iter()
+            .filter(|d| d.code == code && d.sev != Sev::Note)
+            .collect()
+    }
+
+    #[track_caller]
+    fn finds(&self, code: &str, on: &str) -> Diag {
+        let line = self.line_of(on);
+        let all = self.findings(code);
+        let hit = all.iter().find(|d| d.line == line);
+        let d = hit.unwrap_or_else(|| {
+            panic!(
+                "{} was not reported on line {} ({}); reported: {:#?}\n{}",
+                code,
+                line,
+                on,
+                all,
+                self.text()
+            )
+        });
+        assert!(
+            !d.msg.is_empty() && !d.fix.is_empty(),
+            "a finding gives its reason and a way to fix it: {:?}",
+            d
+        );
+        d.clone()
+    }
+
+    #[track_caller]
+    fn clean(&self, code: &str) {
+        let all = self.findings(code);
+        assert!(
+            all.is_empty(),
+            "{} was reported on sound code: {:#?}\n{}",
+            code,
+            all,
+            self.text()
+        );
+    }
+
+    /// No finding of any check, and no note.
+    #[track_caller]
+    fn spotless(&self) {
+        let all = self.diags(Level::Strict);
+        assert!(
+            all.is_empty(),
+            "sound code was reported: {:#?}\n{}",
+            all,
+            self.text()
+        );
+    }
+}
+
+// ---- 1: silent truncation ----
+
+#[test]
+fn neo1_move_drops_integer_digits() {
+    let s = src(
+        &["01  A PIC 9(5) VALUE 12345.", "01  B PIC 9(3)."],
+        &["MOVE A TO B", "STOP RUN."],
+    );
+    let d = s.finds("NEO1", "MOVE A TO B");
+    assert!(d.msg.contains("high-order digits"), "{}", d.msg);
+    assert!(d.fix.contains("TRUNCATED"), "{}", d.fix);
+}
+
+#[test]
+fn neo1_move_drops_fraction_digits() {
+    let s = src(
+        &["01  A PIC 9V99 VALUE 1.25.", "01  B PIC 9V9."],
+        &["MOVE A TO B", "STOP RUN."],
+    );
+    assert!(s
+        .finds("NEO1", "MOVE A TO B")
+        .msg
+        .contains("fraction digit"));
+}
+
+#[test]
+fn neo1_move_drops_the_sign() {
+    let s = src(
+        &["01  A PIC S9(3) VALUE -5.", "01  B PIC 9(3)."],
+        &["MOVE A TO B", "STOP RUN."],
+    );
+    assert!(s
+        .finds("NEO1", "MOVE A TO B")
+        .msg
+        .contains("sign is dropped"));
+}
+
+#[test]
+fn neo1_literal_too_long_for_its_receiver() {
+    let s = src(
+        &["01  B PIC 9(3)."],
+        &["MOVE 1000 TO B", "MOVE 1.5 TO B", "STOP RUN."],
+    );
+    s.finds("NEO1", "MOVE 1000 TO B");
+    s.finds("NEO1", "MOVE 1.5 TO B");
+}
+
+#[test]
+fn neo1_compute_overflows() {
+    let s = src(
+        &[
+            "01  A PIC 9(3) VALUE 999.",
+            "01  B PIC 9(3) VALUE 999.",
+            "01  C PIC 9(4).",
+        ],
+        &["COMPUTE C = A * B", "STOP RUN."],
+    );
+    let d = s.finds("NEO1", "COMPUTE C = A * B");
+    assert!(d.fix.contains("ON SIZE ERROR"), "{}", d.fix);
+}
+
+#[test]
+fn neo1_compute_division_loses_the_fraction() {
+    let s = src(
+        &[
+            "01  A PIC 9(3) VALUE 10.",
+            "01  B PIC 9(3) VALUE 3.",
+            "01  C PIC 9(3)V99.",
+        ],
+        &["COMPUTE C = A / B", "STOP RUN."],
+    );
+    let d = s.finds("NEO1", "COMPUTE C = A / B");
+    assert!(d.fix.contains("ROUNDED"), "{}", d.fix);
+}
+
+#[test]
+fn neo1_arithmetic_statements() {
+    let s = src(
+        &[
+            "01  N PIC 9(3) VALUE 1.",
+            "01  M PIC 9(3) VALUE 2.",
+            "01  Q PIC 9(3).",
+            "01  S PIC S9(3) VALUE 1.",
+        ],
+        &[
+            "ADD 1 TO N",
+            "SUBTRACT M FROM N",
+            "MULTIPLY N BY M",
+            "DIVIDE M INTO N",
+            "ADD N M GIVING Q",
+            "DIVIDE N BY M GIVING Q",
+            "STOP RUN.",
+        ],
+    );
+    assert!(s.finds("NEO1", "ADD 1 TO N").msg.contains("the sum"));
+    assert!(s
+        .finds("NEO1", "SUBTRACT M FROM N")
+        .msg
+        .contains("negative"));
+    s.finds("NEO1", "MULTIPLY N BY M");
+    assert!(s.finds("NEO1", "DIVIDE M INTO N").msg.contains("quotient"));
+    s.finds("NEO1", "ADD N M GIVING Q");
+    s.finds("NEO1", "DIVIDE N BY M GIVING Q");
+}
+
+#[test]
+fn neo1_rounding_can_carry_into_a_digit_that_is_not_there() {
+    // 99.5 rounds to 100, which PIC 99 cannot hold.
+    let s = src(
+        &["01  A PIC 99V9 VALUE 99.5.", "01  B PIC 99."],
+        &["COMPUTE B ROUNDED = A", "STOP RUN."],
+    );
+    assert!(s
+        .finds("NEO1", "COMPUTE B ROUNDED = A")
+        .msg
+        .contains("high-order"));
+}
+
+#[test]
+fn neo1_quiet_when_nothing_can_be_lost() {
+    src(
+        &[
+            "01  A PIC 9(3) VALUE 7.",
+            "01  B PIC 9(5).",
+            "01  C PIC S9(7)V99.",
+            "01  D PIC 9(3)V9 VALUE 1.5.",
+            "01  E PIC 9(4)V9.",
+        ],
+        &[
+            "MOVE A TO B",
+            "MOVE 123 TO A",
+            "MOVE 12.50 TO D",
+            "MOVE ZERO TO C",
+            "COMPUTE C = A * A - D",
+            "ADD A D GIVING E",
+            "MULTIPLY A BY D GIVING C",
+            "SUBTRACT A FROM D GIVING C",
+            "STOP RUN.",
+        ],
+    )
+    .spotless();
+}
+
+#[test]
+fn neo1_quiet_when_the_loss_is_handled_or_meant() {
+    src(
+        &[
+            "01  A PIC 9(3) VALUE 999.",
+            "01  B PIC 9(3) VALUE 3.",
+            "01  C PIC 9(3).",
+            "01  D PIC 9(3)V9.",
+            "01  S PIC S9(3) VALUE -1.",
+        ],
+        &[
+            "MOVE A TO C",
+            "COMPUTE C ROUNDED = A / B",
+            "    ON SIZE ERROR DISPLAY \"TOO BIG\"",
+            "END-COMPUTE",
+            "COMPUTE D ROUNDED MODE IS NEAREST-EVEN = A / B",
+            "    ON SIZE ERROR DISPLAY \"TOO BIG\"",
+            "END-COMPUTE",
+            "COMPUTE C TRUNCATED = A * B / 7",
+            "ADD 1 TO C ON SIZE ERROR DISPLAY \"FULL\" END-ADD",
+            "MOVE S TO C TRUNCATED",
+            "MOVE 12.345 TO D TRUNCATED",
+            "DIVIDE B INTO A GIVING D TRUNCATED",
+            "STOP RUN.",
+        ],
+    )
+    .clean("NEO1");
+}
+
+#[test]
+fn neo1_rounded_alone_does_not_excuse_an_overflow() {
+    let s = src(
+        &["01  A PIC 9(3) VALUE 999.", "01  C PIC 9(3)."],
+        &["COMPUTE C ROUNDED = A * 2.5", "STOP RUN."],
+    );
+    assert!(s
+        .finds("NEO1", "COMPUTE C ROUNDED")
+        .msg
+        .contains("high-order"));
+    let s = src(
+        &["01  A PIC 9(3) VALUE 999.", "01  C PIC 9(4)."],
+        &[
+            "COMPUTE C = A / 3",
+            "    ON SIZE ERROR DISPLAY \"X\"",
+            "END-COMPUTE",
+            "STOP RUN.",
+        ],
+    );
+    assert!(s.finds("NEO1", "COMPUTE C = A / 3").msg.contains("cut off"));
+}
+
+#[test]
+fn neo1_a_tested_range_is_used() {
+    src(
+        &["01  N PIC 9(3) VALUE 5.", "01  B PIC 9(2)."],
+        &[
+            "IF N < 99",
+            "    ADD 1 TO N",
+            "    MOVE N TO B",
+            "END-IF",
+            "STOP RUN.",
+        ],
+    )
+    .spotless();
+    let s = src(
+        &["01  N PIC 9(3) VALUE 5.", "01  B PIC 9(2)."],
+        &["IF N < 500", "    MOVE N TO B", "END-IF", "STOP RUN."],
+    );
+    s.finds("NEO1", "MOVE N TO B");
+}
+
+// ---- 2: control flow ----
+
+#[test]
+fn neo2_go_to_alter_and_perform_thru() {
+    let s = src(
+        &["01  A PIC 9 VALUE 1."],
+        &[
+            "@P0",
+            "ALTER P1 TO PROCEED TO P3",
+            "PERFORM P2 THRU P3",
+            "GO TO P1.",
+            "@P1",
+            "GO TO P2.",
+            "@P2",
+            "DISPLAY \"TWO\".",
+            "@P3",
+            "DISPLAY \"THREE\"",
+            "STOP RUN.",
+        ],
+    );
+    assert!(s.finds("NEO2", "ALTER P1").msg.contains("ALTER"));
+    assert!(s.finds("NEO2", "PERFORM P2 THRU P3").msg.contains("THRU"));
+    assert!(s.finds("NEO2", "GO TO P1").msg.contains("GO TO"));
+    s.finds("NEO2", "GO TO P2");
+    assert_eq!(s.findings("NEO2").len(), 4);
+}
+
+#[test]
+fn neo2_quiet_on_structured_control() {
+    src(
+        &["01  I PIC 9(2) VALUE 0.", "01  T PIC 9(4) VALUE 0."],
+        &[
+            "@P0",
+            "PERFORM P1",
+            "PERFORM P1 3 TIMES",
+            "PERFORM VARYING I FROM 1 BY 1 UNTIL I > 5",
+            "    ADD I TO T ON SIZE ERROR DISPLAY \"FULL\" END-ADD",
+            "END-PERFORM",
+            "EVALUATE TRUE",
+            "    WHEN T > 20 DISPLAY \"BIG\"",
+            "    WHEN OTHER DISPLAY \"SMALL\"",
+            "END-EVALUATE",
+            "STOP RUN.",
+            "@P1",
+            "ADD 1 TO T ON SIZE ERROR DISPLAY \"FULL\" END-ADD.",
+        ],
+    )
+    .spotless();
+}
+
+// ---- 3: unvalidated input ----
+
+fn input(body: &[&'static str]) -> Src {
+    Src {
+        neo: false,
+        files: vec![
+            "SELECT F ASSIGN TO \"in.dat\"",
+            "    ORGANIZATION IS LINE SEQUENTIAL",
+            "    FILE STATUS IS FS.",
+        ],
+        fd: vec![
+            "FD  F.",
+            "01  REC UNTRUSTED.",
+            "    05  QTY PIC 9(3) RANGE 1 THRU 500.",
+            "    05  NAME PIC X(10).",
+        ],
+        data: vec![
+            "01  FS PIC XX.",
+            "01  TOTAL PIC 9(6) VALUE 0.",
+            "01  W-QTY PIC 9(3).",
+            "01  W-NAME PIC X(10).",
+            "01  TAB.",
+            "    05  SLOT PIC X OCCURS 500 TIMES.",
+        ],
+        body: {
+            let mut b = vec![
+                "OPEN INPUT F",
+                "IF FS NOT = \"00\" STOP RUN END-IF",
+                "READ F",
+                "IF FS NOT = \"00\" STOP RUN END-IF",
+            ];
+            b.extend_from_slice(body);
+            b.extend_from_slice(&[
+                "CLOSE F",
+                "IF FS NOT = \"00\" DISPLAY \"CLOSE\" END-IF",
+                "STOP RUN.",
+            ]);
+            b
+        },
+    }
+}
+
+#[test]
+fn neo3_use_before_validate() {
+    let s = input(&[
+        "MOVE QTY TO W-QTY",
+        "ADD QTY TO TOTAL",
+        "COMPUTE TOTAL = QTY * 2",
+        "MOVE NAME TO W-NAME",
+        "MOVE REC TO W-NAME",
+        "MOVE \"X\" TO SLOT(QTY)",
+    ]);
+    let d = s.finds("NEO3", "MOVE QTY TO W-QTY");
+    assert!(
+        d.msg.contains("UNTRUSTED") && d.fix.contains("VALIDATE REC"),
+        "{:?}",
+        d
+    );
+    s.finds("NEO3", "ADD QTY TO TOTAL");
+    s.finds("NEO3", "COMPUTE TOTAL = QTY * 2");
+    s.finds("NEO3", "MOVE NAME TO W-NAME");
+    s.finds("NEO3", "MOVE REC TO W-NAME");
+    s.finds("NEO3", "MOVE \"X\" TO SLOT(QTY)");
+}
+
+#[test]
+fn neo3_quiet_under_not_invalid() {
+    input(&[
+        "VALIDATE REC",
+        "    INVALID DISPLAY \"BAD RECORD\"",
+        "    NOT INVALID",
+        "        MOVE QTY TO W-QTY",
+        "        ADD QTY TO TOTAL ON SIZE ERROR DISPLAY \"FULL\" END-ADD",
+        "        MOVE NAME TO W-NAME",
+        "        MOVE \"X\" TO SLOT(QTY)",
+        "END-VALIDATE",
+    ])
+    .spotless();
+}
+
+#[test]
+fn neo3_quiet_after_an_invalid_branch_that_leaves() {
+    input(&[
+        "VALIDATE REC",
+        "    INVALID",
+        "        DISPLAY \"BAD RECORD\"",
+        "        STOP RUN",
+        "END-VALIDATE",
+        "ADD QTY TO TOTAL",
+    ])
+    .clean("NEO3");
+}
+
+#[test]
+fn neo3_reported_after_an_invalid_branch_that_goes_on() {
+    let s = input(&[
+        "VALIDATE REC",
+        "    INVALID DISPLAY \"BAD RECORD\"",
+        "END-VALIDATE",
+        "ADD QTY TO TOTAL",
+    ]);
+    s.finds("NEO3", "ADD QTY TO TOTAL");
+}
+
+#[test]
+fn neo3_a_new_read_needs_a_new_validate() {
+    let s = input(&[
+        "VALIDATE REC",
+        "    INVALID STOP RUN",
+        "END-VALIDATE",
+        "ADD QTY TO TOTAL",
+        "READ F",
+        "IF FS NOT = \"00\" STOP RUN END-IF",
+        "MOVE QTY TO W-QTY",
+    ]);
+    s.finds("NEO3", "MOVE QTY TO W-QTY");
+    assert_eq!(s.findings("NEO3").len(), 1);
+}
+
+#[test]
+fn neo3_looking_is_allowed_using_is_not() {
+    input(&[
+        "IF QTY IS NUMERIC DISPLAY \"NUMERIC \" QTY END-IF",
+        "DISPLAY NAME",
+    ])
+    .clean("NEO3");
+}
+
+#[test]
+fn neo3_validate_reaches_performed_paragraphs() {
+    let mut s = input(&[
+        "VALIDATE REC",
+        "    INVALID DISPLAY \"BAD\"",
+        "    NOT INVALID PERFORM USE-IT",
+        "END-VALIDATE",
+    ]);
+    s.body.extend_from_slice(&["@USE-IT", "ADD QTY TO TOTAL."]);
+    s.clean("NEO3");
+    let mut s = input(&["PERFORM USE-IT"]);
+    s.body.extend_from_slice(&["@USE-IT", "ADD QTY TO TOTAL."]);
+    s.finds("NEO3", "ADD QTY TO TOTAL.");
+}
+
+// ---- 4: discriminated REDEFINES ----
+
+fn tagged(body: &[&'static str]) -> Src {
+    let mut b = vec!["MOVE \"A\" TO KIND", "MOVE 12345 TO AMOUNT"];
+    b.extend_from_slice(body);
+    b.push("STOP RUN.");
+    src(
+        &[
+            "01  REC.",
+            "    05  KIND PIC X.",
+            "        88  IS-AMOUNT VALUE \"A\".",
+            "    05  AS-AMOUNT.",
+            "        10  AMOUNT PIC 9(5).",
+            "    05  AS-TEXT REDEFINES AS-AMOUNT DISCRIMINATED BY KIND.",
+            "        10  NOTE PIC X(5).",
+            "01  W-N PIC 9(5).",
+            "01  W-X PIC X(5).",
+        ],
+        &b,
+    )
+}
+
+#[test]
+fn neo4_read_outside_a_branch_on_the_discriminator() {
+    let s = tagged(&["MOVE AMOUNT TO W-N", "MOVE NOTE TO W-X", "DISPLAY AS-TEXT"]);
+    let d = s.finds("NEO4", "MOVE AMOUNT TO W-N");
+    assert!(d.msg.contains("KIND"), "{}", d.msg);
+    s.finds("NEO4", "MOVE NOTE TO W-X");
+    s.finds("NEO4", "DISPLAY AS-TEXT");
+}
+
+#[test]
+fn neo4_quiet_inside_if_and_evaluate() {
+    tagged(&[
+        "IF KIND = \"A\"",
+        "    MOVE AMOUNT TO W-N",
+        "ELSE",
+        "    MOVE NOTE TO W-X",
+        "END-IF",
+        "IF IS-AMOUNT MOVE AMOUNT TO W-N END-IF",
+        "EVALUATE KIND",
+        "    WHEN \"A\" MOVE AMOUNT TO W-N",
+        "    WHEN OTHER MOVE NOTE TO W-X",
+        "END-EVALUATE",
+        "EVALUATE TRUE",
+        "    WHEN IS-AMOUNT MOVE AMOUNT TO W-N",
+        "END-EVALUATE",
+        "IF KIND = \"A\" AND AMOUNT > 100 DISPLAY \"LARGE\" END-IF",
+    ])
+    .clean("NEO4");
+}
+
+#[test]
+fn neo4_the_branch_ends_where_it_ends() {
+    let s = tagged(&[
+        "IF KIND = \"A\"",
+        "    DISPLAY \"AMOUNT\"",
+        "END-IF",
+        "MOVE AMOUNT TO W-N",
+    ]);
+    s.finds("NEO4", "MOVE AMOUNT TO W-N");
+}
+
+#[test]
+fn neo4_changing_the_discriminator_closes_the_branch() {
+    let s = tagged(&[
+        "IF KIND = \"A\"",
+        "    MOVE \"T\" TO KIND",
+        "    MOVE AMOUNT TO W-N",
+        "END-IF",
+    ]);
+    s.finds("NEO4", "MOVE AMOUNT TO W-N");
+}
+
+#[test]
+fn neo4_storing_is_not_reading() {
+    tagged(&[
+        "MOVE 7 TO AMOUNT",
+        "MOVE \"HELLO\" TO NOTE",
+        "MOVE REC TO W-X TRUNCATED",
+    ])
+    .clean("NEO4");
+}
+
+#[test]
+fn neo4_plain_redefines_is_left_alone() {
+    src(
+        &[
+            "01  A.",
+            "    05  N PIC 9(4) VALUE 1234.",
+            "    05  X REDEFINES N PIC X(4).",
+            "01  W PIC X(4).",
+        ],
+        &["MOVE X TO W", "STOP RUN."],
+    )
+    .spotless();
+}
+
+// ---- 5: read before any value ----
+
+#[test]
+fn neo5_read_with_no_value_and_no_store() {
+    let s = src(
+        &["01  A PIC 9(3).", "01  B PIC 9(3)."],
+        &["MOVE A TO B", "STOP RUN."],
+    );
+    let d = s.finds("NEO5", "MOVE A TO B");
+    assert!(
+        d.msg.contains("A is read") && d.fix.contains("VALUE"),
+        "{:?}",
+        d
+    );
+}
+
+#[test]
+fn neo5_in_expressions_conditions_and_display() {
+    let s = src(
+        &["01  A PIC 9(3).", "01  B PIC 9(5).", "01  C PIC X(3)."],
+        &[
+            "COMPUTE B = A + 1",
+            "IF A > 5 DISPLAY \"BIG\" END-IF",
+            "DISPLAY C",
+            "STOP RUN.",
+        ],
+    );
+    s.finds("NEO5", "COMPUTE B = A + 1");
+    s.finds("NEO5", "IF A > 5");
+    s.finds("NEO5", "DISPLAY C");
+}
+
+#[test]
+fn neo5_stored_on_one_path_only() {
+    let s = src(
+        &[
+            "01  FLAG PIC X VALUE \"Y\".",
+            "01  A PIC 9(3).",
+            "01  B PIC 9(3).",
+        ],
+        &[
+            "IF FLAG = \"Y\"",
+            "    MOVE 5 TO A",
+            "END-IF",
+            "MOVE A TO B",
+            "STOP RUN.",
+        ],
+    );
+    s.finds("NEO5", "MOVE A TO B");
+}
+
+#[test]
+fn neo5_a_group_with_a_part_never_stored() {
+    let s = src(
+        &[
+            "01  OUT-LINE.",
+            "    05  O-NAME PIC X(5).",
+            "    05  FILLER PIC X(3).",
+            "01  W PIC X(8).",
+        ],
+        &[
+            "MOVE \"ABCDE\" TO O-NAME",
+            "MOVE OUT-LINE TO W",
+            "STOP RUN.",
+        ],
+    );
+    assert!(s
+        .finds("NEO5", "MOVE OUT-LINE TO W")
+        .msg
+        .contains("or a part of it"));
+}
+
+#[test]
+fn neo5_quiet_when_a_value_is_there() {
+    src(
+        &[
+            "01  FLAG PIC X VALUE \"Y\".",
+            "01  A PIC 9(3).",
+            "01  B PIC 9(3).",
+            "01  C PIC 9(3) VALUE 7.",
+            "01  G.",
+            "    05  G1 PIC X(2).",
+            "    05  G2 PIC 9(2).",
+            "01  T.",
+            "    05  E PIC 9(2) OCCURS 3 TIMES.",
+            "01  I PIC 9.",
+            "01  W PIC X(4).",
+        ],
+        &[
+            "@P0",
+            "IF FLAG = \"Y\"",
+            "    MOVE 5 TO A",
+            "ELSE",
+            "    MOVE 6 TO A",
+            "END-IF",
+            "MOVE A TO B",
+            "MOVE C TO B",
+            "PERFORM SET-G",
+            "MOVE G TO W",
+            "PERFORM VARYING I FROM 1 BY 1 UNTIL I > 3",
+            "    MOVE I TO E(I)",
+            "END-PERFORM",
+            "DISPLAY E(2) B",
+            "STOP RUN.",
+            "@SET-G",
+            "MOVE SPACES TO G",
+            "MOVE 12 TO G2.",
+        ],
+    )
+    .spotless();
+}
+
+#[test]
+fn neo5_a_redefinition_shares_what_was_stored() {
+    src(
+        &[
+            "01  A.",
+            "    05  N PIC 9(4).",
+            "    05  X REDEFINES N PIC X(4).",
+            "01  W PIC X(4).",
+        ],
+        &["MOVE 1234 TO N", "MOVE X TO W", "STOP RUN."],
+    )
+    .clean("NEO5");
+}
+
+// ---- 6: FILE STATUS ----
+
+fn io(select_status: bool, body: &[&'static str]) -> Src {
+    let mut files = vec![
+        "SELECT F ASSIGN TO \"f.dat\"",
+        "    ORGANIZATION IS LINE SEQUENTIAL",
+    ];
+    if select_status {
+        files.push("    FILE STATUS IS FS");
+    }
+    files.push("    .");
+    Src {
+        neo: false,
+        files,
+        fd: vec!["FD  F.", "01  REC PIC X(10)."],
+        data: vec![
+            "01  FS PIC XX.",
+            "    88  FS-OK VALUE \"00\".",
+            "    88  FS-EOF VALUE \"10\".",
+            "01  W PIC X(10).",
+        ],
+        body: body.to_vec(),
+    }
+}
+
+#[test]
+fn neo6_status_never_looked_at() {
+    let s = io(
+        true,
+        &[
+            "OPEN INPUT F",
+            "READ F",
+            "MOVE REC TO W",
+            "CLOSE F",
+            "STOP RUN.",
+        ],
+    );
+    let d = s.finds("NEO6", "OPEN INPUT F");
+    assert!(
+        d.msg.contains("FS") && d.msg.contains("READ F"),
+        "{}",
+        d.msg
+    );
+    s.finds("NEO6", "READ F");
+    assert!(s.finds("NEO6", "CLOSE F").msg.contains("program can end"));
+}
+
+#[test]
+fn neo6_write_and_rewrite() {
+    let mut s = io(
+        true,
+        &[
+            "OPEN OUTPUT F",
+            "IF NOT FS-OK STOP RUN END-IF",
+            "MOVE \"A\" TO REC",
+            "WRITE REC",
+            "WRITE REC",
+            "CLOSE F",
+            "IF NOT FS-OK DISPLAY \"CLOSE\" END-IF",
+            "STOP RUN.",
+        ],
+    );
+    assert_eq!(s.findings("NEO6").len(), 2, "{:#?}", s.findings("NEO6"));
+    s.files = vec!["SELECT F ASSIGN TO \"f.dat\"", "    FILE STATUS IS FS."];
+    s.body = vec![
+        "OPEN I-O F",
+        "IF NOT FS-OK STOP RUN END-IF",
+        "READ F",
+        "IF NOT FS-OK STOP RUN END-IF",
+        "REWRITE REC",
+        "CLOSE F",
+        "IF NOT FS-OK DISPLAY \"CLOSE\" END-IF",
+        "STOP RUN.",
+    ];
+    assert!(s.finds("NEO6", "REWRITE REC").msg.contains("REWRITE REC"));
+    assert_eq!(s.findings("NEO6").len(), 1);
+}
+
+#[test]
+fn neo6_at_end_is_not_a_check_of_the_status() {
+    let s = io(
+        true,
+        &[
+            "OPEN INPUT F",
+            "IF NOT FS-OK STOP RUN END-IF",
+            "READ F",
+            "    AT END DISPLAY \"EMPTY\"",
+            "END-READ",
+            "CLOSE F",
+            "IF NOT FS-OK DISPLAY \"CLOSE\" END-IF",
+            "STOP RUN.",
+        ],
+    );
+    s.finds("NEO6", "READ F");
+}
+
+#[test]
+fn neo6_no_file_status_at_all() {
+    let s = io(false, &["OPEN INPUT F", "READ F", "CLOSE F", "STOP RUN."]);
+    let d = s.finds("NEO6", "SELECT F");
+    assert!(d.fix.contains("FILE STATUS IS"), "{}", d.fix);
+    assert_eq!(s.findings("NEO6").len(), 1);
+}
+
+#[test]
+fn neo6_quiet_when_every_status_is_tested() {
+    io(
+        true,
+        &[
+            "@P0",
+            "OPEN INPUT F",
+            "IF FS NOT = \"00\"",
+            "    DISPLAY \"OPEN \" FS",
+            "    STOP RUN",
+            "END-IF",
+            "PERFORM READ-ONE",
+            "PERFORM UNTIL FS-EOF",
+            "    DISPLAY REC",
+            "    PERFORM READ-ONE",
+            "END-PERFORM",
+            "CLOSE F",
+            "EVALUATE FS",
+            "    WHEN \"00\" CONTINUE",
+            "    WHEN OTHER DISPLAY \"CLOSE \" FS",
+            "END-EVALUATE",
+            "STOP RUN.",
+            "@READ-ONE",
+            "READ F",
+            "IF NOT FS-OK AND NOT FS-EOF",
+            "    DISPLAY \"READ \" FS",
+            "    STOP RUN",
+            "END-IF.",
+        ],
+    )
+    .spotless();
+}
+
+// ---- 7: subscripts ----
+
+fn table(body: &[&'static str]) -> Src {
+    let mut b = body.to_vec();
+    b.push("STOP RUN.");
+    src(
+        &[
+            "01  T.",
+            "    05  E PIC 9(2) OCCURS 10 TIMES VALUE 0.",
+            "01  M.",
+            "    05  ROW OCCURS 3 TIMES.",
+            "        10  CELL PIC X OCCURS 4 TIMES VALUE \"-\".",
+            "01  I PIC 9(2) VALUE 1.",
+            "01  J PIC 9 VALUE 1.",
+            "01  K PIC 9(4) VALUE 1.",
+            "01  W PIC 9(2).",
+        ],
+        &b,
+    )
+}
+
+#[test]
+fn neo7_a_literal_outside_the_table() {
+    let s = table(&[
+        "MOVE E(11) TO W",
+        "MOVE 5 TO E(0)",
+        "MOVE \"X\" TO CELL(4, 4)",
+    ]);
+    assert!(s.finds("NEO7", "MOVE E(11) TO W").msg.contains("1 to 10"));
+    s.finds("NEO7", "MOVE 5 TO E(0)");
+    assert!(s.finds("NEO7", "CELL(4, 4)").msg.contains("ROW"));
+}
+
+#[test]
+fn neo7_a_variable_that_is_always_outside() {
+    let s = table(&[
+        "MOVE 20 TO I",
+        "MOVE E(I) TO W",
+        "IF K > 10",
+        "    MOVE E(K) TO W",
+        "END-IF",
+    ]);
+    assert!(s
+        .finds("NEO7", "MOVE E(I) TO W")
+        .msg
+        .contains("always outside"));
+    s.finds("NEO7", "MOVE E(K) TO W");
+}
+
+#[test]
+fn neo7_undecided_gets_a_generated_check_not_a_finding() {
+    let s = table(&["MOVE E(I) TO W", "MOVE 5 TO E(K + 1)"]);
+    s.clean("NEO7");
+    let notes: Vec<Diag> = s
+        .diags(Level::Strict)
+        .into_iter()
+        .filter(|d| d.code == "NEO7")
+        .collect();
+    assert_eq!(notes.len(), 2);
+    assert!(notes
+        .iter()
+        .all(|d| d.sev == Sev::Note && d.msg.contains("a check is generated")));
+    // Under strict it still builds, and the check is in the COBOL.
+    let built = build(&s.text(), "t.cbl", Level::Strict).unwrap_or_else(|d| panic!("{:#?}", d));
+    let cobol = built.output.cobol;
+    assert!(cobol.contains("IF I < 1 OR I > 10"), "{}", cobol);
+    assert!(cobol.contains("IF K + 1 < 1 OR K + 1 > 10"), "{}", cobol);
+    assert!(cobol.contains("MOVE 16 TO RETURN-CODE"), "{}", cobol);
+}
+
+#[test]
+fn neo7_quiet_when_the_range_is_known() {
+    table(&[
+        "MOVE E(1) TO W",
+        "MOVE E(10) TO W",
+        "MOVE \"X\" TO CELL(3, 4)",
+        "MOVE 4 TO I",
+        "MOVE E(I) TO W",
+        "MOVE E(I + 6) TO W",
+        "PERFORM VARYING I FROM 1 BY 1 UNTIL I > 10",
+        "    MOVE I TO E(I)",
+        "END-PERFORM",
+        "PERFORM VARYING I FROM 10 BY -1 UNTIL I < 1",
+        "    MOVE I TO E(I)",
+        "END-PERFORM",
+        "PERFORM VARYING I FROM 1 BY 1 UNTIL I > 10 OR E(I) = 5",
+        "    CONTINUE",
+        "END-PERFORM",
+        "IF K >= 1 AND K <= 10",
+        "    MOVE E(K) TO W",
+        "END-IF",
+        "IF K < 1 OR K > 10",
+        "    DISPLAY \"OUT\"",
+        "ELSE",
+        "    MOVE E(K) TO W",
+        "END-IF",
+        "IF K > 0 AND K < 11 AND E(K) = 5 DISPLAY \"FIVE\" END-IF",
+        "IF J >= 1 AND J <= 3",
+        "    PERFORM VARYING K FROM 1 BY 1 UNTIL K > 4",
+        "        MOVE \"*\" TO CELL(J, K)",
+        "    END-PERFORM",
+        "END-IF",
+    ])
+    .clean("NEO7");
+}
+
+#[test]
+fn neo7_no_notes_when_nothing_was_undecided() {
+    let s = table(&[
+        "PERFORM VARYING I FROM 1 BY 1 UNTIL I > 10",
+        "    MOVE I TO E(I)",
+        "END-PERFORM",
+    ]);
+    assert!(s.diags(Level::Warn).iter().all(|d| d.code != "NEO7"));
+}
+
+#[test]
+fn neo7_where_no_check_can_be_generated() {
+    // The subscript is reached only after the left side of the OR, and a
+    // check in front of the IF would stop a program that is sound.
+    let s = table(&["IF K = 0 OR E(K) = 5 DISPLAY \"X\" END-IF"]);
+    assert!(s
+        .finds("NEO7", "IF K = 0 OR E(K) = 5")
+        .msg
+        .contains("no check can be generated"));
+    let s = table(&[
+        "PERFORM UNTIL E(K) = 5",
+        "    ADD 1 TO K ON SIZE ERROR STOP RUN END-ADD",
+        "END-PERFORM",
+    ]);
+    s.finds("NEO7", "PERFORM UNTIL E(K) = 5");
+}
+
+#[test]
+fn neo7_a_loop_that_stores_into_its_own_counter_proves_nothing() {
+    let s = table(&[
+        "PERFORM VARYING I FROM 1 BY 1 UNTIL I > 10",
+        "    MOVE W TO I",
+        "    MOVE 5 TO E(I)",
+        "END-PERFORM",
+    ]);
+    let d = s.diags(Level::Warn);
+    assert!(
+        d.iter().any(|d| d.code == "NEO7" && d.sev == Sev::Note),
+        "{:#?}",
+        d
+    );
+}
+
+// ---- 8: mismatched MOVE ----
+
+#[test]
+fn neo8_alphanumeric_to_numeric() {
+    let s = src(
+        &[
+            "01  X PIC X(3) VALUE \"12A\".",
+            "01  G.",
+            "    05  G1 PIC X(3) VALUE \"123\".",
+            "01  N PIC 9(3).",
+            "01  P PIC S9(3) COMP-3.",
+        ],
+        &[
+            "MOVE X TO N",
+            "MOVE G TO N",
+            "MOVE \"123\" TO N",
+            "MOVE SPACES TO N",
+            "MOVE X TO P",
+            "MOVE HIGH-VALUES TO P",
+            "STOP RUN.",
+        ],
+    );
+    let d = s.finds("NEO8", "MOVE X TO N");
+    assert!(
+        d.msg.contains("without being checked") && d.fix.contains("IS NUMERIC"),
+        "{:?}",
+        d
+    );
+    s.finds("NEO8", "MOVE G TO N");
+    s.finds("NEO8", "MOVE \"123\" TO N");
+    s.finds("NEO8", "MOVE SPACES TO N");
+    s.finds("NEO8", "MOVE X TO P");
+    s.finds("NEO8", "MOVE HIGH-VALUES TO P");
+}
+
+#[test]
+fn neo8_numeric_to_alphanumeric() {
+    let s = src(
+        &[
+            "01  N PIC 9(3) VALUE 7.",
+            "01  S PIC S9(3) VALUE -7.",
+            "01  D PIC 9V99 VALUE 1.25.",
+            "01  P PIC 9(3) COMP-3 VALUE 7.",
+            "01  X PIC X(5).",
+            "01  G.",
+            "    05  G1 PIC X(5).",
+        ],
+        &[
+            "MOVE N TO X",
+            "MOVE S TO X",
+            "MOVE D TO X",
+            "MOVE P TO X",
+            "MOVE P TO G",
+            "MOVE 12 TO X",
+            "STOP RUN.",
+        ],
+    );
+    s.finds("NEO8", "MOVE N TO X");
+    assert!(s.finds("NEO8", "MOVE S TO X").msg.contains("sign is lost"));
+    assert!(s
+        .finds("NEO8", "MOVE D TO X")
+        .msg
+        .contains("decimal point is lost"));
+    assert!(s.finds("NEO8", "MOVE P TO X").msg.contains("packed"));
+    assert!(s.finds("NEO8", "MOVE P TO G").msg.contains("no conversion"));
+    assert!(s.finds("NEO8", "MOVE 12 TO X").fix.contains("\"12\""));
+}
+
+#[test]
+fn neo8_quiet_within_a_kind() {
+    src(
+        &[
+            "01  N PIC 9(3) VALUE 7.",
+            "01  P PIC S9(5) COMP-3.",
+            "01  X PIC X(5) VALUE \"AB\".",
+            "01  Y PIC X(5).",
+            "01  G.",
+            "    05  G1 PIC X(5).",
+            "01  H.",
+            "    05  H1 PIC X(5).",
+        ],
+        &[
+            "MOVE N TO P",
+            "MOVE ZERO TO N",
+            "MOVE X TO Y",
+            "MOVE SPACES TO Y",
+            "MOVE \"HI\" TO Y",
+            "MOVE X TO G",
+            "MOVE G TO H",
+            "MOVE G TO Y",
+            "MOVE ALL \"*\" TO Y",
+            "STOP RUN.",
+        ],
+    )
+    .spotless();
+}
+
+// ---- the three levels ----
+
+fn legacy_with_findings(neo: bool) -> Src {
+    let mut s = src(
+        &[
+            "01  A PIC 9(5) VALUE 12345.",
+            "01  B PIC 9(3).",
+            "01  X PIC X(3) VALUE \"123\".",
+        ],
+        &[
+            "@P0",
+            "MOVE A TO B",
+            "MOVE X TO B",
+            "GO TO P1.",
+            "@P1",
+            "STOP RUN.",
+        ],
+    );
+    s.neo = neo;
+    s
+}
+
+#[test]
+fn level_warn_reports_warnings_and_builds() {
+    for neo in [false, true] {
+        let s = legacy_with_findings(neo);
+        let d = s.diags(Level::Warn);
+        assert_eq!(d.len(), 3, "{:#?}", d);
+        assert!(d.iter().all(|d| d.sev == Sev::Warning));
+        let built = build(&s.text(), "t.cbl", Level::Warn).expect("warn builds");
+        assert_eq!(built.diags.len(), 3);
+        assert!(built.output.cobol.contains("GO TO P1"));
+    }
+}
+
+#[test]
+fn level_strict_new_is_strict_for_neo_programs_only() {
+    let old = legacy_with_findings(false);
+    assert!(old
+        .diags(Level::StrictNew)
+        .iter()
+        .all(|d| d.sev == Sev::Warning));
+    assert!(build(&old.text(), "t.cbl", Level::StrictNew).is_ok());
+
+    let new = legacy_with_findings(true);
+    let d = new.diags(Level::StrictNew);
+    assert_eq!(d.len(), 3);
+    assert!(d.iter().all(|d| d.sev == Sev::Error));
+    let refused = build(&new.text(), "t.cbl", Level::StrictNew)
+        .err()
+        .expect("errors stop the build");
+    assert_eq!(refused.len(), 3);
+}
+
+#[test]
+fn level_strict_makes_every_finding_an_error() {
+    for neo in [false, true] {
+        let s = legacy_with_findings(neo);
+        let d = s.diags(Level::Strict);
+        assert_eq!(d.len(), 3);
+        assert!(d.iter().all(|d| d.sev == Sev::Error));
+        assert!(build(&s.text(), "t.cbl", Level::Strict).is_err());
+    }
+}
+
+#[test]
+fn the_default_level_is_warn() {
+    assert_eq!(Level::parse("warn"), Some(Level::Warn));
+    assert_eq!(Level::parse("strict-new"), Some(Level::StrictNew));
+    assert_eq!(Level::parse("strict"), Some(Level::Strict));
+    assert_eq!(Level::parse("lenient"), None);
+}
+
+#[test]
+fn every_check_switches_with_the_level() {
+    // One program for each check, each with exactly that check's finding.
+    let cases: Vec<(&str, Src)> = vec![
+        (
+            "NEO1",
+            src(
+                &["01  A PIC 9(5) VALUE 1.", "01  B PIC 9(3)."],
+                &["MOVE A TO B", "STOP RUN."],
+            ),
+        ),
+        (
+            "NEO2",
+            src(
+                &["01  A PIC 9 VALUE 1."],
+                &["@P0", "GO TO P1.", "@P1", "STOP RUN."],
+            ),
+        ),
+        (
+            "NEO3",
+            input(&["ADD QTY TO TOTAL ON SIZE ERROR STOP RUN END-ADD"]),
+        ),
+        ("NEO4", tagged(&["DISPLAY NOTE"])),
+        (
+            "NEO5",
+            src(&["01  A PIC 9(3)."], &["DISPLAY A", "STOP RUN."]),
+        ),
+        ("NEO6", io(true, &["OPEN INPUT F", "STOP RUN."])),
+        ("NEO7", table(&["MOVE 5 TO E(11)"])),
+        (
+            "NEO8",
+            src(
+                &["01  X PIC X(3) VALUE \"123\".", "01  N PIC 9(3)."],
+                &["MOVE X TO N", "STOP RUN."],
+            ),
+        ),
+    ];
+    for (code, mut s) in cases {
+        for (level, neo, want) in [
+            (Level::Warn, false, Sev::Warning),
+            (Level::Warn, true, Sev::Warning),
+            (Level::StrictNew, false, Sev::Warning),
+            (Level::StrictNew, true, Sev::Error),
+            (Level::Strict, false, Sev::Error),
+            (Level::Strict, true, Sev::Error),
+        ] {
+            s.neo = neo;
+            let d = s.diags(level);
+            assert_eq!(
+                d.len(),
+                1,
+                "{} alone was expected: {:#?}\n{}",
+                code,
+                d,
+                s.text()
+            );
+            assert_eq!(d[0].code, code);
+            assert_eq!(d[0].sev, want, "{} at {:?}, NEO {}", code, level, neo);
+            assert_eq!(build(&s.text(), "t.cbl", level).is_ok(), want != Sev::Error);
+        }
+    }
+}
+
+// ---- what is outside the supported range is refused, with its line ----
+
+#[test]
+fn unsupported_constructs_are_errors_with_their_line() {
+    let data: [(&str, &str); 12] = [
+        ("01  A PIC 9(4) COMP.", "COMP"),
+        ("01  A PIC S9(4) BINARY.", "BINARY"),
+        ("01  A PIC ZZ9.", "PICTURE ZZ9"),
+        ("01  A PIC 9(3)V99 SIGN IS LEADING SEPARATE.", "SIGN"),
+        ("01  A PIC X(3) JUSTIFIED RIGHT.", "JUSTIFIED"),
+        ("COPY CUSTREC.", "COPY"),
+        ("01  A PIC 9(19).", "more than 18 digits"),
+        ("01  A PIC A(3).", "PICTURE A(3)"),
+        ("66  B RENAMES A.", "level 66"),
+        (
+            "01  G. 05 E PIC 9 OCCURS 1 TO 5 DEPENDING ON N.",
+            "DEPENDING",
+        ),
+        ("01  G. 05 E PIC 9 OCCURS 5 INDEXED BY IX.", "INDEXED"),
+        ("01  A PIC X(2) VALUE X\"0D0A\".", "X literals"),
+    ];
+    for (entry, what) in data {
+        let s = src(&["01  N PIC 9 VALUE 1.", entry], &["STOP RUN."]);
+        let d = check_source(&s.text(), Level::Warn)
+            .err()
+            .unwrap_or_else(|| panic!("{} was let through", entry));
+        assert_eq!(d.code, UNSUPPORTED, "{}: {:?}", entry, d);
+        assert_eq!(d.sev, Sev::Error);
+        assert_eq!(d.line, s.line_of(entry), "{}", entry);
+        assert!(
+            d.msg.contains(what),
+            "{} should name {}: {}",
+            entry,
+            what,
+            d.msg
+        );
+    }
+    let stmts: [(&str, &str); 17] = [
+        ("CALL \"SUB\" USING A", "CALL"),
+        ("ACCEPT A", "ACCEPT"),
+        ("INITIALIZE A", "INITIALIZE"),
+        ("STRING A DELIMITED BY SIZE INTO B", "STRING"),
+        ("INSPECT B TALLYING A FOR ALL \"X\"", "INSPECT"),
+        ("EXEC SQL COMMIT END-EXEC", "EXEC"),
+        ("MOVE B(1:2) TO B", "reference modification"),
+        ("COMPUTE A = A ** 2", "exponentiation"),
+        ("MOVE CORRESPONDING B TO B", "MOVE CORRESPONDING"),
+        (
+            "EVALUATE A ALSO A WHEN 1 ALSO 1 CONTINUE END-EVALUATE",
+            "ALSO",
+        ),
+        ("IF A = 1 NEXT SENTENCE ELSE CONTINUE.", "NEXT SENTENCE"),
+        ("SET A TO 1", "SET"),
+        ("MOVE FUNCTION LENGTH(B) TO A", "intrinsic functions"),
+        ("GO TO P1 P1 DEPENDING ON A", "DEPENDING"),
+        ("IF B IS ALPHABETIC CONTINUE END-IF", "ALPHABETIC"),
+        ("DISPLAY A UPON SYSERR", "UPON SYSERR"),
+        ("SORT A", "SORT"),
+    ];
+    for (stmt, what) in stmts {
+        let s = src(
+            &["01  A PIC 9 VALUE 1.", "01  B PIC X(4) VALUE \"ABCD\"."],
+            &["@P1", stmt, "STOP RUN."],
+        );
+        let d = check_source(&s.text(), Level::Warn)
+            .err()
+            .unwrap_or_else(|| panic!("{} was let through", stmt));
+        assert_eq!(d.code, UNSUPPORTED, "{}: {:?}", stmt, d);
+        assert_eq!(d.line, s.line_of(stmt), "{}", stmt);
+        assert!(
+            d.msg.contains(what),
+            "{} should name {}: {}",
+            stmt,
+            what,
+            d.msg
+        );
+    }
+}
+
+#[test]
+fn unsupported_program_structure() {
+    let base = src(&["01  A PIC 9 VALUE 1."], &["STOP RUN."]).text();
+    let cases: [(String, &str); 6] = [
+        (base.replace("       WORKING-STORAGE SECTION.", "       LINKAGE SECTION.\n       01  L PIC X.\n       WORKING-STORAGE SECTION."), "LINKAGE"),
+        (base.replace("PROCEDURE DIVISION.", "PROCEDURE DIVISION USING A."), "USING"),
+        (base.replace("       MAIN-PARA.", "       MAIN SECTION.\n       MAIN-PARA."), "sections"),
+        (base.replace("       MAIN-PARA.", "       DECLARATIVES.\n       MAIN-PARA."), "DECLARATIVES"),
+        (format!("{}       IDENTIFICATION DIVISION.\n       PROGRAM-ID. U.\n       PROCEDURE DIVISION.\n           STOP RUN.\n", base), "more than one program"),
+        (
+            base.replace("       DATA DIVISION.", "       ENVIRONMENT DIVISION.\n       CONFIGURATION SECTION.\n       SPECIAL-NAMES.\n           DECIMAL-POINT IS COMMA.\n       DATA DIVISION."),
+            "SPECIAL-NAMES",
+        ),
+    ];
+    for (text, what) in cases {
+        let d = check_source(&text, Level::Warn)
+            .err()
+            .unwrap_or_else(|| panic!("{} was let through", what));
+        assert_eq!(d.code, UNSUPPORTED, "{:?}", d);
+        assert!(d.msg.contains(what), "{} expected in: {}", what, d.msg);
+        assert!(d.line > 0);
+    }
+    let files = Src {
+        neo: false,
+        files: vec!["SELECT F ASSIGN TO \"f\" ORGANIZATION IS INDEXED RECORD KEY IS K."],
+        fd: vec!["FD  F.", "01  REC PIC X(10)."],
+        data: vec!["01  A PIC 9."],
+        body: vec!["STOP RUN."],
+    };
+    let d = check_source(&files.text(), Level::Warn)
+        .err()
+        .expect("indexed files are refused");
+    assert_eq!(d.code, UNSUPPORTED);
+    assert!(d.msg.contains("INDEXED"), "{}", d.msg);
+}
+
+#[test]
+fn syntax_errors_name_their_line() {
+    let s = src(
+        &["01  A PIC 9 VALUE 1."],
+        &["MOVE A TO NOWHERE", "STOP RUN."],
+    );
+    let d = check_source(&s.text(), Level::Warn)
+        .err()
+        .expect("an undefined name");
+    assert_eq!(d.code, "NEO-SYNTAX");
+    assert_eq!(d.line, s.line_of("NOWHERE"));
+    assert!(d.msg.contains("NOWHERE"));
+}
+
+// ---- the walk itself ----
+
+#[test]
+fn a_go_to_inside_performed_paragraphs_does_not_end_the_perform() {
+    // Every path through A ends in GO TO, yet the PERFORM returns, and what
+    // follows it is still checked.
+    let s = src(
+        &["01  X PIC 9.", "01  Y PIC 9."],
+        &[
+            "@P0",
+            "PERFORM A THRU A-EXIT",
+            "MOVE X TO Y",
+            "STOP RUN.",
+            "@A",
+            "GO TO A-EXIT.",
+            "@A-EXIT",
+            "EXIT.",
+        ],
+    );
+    s.finds("NEO5", "MOVE X TO Y");
+}
+
+#[test]
+fn statements_the_walk_cannot_reach_still_get_their_checks() {
+    let s = table(&["STOP RUN.", "MOVE 5 TO E(K)"]);
+    let built = build(&s.text(), "t.cbl", Level::Warn).expect("builds");
+    assert!(
+        built.output.cobol.contains("IF K < 1 OR K > 10"),
+        "{}",
+        built.output.cobol
+    );
+}
+
+#[test]
+fn alter_carries_what_is_known_to_where_the_go_to_now_leads() {
+    let s = src(
+        &[
+            "01  T.",
+            "    05  E PIC 9 OCCURS 10 TIMES VALUE 0.",
+            "01  I PIC 9(2) VALUE 1.",
+        ],
+        &[
+            "@P0",
+            "MOVE 20 TO I",
+            "ALTER SWITCH-PARA TO PROCEED TO USE-IT",
+            "GO TO SWITCH-PARA.",
+            "@SWITCH-PARA",
+            "GO TO SAFE-PARA.",
+            "@SAFE-PARA",
+            "STOP RUN.",
+            "@USE-IT",
+            "MOVE 1 TO E(I)",
+            "STOP RUN.",
+        ],
+    );
+    assert!(s
+        .finds("NEO7", "MOVE 1 TO E(I)")
+        .msg
+        .contains("always outside"));
+}
+
+#[test]
+fn a_loop_made_with_go_to_comes_to_an_end() {
+    // The counter grows each time round; the walk must not grow with it.
+    let s = src(
+        &[
+            "01  N PIC 9(4) VALUE 0.",
+            "01  T.",
+            "    05  E PIC 9 OCCURS 10 TIMES VALUE 0.",
+        ],
+        &[
+            "@P0",
+            "MOVE 1 TO N.",
+            "@AGAIN",
+            "IF N > 10 STOP RUN.",
+            "MOVE 1 TO E(N)",
+            "ADD 1 TO N",
+            "GO TO AGAIN.",
+        ],
+    );
+    // N is 1 to 10 where it is used, the first time round; later rounds
+    // give up the lower bound, so a check is generated.
+    let d = s.diags(Level::Warn);
+    assert!(
+        d.iter().all(|d| !(d.code == "NEO7" && d.sev != Sev::Note)),
+        "{:#?}",
+        d
+    );
+}

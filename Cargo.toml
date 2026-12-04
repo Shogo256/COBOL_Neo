@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+[package]
+name = "cobol-neo"
+version = "0.1.0"
+edition = "2021"
+description = "COBOL Neo: a superset of COBOL that checks what COBOL lets through and compiles to plain COBOL"
+license = "AGPL-3.0-only"
+authors = ["Shogo Toda (Ackermann Computing)"]
+readme = "README.md"
+
+[lib]
+name = "cobol_neo"
+path = "src/lib.rs"
+
+[[bin]]
+name = "cobneo"
+path = "src/main.rs"
+
+[dependencies]

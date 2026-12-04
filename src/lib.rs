@@ -1,0 +1,57 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! COBOL Neo: a superset of COBOL. It reads existing COBOL as it is, checks
+//! what COBOL lets through, and writes plain COBOL.
+
+pub mod ast;
+pub mod cbom;
+pub mod check;
+pub mod diag;
+pub mod emit;
+pub mod interp;
+pub mod lexer;
+pub mod lower;
+pub mod num;
+pub mod parser;
+pub mod reserved;
+
+use diag::{Diag, Level, Sev};
+
+/// A source that was read and checked.
+pub struct Checked {
+    pub program: ast::Program,
+    pub analysis: check::Analysis,
+}
+
+/// What a translation produced.
+pub struct Built {
+    /// The program with every Neo construct turned into COBOL.
+    pub lowered: ast::Program,
+    pub output: emit::Output,
+    /// Warnings and notes. No errors: with an error nothing is built.
+    pub diags: Vec<Diag>,
+}
+
+/// Read a source and run the eight checks at a level of strictness. A source
+/// that cannot be read (a syntax error, a construct outside the supported
+/// range) gives that one error.
+pub fn check_source(src: &str, level: Level) -> Result<Checked, Diag> {
+    let program = parser::parse(src)?;
+    let analysis = check::check(&program, level);
+    Ok(Checked { program, analysis })
+}
+
+/// Translate a source to plain COBOL. With any error, the errors and
+/// everything else reported come back and nothing is built.
+pub fn build(src: &str, source_name: &str, level: Level) -> Result<Built, Vec<Diag>> {
+    let checked = check_source(src, level).map_err(|d| vec![d])?;
+    if checked.analysis.diags.iter().any(|d| d.sev == Sev::Error) {
+        return Err(checked.analysis.diags);
+    }
+    let lowered = lower::lower(&checked.program, &checked.analysis);
+    let output = emit::emit(&lowered, source_name);
+    Ok(Built {
+        lowered,
+        output,
+        diags: checked.analysis.diags,
+    })
+}
