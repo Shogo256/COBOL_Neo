@@ -6,14 +6,23 @@
 
 use crate::ast::*;
 use crate::check::Analysis;
-use crate::num::{Dec, Round};
+use crate::num::Dec;
 
 /// The exit status of a program stopped by a generated subscript check.
 pub const GUARD_RETURN_CODE: i32 = 16;
 
 pub fn lower(p: &Program, a: &Analysis) -> Program {
+    lower_with(p, a, false)
+}
+
+/// `keep_rounding`: leave ROUNDED on ADD and SUBTRACT into COMP-3 as written.
+pub fn lower_with(p: &Program, a: &Analysis, keep_rounding: bool) -> Program {
     let mut out = p.clone();
-    let mut l = L { a, flag: None };
+    let mut l = L {
+        a,
+        flag: None,
+        keep_rounding,
+    };
     let paras = std::mem::take(&mut out.paras);
     let mut lowered = Vec::new();
     for mut para in paras {
@@ -34,6 +43,7 @@ pub fn lower(p: &Program, a: &Analysis) -> Program {
 struct L<'a> {
     a: &'a Analysis,
     flag: Option<ItemId>,
+    keep_rounding: bool,
 }
 
 fn name_taken(p: &Program, name: &str) -> bool {
@@ -168,12 +178,11 @@ impl<'a> L<'a> {
                     a.targets = plain(a.targets);
                     // GnuCOBOL 3.2 does not round an ADD or SUBTRACT into a
                     // COMP-3 item when ROUNDED has no MODE (it cuts the
-                    // fraction off). The mode ROUNDED means is written out,
-                    // which it does honour.
-                    if matches!(a.verb, Verb::Add | Verb::Subtract) && !a.giving {
+                    // fraction off). Unless asked to leave it, the mode
+                    // ROUNDED means is written out, which it does honour.
+                    if !self.keep_rounding && crate::check::needs_rounding_mode(p, &a) {
                         for t in a.targets.iter_mut() {
-                            let packed = p.items[t.r.item].usage == Usage::Comp3;
-                            if packed && t.rounded == Some(Round::NearestAwayFromZero) {
+                            if crate::check::rounding_mode_missing(p, t) {
                                 t.mode_written = true;
                             }
                         }

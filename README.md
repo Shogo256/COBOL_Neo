@@ -107,6 +107,9 @@ cobneo build FILE [-o OUT.cob] [--map OUT.map.json] [--level LEVEL]
                                        translate to COBOL, with a source map
 cobneo run FILE [--level LEVEL]        run in the reference interpreter
 cobneo cbom FILE... [-o BOM.json]      list calls to ICSF cryptography
+
+--keep-gnucobol-rounding               (check, build, run) see "The COBOL
+                                       it writes"
 ```
 
 Exit status: 0 done, 1 errors were reported (and nothing was written),
@@ -173,10 +176,15 @@ GO TO, and where ALTER can send one.
 
 What they do not do, in 0.1:
 
-- NEO5 takes every element of a table to be set once any element is.
-  This is the one place where a check can miss what it looks for: a
-  table filled only in part and then read is not found. (A loop that may
-  run no times is not taken to have assigned anything.)
+- NEO5 errs on the side of reporting. A table counts as holding values
+  only where that is sure: an element stored through a literal subscript;
+  the same element again while its subscript has not changed; or every
+  element, after a loop that goes FROM 1 BY 1 (or FROM n BY -1) through
+  the whole table and stores into it on every round, not under a
+  condition. A loop bounded by a data item, or a table filled by
+  statements scattered over paragraphs, is reported though it may be
+  sound. A loop that may run no times is not taken to have assigned
+  anything.
 - NEO1 does not look at the item named by REMAINDER, and does not report
   alphanumeric data cut on the right.
 - NEO4 asks only that the discriminator is tested, not which value
@@ -266,7 +274,13 @@ translated, and GnuCOBOL then refuses the result.
 - One statement is not written as it stands: ADD or SUBTRACT (without
   GIVING) into a COMP-3 item with `ROUNDED` and no MODE gets
   `MODE IS NEAREST-AWAY-FROM-ZERO`, which is what ROUNDED means, written
-  out. GnuCOBOL 3.2 does not round such a statement otherwise (see below).
+  out. GnuCOBOL 3.2 does not round such a statement otherwise (see
+  below), so here the translation of an old program rounds where the
+  original compiled by GnuCOBOL 3.2 does not. This is never done
+  silently: each such statement gets a note, `NEO-GNUCOBOL`, at its line.
+  With `--keep-gnucobol-rounding` the statement is written as it stands
+  (and the note says that it will not round), for a translation that does
+  under GnuCOBOL 3.2 exactly what the original does.
 - A source map (JSON) beside it: for each line written, the line of the
   source it came from and whether it was carried over (`source`),
   generated for a Neo construct on that line (`generated`), a comment
@@ -278,43 +292,61 @@ translated, and GnuCOBOL then refuses the result.
 
 `cobneo cbom` lists the ICSF callable services a source names: in
 `CALL 'CSNBSAE'`, and in other literals (how a dynamic CALL gets its
-target). It recognises the name shapes CSNB / CSNE, CSND / CSNF, CSFP and
-the CSF aliases, and writes a bill of materials laid out as CycloneDX 1.6
-describes one (a `cryptographic-asset` for each service, with the file
-and line of each occurrence). It reads tokens only, so it works on programs the translator
+target). It writes a CycloneDX 1.6 cryptography bill of materials: a
+`cryptographic-asset` for each service, with the file and line of each
+occurrence. It reads tokens only, so it works on programs the translator
 refuses (CALL is not translated in 0.1).
 
-It is an inventory by name. The algorithm, mode and key length a service
-runs are chosen at run time by its rule array and are not resolved. A
-service whose name has the right shape but is not in COBOL Neo's table
-([src/cbom.rs](src/cbom.rs)) is listed as unclassified.
+**The names.** The table of services ([src/cbom.rs](src/cbom.rs)) is
+Appendix I, table 689 ("Resource names for CCA and ICSF entry points") of
+IBM's *z/OS 3.1 Cryptographic Services ICSF Application Programmer's
+Guide*, SC14-7508-60, for ICSF FMID HCR77E0, last updated 2025-06-13,
+read on 2026-12-04: all 197 rows, each with its descriptive name and its
+four entry point names (CCA and ICSF, 31-bit and 64-bit), taken from the
+text of the PDF by a script. Four names that the headings of the book's
+chapters give and the table does not are added from those headings.
+Nothing in the table comes from anywhere else. Editions for other z/OS
+releases have not been read.
 
-Two things are still to be done before this can be relied on, and until
-they are, COBOL Neo does not claim that its output conforms to CycloneDX
-or that its table of services is right:
+**What each entry says.** The name found, the title the book gives the
+service, and a CycloneDX primitive and function read off the words of
+that title and nothing else: `hash`, `mac`, `signature`, `pke`,
+`key-agree`, `kdf` where the title says so; `unknown` where it does not
+(Encipher does not say which cipher); `other` for services that manage
+keys or tokens. The algorithm, mode and key length a service runs are
+chosen at run time by its rule array and are not resolved: this is an
+inventory by name.
 
-- the table of service names has not been checked against IBM's ICSF
-  documentation;
-- the output has not been validated against the CycloneDX JSON schema.
+A name with the shape of a callable service (CSNB, CSNE, CSND, CSNF or
+CSF and a short name) that is not in the table is listed as unclassified
+rather than dropped. The five entry points of the book's Utilities
+chapter that only convert or edit characters are left out.
 
- COBOL Neo implements no
-cryptography; a CRYPTO statement and its expansion to ICSF and PKCS #11
-are planned for 0.2.
+**The format.** The output is validated against the CycloneDX 1.6 schema
+by the CycloneDX project's own tool (`cyclonedx validate`, cyclonedx-cli
+0.30.0), in the tests: a BOM with services of every kind in the table,
+one with none, and one over two sources all pass, and a BOM with a
+primitive the schema does not know is refused. The tool is used by the
+tests only; `cobneo` depends on nothing.
+
+COBOL Neo implements no cryptography; a CRYPTO statement and its
+expansion to ICSF and PKCS #11 are planned for 0.2.
 
 ## Verification
 
-Measured on 2026-12-04, Linux x86-64, rustc 1.99.1, `cobc (GnuCOBOL) 3.2.0`
-with `-std=default`. `cargo test` runs 112 tests; all pass.
+Measured on 2026-12-05, Linux x86-64, rustc 1.99.1, `cobc (GnuCOBOL) 3.2.0`
+with `-std=default`, cyclonedx-cli 0.30.0. `cargo test` runs 124 tests; all
+pass.
 
 | Suite | Tests | What it shows |
 |---|---|---|
-| `src` (unit) | 12 | decimal arithmetic against i128, rounding modes, the lexer, the reserved words |
-| `tests/checks.rs` | 62 | each of the eight checks finds what it should and is quiet on sound code; the three levels; 36 unsupported constructs refused with their line |
+| `src` (unit) | 15 | decimal arithmetic against i128, rounding modes, the lexer, the reserved words, the table of ICSF entry points |
+| `tests/checks.rs` | 69 | each of the eight checks finds what it should and is quiet on sound code; the three levels; 36 unsupported constructs refused with their line |
 | `tests/differential.rs` | 16 | 15 written programs and the README example: the reference interpreter and the generated COBOL under GnuCOBOL display the same, leave the same files, exit the same |
 | `tests/generated.rs` | 6 | 104 generated programs, 3,600 arithmetic statements, compared the same way |
 | `tests/gnucobol_differences.rs` | 5 | the five differences listed below, as they stand, and that the first does not reach a translated program |
 | `tests/legacy.rs` | 3 | three older-style programs that trip the checks: translated at `warn`, refused at `strict`, and under GnuCOBOL the translation does what the original does |
-| `tests/cli.rs` | 8 | the commands, exit statuses, the source map line by line, the CBOM, the first example above |
+| `tests/cli.rs` | 10 | the commands, exit statuses, the source map line by line, the CBOM and its validation against the CycloneDX 1.6 schema, the note and the option for rounding under GnuCOBOL, the first example above |
 
 The **reference interpreter** ([src/interp.rs](src/interp.rs)) runs the
 lowered program with exact decimal arithmetic and keeps storage as bytes:
@@ -328,8 +360,9 @@ and without ON SIZE ERROR; every result is displayed and, at the end, the
 bytes of all items. Once, with `COBNEO_GEN_SCALE=15`, 1,560 such programs
 (54,000 statements) were run and agreed.
 
-Without GnuCOBOL on the path, the tests that need it fail; they do not
-skip.
+Without GnuCOBOL on the path, or without `cyclonedx` for the one test
+that validates the CBOM, the tests that need them fail; they do not skip.
+Both are in `shell.nix`.
 
 The same checks are tied to the parts of the code in
 [steward.ledger](steward.ledger) and run with `steward verify`, which
@@ -338,9 +371,9 @@ records them in `steward.history`.
 ### Where GnuCOBOL 3.2 and the reference interpreter differ
 
 The differential tests found these; `tests/gnucobol_differences.rs` shows
-each one. The first does not reach a translated program: COBOL Neo writes
-the rounding mode out, GnuCOBOL then rounds, and the generated tests cover
-such statements. (So for this one statement the translation of an old
+each one. The first does not reach a translated program unless asked to:
+COBOL Neo writes the rounding mode out and says so in a note, GnuCOBOL
+then rounds, and the generated tests cover such statements. (So for this one statement the translation of an old
 program does what COBOL says, where the original compiled by GnuCOBOL 3.2
 does not.) The other four are translated as they are written, and the
 generated tests keep away from the second and third. The first and the

@@ -14,7 +14,7 @@ pub mod num;
 pub mod parser;
 pub mod reserved;
 
-use diag::{Diag, Level, Sev};
+use diag::{Diag, Level, Options, Sev};
 
 /// A source that was read and checked.
 pub struct Checked {
@@ -35,19 +35,31 @@ pub struct Built {
 /// that cannot be read (a syntax error, a construct outside the supported
 /// range) gives that one error.
 pub fn check_source(src: &str, level: Level) -> Result<Checked, Diag> {
+    check_source_with(src, &Options::new(level))
+}
+
+pub fn check_source_with(src: &str, options: &Options) -> Result<Checked, Diag> {
     let program = parser::parse(src)?;
-    let analysis = check::check(&program, level);
+    let analysis = check::check_with(&program, options);
     Ok(Checked { program, analysis })
 }
 
 /// Translate a source to plain COBOL. With any error, the errors and
 /// everything else reported come back and nothing is built.
 pub fn build(src: &str, source_name: &str, level: Level) -> Result<Built, Vec<Diag>> {
-    let checked = check_source(src, level).map_err(|d| vec![d])?;
+    build_with(src, source_name, &Options::new(level))
+}
+
+pub fn build_with(src: &str, source_name: &str, options: &Options) -> Result<Built, Vec<Diag>> {
+    let checked = check_source_with(src, options).map_err(|d| vec![d])?;
     if checked.analysis.diags.iter().any(|d| d.sev == Sev::Error) {
         return Err(checked.analysis.diags);
     }
-    let lowered = lower::lower(&checked.program, &checked.analysis);
+    let lowered = lower::lower_with(
+        &checked.program,
+        &checked.analysis,
+        options.keep_gnucobol_rounding,
+    );
     let output = emit::emit(&lowered, source_name);
     Ok(Built {
         lowered,

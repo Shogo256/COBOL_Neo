@@ -3,9 +3,11 @@
 # follows and the checks that keep it. Kept by Steward (../Steward), for
 # its checks: `steward verify`. No reviews are kept: COBOL Neo has one
 # author, who is also the only one who writes to it.
-# Run where GnuCOBOL is on the path (nix-shell, or nix develop): the
-# differential tests compile the generated COBOL with cobc and fail, not
-# skip, without it, and the parts that need it check for it first.
+# Run where GnuCOBOL and cyclonedx-cli are on the path (nix-shell, or nix
+# develop): the
+# differential tests compile the generated COBOL with cobc, and one test
+# validates the CBOM with cyclonedx (cyclonedx-cli); they fail, not skip,
+# without them, and the parts that need them check for them first.
 
 project = COBOL Neo
 
@@ -15,6 +17,7 @@ lock = Cargo.lock
 
 toolchain = rustc --version
 toolchain = cobc --version | head -n 1
+toolchain = cyclonedx --version
 
 stale = 90
 
@@ -70,8 +73,10 @@ recheck = 2027-06-04
 
 [cbom]
 files = src/cbom.rs
-standard = the layout of CycloneDX 1.6 (cryptographic assets), not yet validated against its schema
-standard = the names of ICSF callable services, not yet checked against IBM's documentation
+standard = CycloneDX 1.6 (cryptographic assets), validated with cyclonedx-cli 0.30.0
+standard = z/OS 3.1 ICSF Application Programmer's Guide, SC14-7508-60 (FMID HCR77E0, last updated 2025-06-13), Appendix I table 689, read 2026-12-04
+verify = cargo test --release --offline --lib cbom
+verify = command -v cyclonedx
 verify = cargo test --release --offline --test cli -- cbom
 recheck = 2027-06-04
 

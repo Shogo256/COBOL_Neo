@@ -4,10 +4,10 @@
 //! along GO TO) and carries what is known at each statement.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::ast::*;
-use crate::diag::{Diag, Level, Sev, CHECKS};
+use crate::diag::{Diag, Level, Options, Sev, CHECKS, GNUCOBOL};
 use crate::num::{BigInt, Dec};
 
 /// A range check to be generated before a statement.
@@ -88,6 +88,32 @@ struct State {
     unchecked: BTreeMap<ItemId, (Line, String)>,
     /// Whole-number items known to lie in a range.
     ranges: BTreeMap<ItemId, (i64, i64)>,
+    /// Elements of tables stored through a subscript that is not a
+    /// literal, on every path: the table item and the subscripts as they
+    /// stand. Dropped when a subscript item changes.
+    elems: BTreeSet<Elem>,
+}
+
+/// A subscript as a store left it.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum ESub {
+    Lit(i64),
+    /// An item plus a constant.
+    Var(ItemId, i64),
+    /// Every element in this dimension.
+    All,
+}
+
+type Elem = (ItemId, Vec<ESub>);
+
+fn esubs(r: &Ref) -> Vec<ESub> {
+    r.subs
+        .iter()
+        .map(|s| match s {
+            Sub::Lit(k) => ESub::Lit(*k),
+            Sub::Var(v, off) => ESub::Var(v.item, *off),
+        })
+        .collect()
 }
 
 fn join(a: &State, b: &State) -> State {
@@ -107,6 +133,7 @@ fn join(a: &State, b: &State) -> State {
             *e = v.clone();
         }
     }
+    s.elems = a.elems.intersection(&b.elems).cloned().collect();
     s.ranges = a
         .ranges
         .iter()
@@ -145,6 +172,7 @@ enum Body<'a> {
 struct C<'a> {
     p: &'a Program,
     sev: Sev,
+    keep_gnucobol_rounding: bool,
     diags: Vec<Diag>,
     guards: HashMap<usize, Vec<Guard>>,
     /// For each item, the discriminator that guards reading it.
@@ -196,6 +224,12 @@ impl Jumps {
 
 #[allow(clippy::needless_range_loop)]
 pub fn check(p: &Program, level: Level) -> Analysis {
+    check_with(p, &Options::new(level))
+}
+
+#[allow(clippy::needless_range_loop)]
+pub fn check_with(p: &Program, options: &Options) -> Analysis {
+    let level = options.level;
     let n = p.items.len();
     let mut view_disc = vec![None; n];
     let mut is_disc = vec![false; n];
@@ -221,6 +255,7 @@ pub fn check(p: &Program, level: Level) -> Analysis {
     let mut c = C {
         p,
         sev: level.finding(p.neo),
+        keep_gnucobol_rounding: options.keep_gnucobol_rounding,
         diags: Vec::new(),
         guards: HashMap::new(),
         view_disc,
@@ -241,6 +276,7 @@ pub fn check(p: &Program, level: Level) -> Analysis {
         disc: Bits::new(n, false),
         unchecked: BTreeMap::new(),
         ranges: BTreeMap::new(),
+        elems: BTreeSet::new(),
     };
     for (id, it) in p.items.iter().enumerate() {
         if it.value.is_some() {
@@ -341,9 +377,7 @@ impl<'a> C<'a> {
         if dims.is_empty() {
             return vec![(it.offset, it.size)];
         }
-        if count > 4096 {
-            return vec![self.p.span(id)];
-        }
+        let _ = count;
         let mut offs = vec![it.offset];
         for (n, size) in dims {
             offs = offs
@@ -394,6 +428,45 @@ impl<'a> C<'a> {
                         format!("ALTER {} TO {}: the GO TO in {} goes somewhere its text does not say", a, b, a),
                         format!("keep the choice in a data item and test it with EVALUATE where {} branches", a),
                     );
+                }
+                S::Arith(a) if needs_rounding_mode(self.p, a) => {
+                    let verb = if a.verb == Verb::Add {
+                        "ADD"
+                    } else {
+                        "SUBTRACT"
+                    };
+                    let names: Vec<String> = a
+                        .targets
+                        .iter()
+                        .filter(|t| rounding_mode_missing(self.p, t))
+                        .map(|t| t.r.text.clone())
+                        .collect();
+                    let what = format!(
+                        "GnuCOBOL 3.2 does not round this {} into the COMP-3 item {}: it cuts the fraction off",
+                        verb,
+                        names.join(", ")
+                    );
+                    let (msg, fix) = if self.keep_gnucobol_rounding {
+                        (
+                            format!("{}. The statement is left as written (--keep-gnucobol-rounding), so compiled by GnuCOBOL 3.2 it will not round", what),
+                            "write ROUNDED MODE IS NEAREST-AWAY-FROM-ZERO, or use COMPUTE ... ROUNDED, to have it rounded".to_string(),
+                        )
+                    } else {
+                        (
+                            format!("{}. COBOL Neo writes it with ROUNDED MODE IS NEAREST-AWAY-FROM-ZERO, which is what ROUNDED means, so the translation rounds where the original compiled by GnuCOBOL 3.2 does not", what),
+                            "to have the statement written as it stands, use --keep-gnucobol-rounding".to_string(),
+                        )
+                    };
+                    let d = Diag {
+                        line: s.line,
+                        sev: Sev::Note,
+                        code: GNUCOBOL,
+                        msg,
+                        fix,
+                    };
+                    if !self.diags.contains(&d) {
+                        self.diags.push(d);
+                    }
                 }
                 S::PerformPara(a, Some(b), _) => {
                     let (a, b) = (self.p.paras[*a].name.clone(), self.p.paras[*b].name.clone());
@@ -624,12 +697,24 @@ impl<'a> C<'a> {
         self.subscripts(r, st, sid, guardable);
         let it = &self.p.items[r.item];
         // 5: read before any value.
-        let (off, len) = if r.subs.is_empty() {
-            (it.offset, it.total())
+        let key = esubs(r);
+        let has_value = if r.subs.is_empty() {
+            st.assigned.all(it.offset, it.total())
+        } else if key.iter().all(|k| matches!(k, ESub::Lit(_))) {
+            // One element, named by literals. Outside the table is NEO7's.
+            match self.cell(r.item, &key) {
+                Some((off, len)) => st.assigned.all(off, len) || self.covered(st, r.item, &key),
+                None => true,
+            }
         } else {
-            (it.offset, it.size)
+            // Any element: all of them hold a value, or this very one was
+            // stored through the same subscripts.
+            self.cells(r.item)
+                .iter()
+                .all(|&(off, len)| st.assigned.all(off, len))
+                || self.covered(st, r.item, &key)
         };
-        if !st.assigned.all(off, len) {
+        if !has_value {
             let part = if it.children.is_empty() {
                 String::new()
             } else {
@@ -706,28 +791,273 @@ impl<'a> C<'a> {
         }
     }
 
+    /// The place of one element named by literal subscripts, if inside
+    /// the table.
+    fn cell(&self, id: ItemId, key: &[ESub]) -> Option<(usize, usize)> {
+        let it = &self.p.items[id];
+        let mut off = it.offset;
+        for (k, (n, size)) in key.iter().zip(self.p.dims(id)) {
+            match k {
+                ESub::Lit(v) if *v >= 1 && *v <= n as i64 => off += (*v as usize - 1) * size,
+                _ => return None,
+            }
+        }
+        Some((off, it.size))
+    }
+
+    /// True when the element of `id` at these subscripts was stored through
+    /// the same subscripts: itself, a group around it, or all its parts.
+    fn covered(&self, st: &State, id: ItemId, key: &[ESub]) -> bool {
+        let mut chain = vec![id];
+        chain.extend(self.p.ancestors(id));
+        for a in chain {
+            let n = self.p.dims(a).len();
+            if n == 0 || n > key.len() {
+                continue;
+            }
+            let hit = st.elems.iter().any(|(i, k)| {
+                *i == a && k.len() == n && k.iter().zip(key).all(|(x, y)| *x == ESub::All || x == y)
+            });
+            if hit {
+                return true;
+            }
+        }
+        let kids: Vec<ItemId> = self.p.items[id].children.clone();
+        !kids.is_empty()
+            && kids.iter().all(|&c| {
+                let it = &self.p.items[c];
+                it.occurs.is_none()
+                    && it.redefines.is_none()
+                    && (self.covered(st, c, key)
+                        || self
+                            .cells(c)
+                            .iter()
+                            .all(|&(off, len)| st.assigned.all(off, len)))
+            })
+    }
+
     /// The effects of storing into an item.
     fn store(&mut self, r: &Ref, st: &mut State, sid: usize) {
         self.subscripts(r, st, sid, true);
-        self.store_item(r.item, !r.subs.is_empty(), st);
-    }
-
-    fn store_item(&mut self, id: ItemId, subscripted: bool, st: &mut State) {
-        let it = &self.p.items[id];
-        if subscripted {
-            for (off, len) in self.cells(id) {
+        if r.subs.is_empty() {
+            self.store_item(r.item, false, st);
+            return;
+        }
+        // An element of a table. Named by literals, that element holds a
+        // value from here on. Named through an item, which element it is
+        // is not known: only "the one at these subscripts" is recorded.
+        self.forget(r.item, st);
+        let key = esubs(r);
+        if key.iter().all(|k| matches!(k, ESub::Lit(_))) {
+            if let Some((off, len)) = self.cell(r.item, &key) {
                 st.assigned.set_range(off, len);
             }
         } else {
-            st.assigned.set_range(it.offset, it.total());
+            st.elems.insert((r.item, key));
         }
+    }
+
+    /// A whole item (every occurrence of it) is stored into.
+    fn store_item(&mut self, id: ItemId, _subscripted: bool, st: &mut State) {
+        let it = &self.p.items[id];
+        st.assigned.set_range(it.offset, it.total());
+        self.forget(id, st);
+    }
+
+    /// What is no longer known once an item has been stored into.
+    fn forget(&mut self, id: ItemId, st: &mut State) {
         let span = self.p.span(id);
         let p = self.p;
         st.ranges.retain(|k, _| !overlap(p.span(*k), span));
+        st.elems.retain(|(_, subs)| {
+            !subs
+                .iter()
+                .any(|s| matches!(s, ESub::Var(v, _) if overlap(p.span(*v), span)))
+        });
         for o in 0..p.items.len() {
             if (st.validated.get(o) || st.disc.get(o)) && overlap(p.span(o), span) {
                 st.validated.set(o, false);
                 st.disc.set(o, false);
+            }
+        }
+    }
+
+    /// For a loop that goes through 1 to n, one at a time, and leaves its
+    /// counter alone: the counter and n.
+    fn full_count(&self, ctl: &PerfCtl, body: &Body) -> Option<(ItemId, i64)> {
+        let (var, from, by, until, test_after) = match ctl {
+            PerfCtl::Varying {
+                var,
+                from,
+                by,
+                until,
+                test_after,
+            } => (var, from, by, until, *test_after),
+            _ => return None,
+        };
+        if test_after || !var.subs.is_empty() || self.default_range(var.item).is_none() {
+            return None;
+        }
+        let stmts = self.body_stmts(body)?;
+        if self.assigns(stmts, var.item, &mut Vec::new()) {
+            return None;
+        }
+        let (a, b) = (operand_int(from)?, operand_int(by)?);
+        let (l, op, r) = match strip(until) {
+            Cond::Rel(l, op, r) => (l, *op, r),
+            _ => return None,
+        };
+        if self.simple_var(l) != Some(var.item) {
+            return None;
+        }
+        let k = const_int(r)?;
+        match (a, b, op) {
+            // FROM 1 BY 1 UNTIL v > n (or >= n + 1, or = n + 1).
+            (1, 1, RelOp::Gt) if k >= 1 => Some((var.item, k)),
+            (1, 1, RelOp::Ge) | (1, 1, RelOp::Eq) if k >= 2 => Some((var.item, k - 1)),
+            // FROM n BY -1 UNTIL v < 1 (or <= 0, or = 0).
+            (n, -1, RelOp::Lt) if k == 1 && n >= 1 => Some((var.item, n)),
+            (n, -1, RelOp::Le) | (n, -1, RelOp::Eq) if k == 0 && n >= 1 => Some((var.item, n)),
+            _ => None,
+        }
+    }
+
+    fn body_stmts(&self, body: &Body<'a>) -> Option<&'a [Stmt]> {
+        match body {
+            Body::Inline(b) => Some(b),
+            Body::Paras(a, z) if a == z => Some(&self.p.paras[*a].stmts),
+            _ => None,
+        }
+    }
+
+    /// The table elements a loop body stores into every time round, with
+    /// the dimensions its loops go through in full marked as such. Only
+    /// statements that are sure to run count: those directly in the body,
+    /// not under a condition, and before anything that leaves.
+    fn fills(
+        &self,
+        stmts: &'a [Stmt],
+        vars: &mut Vec<(ItemId, i64)>,
+        seen: &mut Vec<usize>,
+        out: &mut Vec<Elem>,
+    ) {
+        for s in stmts {
+            let mut stored: Vec<&Ref> = Vec::new();
+            match &s.kind {
+                S::Move(_, dst) => stored.extend(dst.iter().map(|(r, _)| r)),
+                S::Compute {
+                    targets,
+                    on_error: None,
+                    ..
+                } => stored.extend(targets.iter().map(|t| &t.r)),
+                S::Arith(a) if a.on_error.is_none() => {
+                    stored.extend(a.targets.iter().map(|t| &t.r))
+                }
+                S::SetTrue(l) => stored.extend(l.iter().map(|(_, r)| r)),
+                S::PerformInline(b, ctl) => {
+                    self.fills_inner(&Body::Inline(b), ctl, vars, seen, out)
+                }
+                S::PerformPara(a, z, ctl) => {
+                    if !seen.contains(a) {
+                        seen.push(*a);
+                        self.fills_inner(&Body::Paras(*a, z.unwrap_or(*a)), ctl, vars, seen, out);
+                        seen.pop();
+                    }
+                }
+                S::GoTo(_) | S::StopRun | S::Goback => return,
+                _ => {}
+            }
+            for r in stored {
+                if r.subs.is_empty() {
+                    continue;
+                }
+                let dims = self.p.dims(r.item);
+                let key: Vec<ESub> = r
+                    .subs
+                    .iter()
+                    .zip(&dims)
+                    .map(|(sub, (n, _))| match sub {
+                        Sub::Lit(k) => ESub::Lit(*k),
+                        Sub::Var(v, 0)
+                            if vars.iter().any(|(w, c)| *w == v.item && *c >= *n as i64) =>
+                        {
+                            ESub::All
+                        }
+                        Sub::Var(v, off) => ESub::Var(v.item, *off),
+                    })
+                    .collect();
+                out.push((r.item, key));
+            }
+        }
+    }
+
+    fn fills_inner(
+        &self,
+        body: &Body<'a>,
+        ctl: &PerfCtl,
+        vars: &mut Vec<(ItemId, i64)>,
+        seen: &mut Vec<usize>,
+        out: &mut Vec<Elem>,
+    ) {
+        let stmts = match self.body_stmts(body) {
+            Some(s) => s,
+            None => return,
+        };
+        match ctl {
+            PerfCtl::Once => self.fills(stmts, vars, seen, out),
+            _ => {
+                if let Some(full) = self.full_count(ctl, body) {
+                    vars.push(full);
+                    self.fills(stmts, vars, seen, out);
+                    vars.pop();
+                }
+            }
+        }
+    }
+
+    /// At the end of a loop that goes through a table in full: what it has
+    /// stored into every time round now holds a value.
+    fn filled(&self, ctl: &PerfCtl, body: &Body<'a>, st: &mut State) {
+        let (full, stmts) = match (self.full_count(ctl, body), self.body_stmts(body)) {
+            (Some(f), Some(s)) => (f, s),
+            _ => return,
+        };
+        let mut found = Vec::new();
+        self.fills(stmts, &mut vec![full], &mut Vec::new(), &mut found);
+        for (id, key) in found {
+            // A subscript the body itself changes says nothing afterwards.
+            let stale = key.iter().any(|k| match k {
+                ESub::Var(v, _) => self.assigns(stmts, *v, &mut Vec::new()),
+                _ => false,
+            });
+            if stale {
+                continue;
+            }
+            if key.iter().any(|k| matches!(k, ESub::Var(..))) {
+                st.elems.insert((id, key));
+                continue;
+            }
+            let it = &self.p.items[id];
+            let mut offs = vec![it.offset];
+            let mut inside = true;
+            for (k, (n, size)) in key.iter().zip(self.p.dims(id)) {
+                let idx: Vec<usize> = match k {
+                    ESub::All => (0..n as usize).collect(),
+                    ESub::Lit(v) if *v >= 1 && *v <= n as i64 => vec![*v as usize - 1],
+                    _ => {
+                        inside = false;
+                        break;
+                    }
+                };
+                offs = offs
+                    .iter()
+                    .flat_map(|o| idx.iter().map(move |i| o + i * size))
+                    .collect();
+            }
+            if inside {
+                for o in offs {
+                    st.assigned.set_range(o, it.size);
+                }
             }
         }
     }
@@ -1290,6 +1620,9 @@ impl<'a> C<'a> {
             }
             entry = next;
         }
+        if surely_once && !result.dead {
+            self.filled(ctl, body, &mut result);
+        }
         result
     }
 
@@ -1705,6 +2038,20 @@ impl<'a> C<'a> {
     }
 }
 
+/// ROUNDED with no MODE on a COMP-3 receiver: what GnuCOBOL 3.2 does not
+/// round in an ADD or SUBTRACT without GIVING.
+pub fn rounding_mode_missing(p: &Program, t: &Target) -> bool {
+    p.items[t.r.item].usage == Usage::Comp3
+        && t.rounded == Some(crate::num::Round::NearestAwayFromZero)
+        && !t.mode_written
+}
+
+pub fn needs_rounding_mode(p: &Program, a: &Arith) -> bool {
+    matches!(a.verb, Verb::Add | Verb::Subtract)
+        && !a.giving
+        && a.targets.iter().any(|t| rounding_mode_missing(p, t))
+}
+
 fn fig_text(f: &Fig) -> String {
     match f {
         Fig::Zero => "ZERO".into(),
@@ -1713,6 +2060,13 @@ fn fig_text(f: &Fig) -> String {
         Fig::Low => "LOW-VALUES".into(),
         Fig::Quote => "QUOTE".into(),
         Fig::All(s) => format!("ALL \"{}\"", s),
+    }
+}
+
+fn strip(c: &Cond) -> &Cond {
+    match c {
+        Cond::Paren(c) => strip(c),
+        c => c,
     }
 }
 

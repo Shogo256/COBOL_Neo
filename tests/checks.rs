@@ -1567,3 +1567,200 @@ fn neo5_a_loop_sure_to_run_once_does_assign() {
         s.clean("NEO5");
     }
 }
+
+// ---- 5, in tables: element by element ----
+
+const UNSET_TABLE: [&str; 9] = [
+    "01  T.",
+    "    05  E PIC 9(2) OCCURS 5 TIMES.",
+    "01  M.",
+    "    05  ROW OCCURS 2 TIMES.",
+    "        10  CELL PIC 9 OCCURS 3 TIMES.",
+    "        10  ROW-SUM PIC 9(3).",
+    "01  I PIC 9(2) VALUE 1.",
+    "01  J PIC 9(2) VALUE 1.",
+    "01  W PIC 9(3).",
+];
+
+fn unset(body: &[&'static str]) -> Src {
+    let mut b = body.to_vec();
+    b.push("STOP RUN.");
+    src(&UNSET_TABLE, &b)
+}
+
+#[test]
+fn neo5_an_element_named_by_a_literal_is_followed_by_itself() {
+    let s = unset(&["MOVE 7 TO E(1)", "MOVE E(1) TO W", "MOVE E(2) TO W"]);
+    s.finds("NEO5", "MOVE E(2) TO W");
+    assert_eq!(
+        s.findings("NEO5").len(),
+        1,
+        "E(1) holds a value, E(2) does not"
+    );
+}
+
+#[test]
+fn neo5_one_element_stored_through_an_item_does_not_set_the_table() {
+    // Which element E(I) is, is not known: the others may be unset.
+    let s = unset(&[
+        "MOVE 7 TO E(I)",
+        "MOVE E(I) TO W",
+        "MOVE E(3) TO W",
+        "MOVE E(J) TO W",
+        "DISPLAY T",
+    ]);
+    s.finds("NEO5", "MOVE E(3) TO W");
+    s.finds("NEO5", "MOVE E(J) TO W");
+    s.finds("NEO5", "DISPLAY T");
+    assert_eq!(
+        s.findings("NEO5").len(),
+        3,
+        "E(I) itself was just stored: {:#?}",
+        s.findings("NEO5")
+    );
+}
+
+#[test]
+fn neo5_the_element_just_stored_is_forgotten_when_its_subscript_moves() {
+    let s = unset(&["MOVE 7 TO E(I)", "ADD 1 TO I", "MOVE E(I) TO W"]);
+    s.finds("NEO5", "MOVE E(I) TO W");
+}
+
+#[test]
+fn neo5_a_loop_through_part_of_a_table_does_not_set_it() {
+    for head in [
+        "PERFORM VARYING I FROM 1 BY 1 UNTIL I > 4",
+        "PERFORM VARYING I FROM 2 BY 1 UNTIL I > 5",
+        "PERFORM VARYING I FROM 1 BY 2 UNTIL I > 5",
+        "PERFORM VARYING I FROM 1 BY 1 UNTIL I > J",
+    ] {
+        let s = unset(&[head, "    MOVE 0 TO E(I)", "END-PERFORM", "MOVE E(5) TO W"]);
+        s.finds("NEO5", "MOVE E(5) TO W");
+    }
+    // Under a condition, or where the store may not happen, neither.
+    let s = unset(&[
+        "PERFORM VARYING I FROM 1 BY 1 UNTIL I > 5",
+        "    IF I NOT = 3",
+        "        MOVE 0 TO E(I)",
+        "    END-IF",
+        "END-PERFORM",
+        "MOVE E(3) TO W",
+    ]);
+    s.finds("NEO5", "MOVE E(3) TO W");
+    let s = unset(&[
+        "PERFORM VARYING I FROM 1 BY 1 UNTIL I > 5",
+        "    COMPUTE E(I) = I * 30",
+        "        ON SIZE ERROR CONTINUE",
+        "    END-COMPUTE",
+        "END-PERFORM",
+        "MOVE E(4) TO W",
+    ]);
+    s.finds("NEO5", "MOVE E(4) TO W");
+}
+
+#[test]
+fn neo5_a_loop_through_the_whole_table_sets_it() {
+    for head in [
+        "PERFORM VARYING I FROM 1 BY 1 UNTIL I > 5",
+        "PERFORM VARYING I FROM 1 BY 1 UNTIL I >= 6",
+        "PERFORM VARYING I FROM 1 BY 1 UNTIL I = 6",
+        "PERFORM VARYING I FROM 5 BY -1 UNTIL I < 1",
+        "PERFORM VARYING I FROM 5 BY -1 UNTIL I = 0",
+    ] {
+        let s = unset(&[
+            head,
+            "    MOVE 0 TO E(I)",
+            "    ADD E(I) TO W ON SIZE ERROR CONTINUE END-ADD",
+            "END-PERFORM",
+            "MOVE E(5) TO W",
+            "MOVE E(J) TO W TRUNCATED",
+            "DISPLAY T",
+        ]);
+        // W is read before it is set; nothing is said of the table.
+        let about_e: Vec<_> = s
+            .findings("NEO5")
+            .into_iter()
+            .filter(|d| d.msg.starts_with("E") || d.msg.starts_with("T "))
+            .collect();
+        assert!(about_e.is_empty(), "{}: {:#?}", head, about_e);
+    }
+}
+
+#[test]
+fn neo5_two_dimensions_and_performed_paragraphs() {
+    let s = src(
+        &UNSET_TABLE,
+        &[
+            "@P0",
+            "PERFORM VARYING I FROM 1 BY 1 UNTIL I > 2",
+            "    PERFORM VARYING J FROM 1 BY 1 UNTIL J > 3",
+            "        MOVE 0 TO CELL(I, J)",
+            "    END-PERFORM",
+            "    MOVE CELL(I, 2) TO W",
+            "    PERFORM SET-SUM",
+            "END-PERFORM",
+            "MOVE CELL(2, 3) TO W",
+            "MOVE ROW-SUM(1) TO W",
+            "DISPLAY M",
+            "STOP RUN.",
+            "@SET-SUM",
+            "MOVE 0 TO ROW-SUM(I).",
+        ],
+    );
+    s.clean("NEO5");
+    // The inner loop stops one short: the last column is never set.
+    let s = src(
+        &UNSET_TABLE,
+        &[
+            "PERFORM VARYING I FROM 1 BY 1 UNTIL I > 2",
+            "    PERFORM VARYING J FROM 1 BY 1 UNTIL J > 2",
+            "        MOVE 0 TO CELL(I, J)",
+            "    END-PERFORM",
+            "END-PERFORM",
+            "MOVE CELL(1, 3) TO W",
+            "STOP RUN.",
+        ],
+    );
+    s.finds("NEO5", "MOVE CELL(1, 3) TO W");
+}
+
+#[test]
+fn neo5_a_group_element_set_part_by_part() {
+    let data = [
+        "01  P.",
+        "    05  PERSON OCCURS 3 TIMES.",
+        "        10  P-NAME PIC X(4).",
+        "        10  P-AGE PIC 9(2).",
+        "01  I PIC 9 VALUE 2.",
+        "01  W PIC X(6).",
+    ];
+    src(
+        &data,
+        &[
+            "MOVE \"ANNA\" TO P-NAME(I)",
+            "MOVE 30 TO P-AGE(I)",
+            "MOVE PERSON(I) TO W",
+            "STOP RUN.",
+        ],
+    )
+    .clean("NEO5");
+    let s = src(
+        &data,
+        &[
+            "MOVE \"ANNA\" TO P-NAME(I)",
+            "MOVE PERSON(I) TO W",
+            "STOP RUN.",
+        ],
+    );
+    s.finds("NEO5", "MOVE PERSON(I) TO W");
+    src(
+        &data,
+        &[
+            "MOVE SPACES TO PERSON(1)",
+            "MOVE PERSON(1) TO PERSON(I)",
+            "MOVE P-NAME(I) TO W TRUNCATED",
+            "STOP RUN.",
+        ],
+    )
+    .clean("NEO5");
+}

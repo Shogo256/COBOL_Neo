@@ -74,6 +74,9 @@ pkgs.mkShell {
     gnucobol     # 3.2. COBOL Neo writes COBOL; cobc compiles it for the differential tests,
                  # which fail (they do not skip) when it is missing. the tests find libcob
                  # themselves, from `cobc --info`, so nothing is added to LD_LIBRARY_PATH.
+    cyclonedx-cli # 0.30. the CycloneDX project's own validator: COBOL Neo's tests run
+                 # `cyclonedx validate` on the CBOM it writes. a tool of the tests only;
+                 # cobneo itself depends on nothing.
     z3
     llvm_19
     llvmPackages_19.clang

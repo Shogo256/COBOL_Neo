@@ -522,7 +522,9 @@ fn cbom_lists_calls_to_icsf() {
             .get("algorithmProperties")
             .clone()
     };
-    assert_eq!(alg("CSNBSAE").get("primitive").str(), "block-cipher");
+    // The primitive is read off the title IBM gives the service; which
+    // cipher an Encipher runs is decided at run time and is not known.
+    assert_eq!(alg("CSNBSAE").get("primitive").str(), "unknown");
     assert_eq!(
         alg("CSNBSAE").get("cryptoFunctions").arr(),
         [Json::Str("encrypt".into())]
@@ -536,8 +538,28 @@ fn cbom_lists_calls_to_icsf() {
     assert_eq!(
         alg("CSNBZZZ").get("primitive").str(),
         "unknown",
-        "a service not in the table is still listed"
+        "a name not in the table is still listed"
     );
+    let prop = |n: &str, key: &str| {
+        by(n)
+            .get("properties")
+            .arr()
+            .iter()
+            .find(|p| p.get("name").str() == key)
+            .unwrap()
+            .get("value")
+            .str()
+            .to_string()
+    };
+    assert_eq!(
+        prop("CSNBSAE", "cobol-neo:service-title"),
+        "Symmetric Algorithm Encipher"
+    );
+    assert_eq!(
+        prop("CSFPGSK", "cobol-neo:service-title"),
+        "PKCS #11 Generate Secret Key"
+    );
+    assert!(prop("CSNBSAE", "cobol-neo:documented-in").contains("SC14-7508-60"));
 
     // Where each was found.
     let source: Vec<String> = std::fs::read_to_string(&crypto)
@@ -621,4 +643,188 @@ fn the_first_example_in_the_readme_reports_what_the_readme_shows() {
     ]
     .join("\n");
     assert!(cobol.contains(&check), "{}", cobol);
+}
+
+/// The CycloneDX project's own validator (cyclonedx-cli), from the
+/// development shell. It is a tool of the tests only; cobneo depends on
+/// nothing. A missing validator fails the test; it does not skip it.
+fn cyclonedx_validates(dir: &Path, file: &str) -> (bool, String) {
+    let bin = std::env::var("COBNEO_CYCLONEDX").unwrap_or_else(|_| "cyclonedx".to_string());
+    let o = Command::new(&bin)
+        .current_dir(dir)
+        .args(["validate", "--input-file", file, "--input-format", "json", "--input-version", "v1_6", "--fail-on-errors"])
+        .output()
+        .unwrap_or_else(|e| {
+            panic!(
+                "cyclonedx-cli is required and was not found ({}: {}). This test validates the CBOM against the \
+                 CycloneDX 1.6 schema; it does not skip. Put cyclonedx on the PATH (it is in shell.nix) or set \
+                 COBNEO_CYCLONEDX.",
+                bin, e
+            )
+        });
+    (o.status.success(), format!("{}{}", out(&o), err(&o)))
+}
+
+#[test]
+fn the_cbom_passes_the_cyclonedx_1_6_schema() {
+    let dir = common::workdir("cli-cbom-schema");
+    // Services of every kind the table holds, one program without any, and
+    // two sources at once.
+    let mut src = String::from("       IDENTIFICATION DIVISION.\n       PROGRAM-ID. ALLCRYPT.\n       PROCEDURE DIVISION.\n");
+    for name in [
+        "CSNBENC", "CSNESAD1", "CSNBOWH", "CSNBHMG", "CSNBMVR", "CSNDDSG", "CSNFDSV", "CSNDPKE",
+        "CSNDPKD", "CSNDEDH", "CSNBDKG", "CSNBRNGL", "CSNBKGN2", "CSFPWPK", "CSFPUWK6", "CSFPOWH",
+        "CSFPPS2", "CSFENC", "CSFDSG6", "CSNBKRR", "CSFIQF", "CSNBQQQ",
+    ] {
+        src.push_str(&format!("           CALL '{}'\n", name));
+    }
+    src.push_str("           GOBACK.\n");
+    std::fs::write(dir.join("all.cbl"), src).unwrap();
+    for (out_name, args) in [
+        ("all.json", vec!["cbom", "all.cbl", "-o", "all.json"]),
+        ("none.json", vec!["cbom", "tables.cbl", "-o", "none.json"]),
+        (
+            "two.json",
+            vec!["cbom", "all.cbl", "keysvc.cbl", "-o", "two.json"],
+        ),
+    ] {
+        std::fs::copy(repo("tests/programs/tables.cbl"), dir.join("tables.cbl")).unwrap();
+        std::fs::copy(repo("tests/crypto/keysvc.cbl"), dir.join("keysvc.cbl")).unwrap();
+        let o = cobneo(&dir, &args);
+        assert!(o.status.success(), "{}", err(&o));
+        let (ok, said) = cyclonedx_validates(&dir, out_name);
+        assert!(
+            ok,
+            "{} does not pass the CycloneDX 1.6 schema:\n{}",
+            out_name, said
+        );
+    }
+    assert_eq!(
+        json(&std::fs::read_to_string(dir.join("all.json")).unwrap())
+            .get("components")
+            .arr()
+            .len(),
+        22
+    );
+    assert!(
+        json(&std::fs::read_to_string(dir.join("none.json")).unwrap())
+            .get("components")
+            .arr()
+            .is_empty()
+    );
+
+    // The validator is not one that passes anything: a primitive the
+    // schema does not know is refused.
+    let good = std::fs::read_to_string(dir.join("all.json")).unwrap();
+    assert!(good.contains("\"primitive\": \"hash\""));
+    std::fs::write(
+        dir.join("bad.json"),
+        good.replace("\"primitive\": \"hash\"", "\"primitive\": \"hashish\""),
+    )
+    .unwrap();
+    let (ok, said) = cyclonedx_validates(&dir, "bad.json");
+    assert!(
+        !ok,
+        "a CBOM with an unknown primitive was passed:\n{}",
+        said
+    );
+}
+
+#[test]
+fn the_rounding_gnucobol_skips_is_reported_and_can_be_kept() {
+    let dir = common::workdir("cli-rounding");
+    let src = [
+        "       IDENTIFICATION DIVISION.",
+        "       PROGRAM-ID. ROUNDS.",
+        "       DATA DIVISION.",
+        "       WORKING-STORAGE SECTION.",
+        "       01  P PIC S9 COMP-3 VALUE 2.",
+        "       01  Z PIC S9 VALUE 2.",
+        "       PROCEDURE DIVISION.",
+        "       MAIN-PARA.",
+        "           SUBTRACT 0.333 FROM P ROUNDED",
+        "               ON SIZE ERROR CONTINUE",
+        "           END-SUBTRACT",
+        "           SUBTRACT 0.333 FROM Z ROUNDED",
+        "               ON SIZE ERROR CONTINUE",
+        "           END-SUBTRACT",
+        "           DISPLAY P \" \" Z",
+        "           STOP RUN.",
+        "",
+    ]
+    .join("\n");
+    std::fs::write(dir.join("rounds.cbl"), &src).unwrap();
+
+    // By default: the mode is written out, and a note says so, at the line.
+    let o = cobneo(&dir, &["build", "rounds.cbl", "--level", "strict"]);
+    assert_eq!(
+        o.status.code(),
+        Some(0),
+        "a note is not an error, even at strict: {}",
+        err(&o)
+    );
+    let e = err(&o);
+    assert!(e.contains("rounds.cbl:9: note[NEO-GNUCOBOL]: GnuCOBOL 3.2 does not round this SUBTRACT into the COMP-3 item P"), "{}", e);
+    assert!(
+        e.contains("the translation rounds where the original compiled by GnuCOBOL 3.2 does not"),
+        "{}",
+        e
+    );
+    assert!(e.contains("--keep-gnucobol-rounding"), "{}", e);
+    assert!(
+        !e.contains("rounds.cbl:12:"),
+        "the zoned receiver is not concerned: {}",
+        e
+    );
+    assert!(e.contains("0 errors, 0 warnings, 1 note"), "{}", e);
+    let cobol = std::fs::read_to_string(dir.join("rounds.cob")).unwrap();
+    assert!(
+        cobol.contains("SUBTRACT 0.333 FROM P ROUNDED MODE IS NEAREST-AWAY-FROM-ZERO"),
+        "{}",
+        cobol
+    );
+    assert!(
+        cobol.contains("SUBTRACT 0.333 FROM Z ROUNDED\n"),
+        "{}",
+        cobol
+    );
+    let rounded = common::run_cobol(&cobol, &common::workdir("cli-rounding-default"), &[]);
+    assert_eq!(rounded.stdout, b"+2 +2\n");
+
+    // Kept: written as it stands, said so, and under GnuCOBOL 3.2 the
+    // translation does what the original does.
+    let o = cobneo(
+        &dir,
+        &[
+            "build",
+            "rounds.cbl",
+            "-o",
+            "kept.cob",
+            "--keep-gnucobol-rounding",
+        ],
+    );
+    assert_eq!(o.status.code(), Some(0));
+    let e = err(&o);
+    assert!(
+        e.contains("rounds.cbl:9: note[NEO-GNUCOBOL]")
+            && e.contains("left as written (--keep-gnucobol-rounding)"),
+        "{}",
+        e
+    );
+    let kept = std::fs::read_to_string(dir.join("kept.cob")).unwrap();
+    assert!(
+        kept.contains("SUBTRACT 0.333 FROM P ROUNDED\n") && !kept.contains("MODE IS"),
+        "{}",
+        kept
+    );
+    let original = common::run_cobol(&src, &common::workdir("cli-rounding-original"), &[]);
+    let translated = common::run_cobol(&kept, &common::workdir("cli-rounding-kept"), &[]);
+    assert_eq!(original.stdout, b"+1 +2\n", "GnuCOBOL 3.2 as it is");
+    assert_eq!(translated.stdout, original.stdout);
+
+    // check says it too; a program with no such statement gets no note.
+    let o = cobneo(&dir, &["check", "rounds.cbl"]);
+    assert!(err(&o).contains("note[NEO-GNUCOBOL]"));
+    let o = cobneo(&dir, &["check", &repo("tests/programs/rounding.cbl")]);
+    assert!(!err(&o).contains("NEO-GNUCOBOL"), "{}", err(&o));
 }

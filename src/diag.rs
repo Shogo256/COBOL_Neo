@@ -48,6 +48,28 @@ impl Level {
     }
 }
 
+/// What a translation is asked to do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Options {
+    pub level: Level,
+    /// Leave ROUNDED on ADD and SUBTRACT into COMP-3 as it is written, so
+    /// that the COBOL does under GnuCOBOL 3.2 what the original does there
+    /// (which is not to round). Off, the rounding mode is written out.
+    pub keep_gnucobol_rounding: bool,
+}
+
+impl Options {
+    pub fn new(level: Level) -> Options {
+        Options {
+            level,
+            keep_gnucobol_rounding: false,
+        }
+    }
+}
+
+/// A note on where GnuCOBOL does not do what COBOL says. Never an error.
+pub const GNUCOBOL: &str = "NEO-GNUCOBOL";
+
 /// The eight checks, and the two kinds of refusal that are always errors.
 pub const SYNTAX: &str = "NEO-SYNTAX";
 pub const UNSUPPORTED: &str = "NEO-UNSUPPORTED";

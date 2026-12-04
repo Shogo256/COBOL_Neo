@@ -4,8 +4,8 @@
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use cobol_neo::diag::{Diag, Level, Sev};
-use cobol_neo::{build, cbom, check_source, emit, interp};
+use cobol_neo::diag::{Diag, Level, Options, Sev};
+use cobol_neo::{build_with, cbom, check_source_with, emit, interp};
 
 const HELP: &str = "\
 cobneo: COBOL Neo, a superset of COBOL that compiles to plain COBOL
@@ -19,14 +19,20 @@ usage:
   cobneo run FILE [--level LEVEL]
       Run the program in the reference interpreter.
   cobneo cbom FILE... [-o BOM.json]
-      List calls to ICSF cryptographic services as a bill of materials in the
-      layout of CycloneDX 1.6 (not yet validated against its schema).
+      List calls to ICSF cryptographic services as a CycloneDX 1.6 CBOM.
   cobneo --version | --help
 
 LEVEL is one of:
   warn        every finding is a warning (the default)
   strict-new  findings are errors in a program marked NEO, warnings elsewhere
   strict      every finding is an error
+
+--keep-gnucobol-rounding (check, build, run)
+  GnuCOBOL 3.2 does not round ADD or SUBTRACT into a COMP-3 item with ROUNDED
+  and no MODE. COBOL Neo writes the mode out so that it does, and says so
+  where it happens. With this option the statement is written as it stands,
+  for a translation that does under GnuCOBOL 3.2 exactly what the original
+  does.
 
 exit status: 0 done, 1 errors were reported, 2 the command could not be run
 ";
@@ -35,7 +41,7 @@ struct Args {
     files: Vec<String>,
     out: Option<String>,
     map: Option<String>,
-    level: Level,
+    options: Options,
 }
 
 fn parse_args(args: &[String]) -> Result<Args, String> {
@@ -43,7 +49,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
         files: Vec::new(),
         out: None,
         map: None,
-        level: Level::Warn,
+        options: Options::new(Level::Warn),
     };
     let mut it = args.iter();
     while let Some(arg) = it.next() {
@@ -57,9 +63,10 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
             "--map" => a.map = Some(value("--map")?),
             "--level" => {
                 let v = value("--level")?;
-                a.level = Level::parse(&v)
+                a.options.level = Level::parse(&v)
                     .ok_or_else(|| format!("--level {}: use warn, strict-new or strict", v))?;
             }
+            "--keep-gnucobol-rounding" => a.options.keep_gnucobol_rounding = true,
             s if s.starts_with('-') => return Err(format!("unknown option {}", s)),
             s => a.files.push(s.to_string()),
         }
@@ -113,7 +120,7 @@ fn run(cmd: &str, a: &Args) -> Result<bool, String> {
     match cmd {
         "check" => {
             let file = one_file(a)?;
-            match check_source(&read(file)?, a.level) {
+            match check_source_with(&read(file)?, &a.options) {
                 Ok(c) => Ok(report(file, &c.analysis.diags)),
                 Err(d) => Ok(report(file, &[d])),
             }
@@ -129,7 +136,7 @@ fn run(cmd: &str, a: &Args) -> Result<bool, String> {
                 }
             });
             let map = a.map.clone().unwrap_or_else(|| format!("{}.map.json", out));
-            match build(&read(file)?, file, a.level) {
+            match build_with(&read(file)?, file, &a.options) {
                 Ok(b) => {
                     report(file, &b.diags);
                     std::fs::write(&out, &b.output.cobol).map_err(|e| format!("{}: {}", out, e))?;
@@ -147,7 +154,7 @@ fn run(cmd: &str, a: &Args) -> Result<bool, String> {
         }
         "run" => {
             let file = one_file(a)?;
-            match build(&read(file)?, file, a.level) {
+            match build_with(&read(file)?, file, &a.options) {
                 Ok(b) => {
                     report(file, &b.diags);
                     let dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
