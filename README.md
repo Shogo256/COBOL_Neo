@@ -255,11 +255,19 @@ Three things are read and left out of the output: the comment paragraphs
 of the IDENTIFICATION DIVISION (AUTHOR and the like), SOURCE-COMPUTER and
 OBJECT-COMPUTER, and UPON CONSOLE on DISPLAY.
 
-Names in COBOL Neo's list of IBM Enterprise COBOL reserved words
-([src/reserved.rs](src/reserved.rs)) are refused as names; the list has
-not been checked against IBM's documentation. GnuCOBOL reserves more
-(VALIDATE is one); a program that uses such a word as a name is
-translated, and GnuCOBOL then refuses the result.
+Reserved words are refused as names. The list
+([src/reserved.rs](src/reserved.rs)) is Appendix E, table 83 of IBM's
+*Enterprise COBOL for z/OS 6.4 Language Reference*, SC27-8713-03, fourth
+edition (28 June 2024 update), read on 2026-12-05: the 402 words marked
+"Reserved" and the 52 marked "Standard only", which the compiler flags
+with an S-level message, taken from the text of the PDF by a script. The
+61 words marked "Potential reserved words" are accepted as names, as the
+compiler accepts them (it gives an I-level message; COBOL Neo gives
+none). VALIDATE is one of those 61; COBOL Neo's other words are not in
+the table. Other releases of the compiler have not been read. GnuCOBOL
+reserves more words than IBM does (VALIDATE among them); a program that
+uses such a word as a name is translated, and GnuCOBOL then refuses the
+result.
 
 ## The COBOL it writes
 
@@ -335,12 +343,12 @@ expansion to ICSF and PKCS #11 are planned for 0.2.
 ## Verification
 
 Measured on 2026-12-05, Linux x86-64, rustc 1.99.1, `cobc (GnuCOBOL) 3.2.0`
-with `-std=default`, cyclonedx-cli 0.30.0. `cargo test` runs 124 tests; all
+with `-std=default`, cyclonedx-cli 0.30.0. `cargo test` runs 125 tests; all
 pass.
 
 | Suite | Tests | What it shows |
 |---|---|---|
-| `src` (unit) | 15 | decimal arithmetic against i128, rounding modes, the lexer, the reserved words, the table of ICSF entry points |
+| `src` (unit) | 16 | decimal arithmetic against i128, rounding modes, the lexer, the reserved words, the table of ICSF entry points |
 | `tests/checks.rs` | 69 | each of the eight checks finds what it should and is quiet on sound code; the three levels; 36 unsupported constructs refused with their line |
 | `tests/differential.rs` | 16 | 15 written programs and the README example: the reference interpreter and the generated COBOL under GnuCOBOL display the same, leave the same files, exit the same |
 | `tests/generated.rs` | 6 | 104 generated programs, 3,600 arithmetic statements, compared the same way |

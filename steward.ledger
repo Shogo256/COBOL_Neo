@@ -37,6 +37,7 @@ files = src/reserved.rs
 files = src/diag.rs
 files = src/lib.rs
 standard = fixed-format COBOL in the IBM Enterprise COBOL dialect, within the supported range (README.md)
+standard = Enterprise COBOL for z/OS 6.4 Language Reference, SC27-8713-03 (fourth edition, 28 June 2024 update), Appendix E table 83, for the reserved words, read 2026-12-05
 standard = COBOL Neo's additions: NEO, UNTRUSTED, RANGE, VALIDATE, DISCRIMINATED BY, TRUNCATED (README.md)
 verify = cargo test --release --offline --lib lexer
 verify = cargo test --release --offline --lib reserved

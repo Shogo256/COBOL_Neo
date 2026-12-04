@@ -1,11 +1,27 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! The reserved words of IBM Enterprise COBOL, which a program cannot use
-//! as names. COBOL Neo's own words (NEO, UNTRUSTED, VALIDATE, RANGE,
-//! DISCRIMINATED, TRUNCATED) are not among them: they are read by their
-//! place, so COBOL that uses them as names is still COBOL Neo.
+//! as names. They are those of IBM's book, named in `SOURCE`; nothing in
+//! the lists comes from anywhere else.
+//!
+//! COBOL Neo's own words (NEO, UNTRUSTED, VALIDATE, RANGE, DISCRIMINATED,
+//! TRUNCATED) are not reserved: they are read by their place, so COBOL
+//! that uses them as names is still COBOL Neo.
 
-/// In ascending order, for a binary search.
-const RESERVED: [&str; 428] = [
+/// The document the lists below were taken from.
+pub const SOURCE: &str =
+    "Enterprise COBOL for z/OS 6.4 Language Reference, SC27-8713-03, fourth edition (28 June 2024 update)";
+
+/// Where it was read, and when.
+pub const SOURCE_URL: &str = "https://publibfp.dhe.ibm.com/epubs/pdf/igy6lr40.pdf";
+pub const SOURCE_READ: &str = "2026-12-05";
+
+/// Appendix E, table 83, "Reserved words": every word marked under
+/// "Reserved" (402 words) or "Standard only" (52). The compiler flags
+/// either, used as a name, with an S-level message. Taken from the text of
+/// the PDF by a script, not typed in; in ascending order, for a binary
+/// search. The 14 operators and delimiters of the table (+, **, *> and so
+/// on) are not words and are not here.
+const RESERVED: [&str; 454] = [
     "ACCEPT",
     "ACCESS",
     "ADD",
@@ -13,6 +29,7 @@ const RESERVED: [&str; 428] = [
     "ADVANCING",
     "AFTER",
     "ALL",
+    "ALLOCATE",
     "ALPHABET",
     "ALPHABETIC",
     "ALPHABETIC-LOWER",
@@ -32,6 +49,7 @@ const RESERVED: [&str; 428] = [
     "ASSIGN",
     "AT",
     "AUTHOR",
+    "BASIS",
     "BEFORE",
     "BEGINNING",
     "BINARY",
@@ -39,6 +57,7 @@ const RESERVED: [&str; 428] = [
     "BLOCK",
     "BOTTOM",
     "BY",
+    "BYTE-LENGTH",
     "CALL",
     "CANCEL",
     "CBL",
@@ -86,6 +105,7 @@ const RESERVED: [&str; 428] = [
     "COUNT",
     "CURRENCY",
     "DATA",
+    "DATE",
     "DATE-COMPILED",
     "DATE-WRITTEN",
     "DAY",
@@ -102,6 +122,7 @@ const RESERVED: [&str; 428] = [
     "DEBUGGING",
     "DECIMAL-POINT",
     "DECLARATIVES",
+    "DEFAULT",
     "DELETE",
     "DELIMITED",
     "DELIMITER",
@@ -109,6 +130,7 @@ const RESERVED: [&str; 428] = [
     "DESCENDING",
     "DESTINATION",
     "DETAIL",
+    "DISABLE",
     "DISPLAY",
     "DISPLAY-1",
     "DIVIDE",
@@ -129,8 +151,10 @@ const RESERVED: [&str; 428] = [
     "END-DELETE",
     "END-DIVIDE",
     "END-EVALUATE",
+    "END-EXEC",
     "END-IF",
     "END-INVOKE",
+    "END-JSON",
     "END-MULTIPLY",
     "END-OF-PAGE",
     "END-PERFORM",
@@ -161,6 +185,7 @@ const RESERVED: [&str; 428] = [
     "EXIT",
     "EXTEND",
     "EXTERNAL",
+    "FACTORY",
     "FALSE",
     "FD",
     "FILE",
@@ -170,8 +195,10 @@ const RESERVED: [&str; 428] = [
     "FIRST",
     "FOOTING",
     "FOR",
+    "FREE",
     "FROM",
     "FUNCTION",
+    "FUNCTION-ID",
     "FUNCTION-POINTER",
     "GENERATE",
     "GIVING",
@@ -206,6 +233,11 @@ const RESERVED: [&str; 428] = [
     "INVALID",
     "INVOKE",
     "IS",
+    "JAVA",
+    "JNIENVPTR",
+    "JSON",
+    "JSON-CODE",
+    "JSON-STATUS",
     "JUST",
     "JUSTIFIED",
     "KANJI",
@@ -231,7 +263,6 @@ const RESERVED: [&str; 428] = [
     "MEMORY",
     "MERGE",
     "MESSAGE",
-    "METACLASS",
     "METHOD",
     "METHOD-ID",
     "MODE",
@@ -280,6 +311,7 @@ const RESERVED: [&str; 428] = [
     "PICTURE",
     "PLUS",
     "POINTER",
+    "POINTER-32",
     "POSITION",
     "POSITIVE",
     "PRINTING",
@@ -290,6 +322,7 @@ const RESERVED: [&str; 428] = [
     "PROCESSING",
     "PROGRAM",
     "PROGRAM-ID",
+    "PROTOTYPE",
     "PURGE",
     "QUEUE",
     "QUOTE",
@@ -370,6 +403,7 @@ const RESERVED: [&str; 428] = [
     "SPACES",
     "SPECIAL-NAMES",
     "SQL",
+    "SQLIMS",
     "STANDARD",
     "STANDARD-1",
     "STANDARD-2",
@@ -416,9 +450,11 @@ const RESERVED: [&str; 428] = [
     "USAGE",
     "USE",
     "USING",
+    "UTF-8",
     "VALUE",
     "VALUES",
     "VARYING",
+    "VOLATILE",
     "WHEN",
     "WHEN-COMPILED",
     "WITH",
@@ -429,15 +465,92 @@ const RESERVED: [&str; 428] = [
     "XML",
     "XML-CODE",
     "XML-EVENT",
+    "XML-INFORMATION",
+    "XML-NAMESPACE",
+    "XML-NAMESPACE-PREFIX",
+    "XML-NNAMESPACE",
+    "XML-NNAMESPACE-PREFIX",
     "XML-NTEXT",
+    "XML-SCHEMA",
     "XML-TEXT",
     "ZERO",
     "ZEROES",
     "ZEROS",
 ];
 
+/// The same table's "Potential reserved words": words that may be reserved
+/// in a later release. The compiler accepts them as names, with an I-level
+/// message; so does COBOL Neo, without one.
+const POTENTIAL: [&str; 61] = [
+    "ACTIVE-CLASS",
+    "ALIGNED",
+    "ANYCASE",
+    "B-AND",
+    "B-NOT",
+    "B-OR",
+    "B-XOR",
+    "BASED",
+    "BINARY-CHAR",
+    "BINARY-DOUBLE",
+    "BINARY-LONG",
+    "BINARY-SHORT",
+    "BIT",
+    "BOOLEAN",
+    "COL",
+    "COLS",
+    "COLUMNS",
+    "CONDITION",
+    "CONSTANT",
+    "CRT",
+    "CURSOR",
+    "DATA-POINTER",
+    "EC",
+    "END-ACCEPT",
+    "END-DISPLAY",
+    "EO",
+    "EXCEPTION-OBJECT",
+    "FLOAT-EXTENDED",
+    "FLOAT-LONG",
+    "FLOAT-SHORT",
+    "FORMAT",
+    "GET",
+    "INTERFACE",
+    "INTERFACE-ID",
+    "LOCALE",
+    "MINUS",
+    "NESTED",
+    "OBJECT-REFERENCE",
+    "OPTIONS",
+    "POINTER-24",
+    "POINTER-31",
+    "POINTER-64",
+    "PRESENT",
+    "PROGRAM-POINTER",
+    "PROPERTY",
+    "RAISE",
+    "RAISING",
+    "RESUME",
+    "RETRY",
+    "SCREEN",
+    "SHARING",
+    "SOURCES",
+    "SYSTEM-DEFAULT",
+    "TYPEDEF",
+    "UNIVERSAL",
+    "UNLOCK",
+    "USER-DEFAULT",
+    "VAL-STATUS",
+    "VALID",
+    "VALIDATE",
+    "VALIDATE-STATUS",
+];
+
 pub fn is_reserved(up: &str) -> bool {
     RESERVED.binary_search(&up).is_ok()
+}
+
+pub fn is_potential_reserved(up: &str) -> bool {
+    POTENTIAL.binary_search(&up).is_ok()
 }
 
 #[cfg(test)]
@@ -445,22 +558,48 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_list_is_sorted_and_answers() {
+    fn the_lists_are_sorted_and_apart() {
         assert!(RESERVED.windows(2).all(|w| w[0] < w[1]));
-        for w in ["MOVE", "RD", "ZEROS", "ACCEPT", "END-IF"] {
+        assert!(POTENTIAL.windows(2).all(|w| w[0] < w[1]));
+        assert!(POTENTIAL.iter().all(|w| !is_reserved(w)));
+    }
+
+    #[test]
+    fn words_are_reserved_as_the_book_marks_them() {
+        // Marked "Reserved".
+        for w in [
+            "ACCEPT",
+            "MOVE",
+            "END-IF",
+            "ZEROS",
+            "JSON",
+            "XML-SCHEMA",
+            "DATE",
+            "FUNCTION-ID",
+            "UTF-8",
+        ] {
             assert!(is_reserved(w), "{}", w);
         }
+        // Marked "Standard only": the 85 standard's, not implemented.
+        for w in ["RD", "CD", "DISABLE", "REPORTING", "SUB-QUEUE-1"] {
+            assert!(is_reserved(w), "{}", w);
+        }
+        // Marked "Potential reserved words": allowed as names.
+        for w in ["ACTIVE-CLASS", "ALIGNED", "VALIDATE"] {
+            assert!(is_potential_reserved(w) && !is_reserved(w), "{}", w);
+        }
+        // Not in the table at all.
         for w in [
+            "METACLASS",
+            "WS-TOTAL",
+            "CUSTOMER",
             "NEO",
             "UNTRUSTED",
-            "VALIDATE",
             "RANGE",
             "DISCRIMINATED",
             "TRUNCATED",
-            "WS-TOTAL",
-            "CUSTOMER",
         ] {
-            assert!(!is_reserved(w), "{}", w);
+            assert!(!is_reserved(w) && !is_potential_reserved(w), "{}", w);
         }
     }
 }
