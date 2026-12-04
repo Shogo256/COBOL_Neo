@@ -14,7 +14,7 @@ the places where COBOL lets a mistake through without a word, and writes
 plain COBOL: the same names, laid out to be read, with nothing of COBOL
 Neo's needed to run it.
 
-This is version 0.1, an early release. It covers a part of COBOL, named
+This is version 1.0, the first release. It covers a part of COBOL, named
 below, and that part is narrower than most COBOL in use: COPY, sections,
 COMP and BINARY items and CALL are not read yet. Anything outside it is
 refused with its line, never passed through unread.
@@ -200,7 +200,7 @@ The checks follow control as COBOL does: falling through paragraphs, into
 performed ones (with what is known at each PERFORM), round loops, along
 GO TO, and where ALTER can send one.
 
-What they do not do, in 0.1:
+What they do not do, in 1.0:
 
 - NEO5 errs on the side of reporting. A table counts as holding values
   only where that is sure: an element stored through a literal subscript;
@@ -349,7 +349,7 @@ result.
 target). It writes a CycloneDX 1.6 cryptography bill of materials: a
 `cryptographic-asset` for each service, with the file and line of each
 occurrence. It reads tokens only, so it works on programs the translator
-refuses (CALL is not translated in 0.1).
+refuses (CALL is not translated in 1.0).
 
 **The names.** The table of services ([src/cbom.rs](src/cbom.rs)) is
 Appendix I, table 689 ("Resource names for CCA and ICSF entry points") of
@@ -384,7 +384,7 @@ primitive the schema does not know is refused. The tool is used by the
 tests only; `cobneo` depends on nothing.
 
 COBOL Neo implements no cryptography; a CRYPTO statement and its
-expansion to ICSF and PKCS #11 are planned for 0.2.
+expansion to ICSF and PKCS #11 are planned for 1.1.
 
 ## Verification
 
@@ -613,13 +613,13 @@ items carries a sign of F from an unsigned source into a signed receiver.
   theorem about all programs (that the analysis is sound), which needs
   the semantics written out in it first; that is not started, and is not
   planned before the language stops moving.
-- **0.2.** First, what real programs cannot do without: COPY, sections
+- **1.1.** First, what real programs cannot do without: COPY, sections
   in the PROCEDURE DIVISION, USAGE COMP and BINARY, CALL and the LINKAGE
   SECTION. Then: procedures with typed arguments and local variables;
   typed module imports in place of COPY; free-format source; a date type;
   a CRYPTO statement switched by policy, with a key-handle type, expanding
   to ICSF and PKCS #11; a unit-test facility.
-- **0.3.** A string type that carries its length and character encoding;
+- **1.2.** A string type that carries its length and character encoding;
   typing of EXEC SQL and EXEC CICS.
 - **After that.** Verification of the output for IBM Enterprise COBOL;
   reading the Fujitsu and Hitachi dialects.
