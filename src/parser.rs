@@ -13,7 +13,8 @@ use crate::reserved::is_reserved;
 
 type R<T> = Result<T, Diag>;
 
-const VERBS: [&str; 26] = [
+const VERBS: [&str; 27] = [
+    "STRING",
     "ACCEPT",
     "DELETE",
     "MOVE",
@@ -42,7 +43,7 @@ const VERBS: [&str; 26] = [
     "INITIALIZE",
 ];
 const NEO_VERBS: [&str; 2] = ["SET", "VALIDATE"];
-const UNSUPPORTED_VERBS: [&str; 24] = [
+const UNSUPPORTED_VERBS: [&str; 23] = [
     "ENTRY",
     "EXEC",
     "EXECUTE",
@@ -54,7 +55,6 @@ const UNSUPPORTED_VERBS: [&str; 24] = [
     "SEARCH",
     "SORT",
     "START",
-    "STRING",
     "UNSTRING",
     "XML",
     "JSON",
@@ -95,7 +95,9 @@ struct P {
     /// FILE STATUS names, resolved once the data division is read.
     status_names: Vec<(usize, String, Line)>,
     /// RECORD KEY names with their qualifiers, resolved the same way.
-    key_names: Vec<(usize, String, Vec<String>, Line)>,
+    /// The file, the name, its qualifiers, the line, and whether the
+    /// key is an ALTERNATE RECORD KEY.
+    key_names: Vec<(usize, String, Vec<String>, Line, bool)>,
     /// DISCRIMINATED BY names, resolved the same way.
     disc_names: Vec<(ItemId, String, Line)>,
     /// The subject and operator of the last relation, for abbreviated ones.
@@ -501,6 +503,7 @@ impl P {
             indexed: false,
             random: false,
             key: None,
+            alternates: Vec::new(),
             clauses: Vec::new(),
             status: None,
             fd_line: 0,
@@ -546,7 +549,16 @@ impl P {
                     ));
                 }
                 f.clauses.push("ACCESS MODE IS SEQUENTIAL".to_string());
-            } else if self.is("RECORD") && (self.is_at(1, "KEY") || self.is_at(1, "IS")) {
+            } else if (self.is("RECORD") && (self.is_at(1, "KEY") || self.is_at(1, "IS")))
+                || self.is("ALTERNATE")
+            {
+                let alternate = self.eat("ALTERNATE");
+                if alternate && !self.is("RECORD") {
+                    return self.syntax(format!(
+                        "RECORD KEY expected after ALTERNATE, not {}",
+                        self.shown()
+                    ));
+                }
                 self.i += 1;
                 self.eat("KEY");
                 self.eat("IS");
@@ -557,14 +569,24 @@ impl P {
                     self.i += 1;
                     quals.push(self.word("a qualifying name")?.text);
                 }
-                let mut written = format!("RECORD KEY IS {}", n.text);
+                if alternate && (self.is("WITH") || self.is("DUPLICATES")) {
+                    return self.unsupported(
+                        "ALTERNATE RECORD KEY WITH DUPLICATES (only a key that names one record)",
+                    );
+                }
+                if alternate && self.is("PASSWORD") {
+                    return self.unsupported("the PASSWORD clause of SELECT");
+                }
+                let mut written = format!(
+                    "{}RECORD KEY IS {}",
+                    if alternate { "ALTERNATE " } else { "" },
+                    n.text
+                );
                 for q in &quals {
                     written.push_str(&format!(" OF {}", q));
                 }
                 f.clauses.push(written);
-                self.key_names.push((idx, n.text, quals, l));
-            } else if self.is("ALTERNATE") {
-                return self.unsupported("ALTERNATE RECORD KEY");
+                self.key_names.push((idx, n.text, quals, l, alternate));
             } else if self.is("STATUS") || (self.is("FILE") && self.is_at(1, "STATUS")) {
                 self.eat("FILE");
                 self.i += 1;
@@ -579,7 +601,23 @@ impl P {
             }
         }
         self.expect_dot()?;
-        let has_key = self.key_names.iter().any(|k| k.0 == idx);
+        let has_key = self.key_names.iter().any(|k| k.0 == idx && !k.4);
+        let has_alternate = self.key_names.iter().any(|k| k.0 == idx && k.4);
+        if self.key_names.iter().filter(|k| k.0 == idx && !k.4).count() > 1 {
+            return Err(Diag::syntax(
+                line,
+                format!("{} has more than one RECORD KEY clause", name.text),
+            ));
+        }
+        if has_alternate && !has_key {
+            return Err(Diag::syntax(
+                line,
+                format!(
+                    "{} has an ALTERNATE RECORD KEY and no RECORD KEY",
+                    name.text
+                ),
+            ));
+        }
         if f.indexed && !has_key {
             return Err(Diag::syntax(
                 line,
@@ -1407,13 +1445,22 @@ impl P {
                 part: None,
             });
         }
-        for (f, name, quals, line) in std::mem::take(&mut self.key_names) {
+        // The RECORD KEY of each file before its ALTERNATE RECORD KEYs,
+        // which are held against it.
+        let mut key_names = std::mem::take(&mut self.key_names);
+        key_names.sort_by_key(|k| k.4);
+        for (f, name, quals, line, alternate) in key_names {
+            let clause = if alternate {
+                "ALTERNATE RECORD KEY"
+            } else {
+                "RECORD KEY"
+            };
             let id = match self.lookup(&name, &quals, line)? {
                 Found::Item(id) => id,
                 Found::Cond(_) => {
                     return Err(Diag::syntax(
                         line,
-                        format!("{} is a condition name, not a RECORD KEY item", name),
+                        format!("{} is a condition name, not a {} item", name, clause),
                     ))
                 }
             };
@@ -1429,8 +1476,8 @@ impl P {
                 return Err(Diag::syntax(
                     line,
                     format!(
-                        "the RECORD KEY {} must be an item of a record of {}, of USAGE DISPLAY, not in a table and not redefined",
-                        name, self.prog.files[f].name
+                        "the {} {} must be an item of a record of {}, of USAGE DISPLAY, not in a table and not redefined",
+                        clause, name, self.prog.files[f].name
                     ),
                 ));
             }
@@ -1443,7 +1490,7 @@ impl P {
                     ),
                 ));
             }
-            self.prog.files[f].key = Some(Ref {
+            let key = Ref {
                 item: id,
                 text: name,
                 quals,
@@ -1451,7 +1498,31 @@ impl P {
                 line,
                 refmod: None,
                 part: None,
-            });
+            };
+            if !alternate {
+                self.prog.files[f].key = Some(key);
+                continue;
+            }
+            // "The leftmost character position of data-name-3 must not be
+            // the same as the leftmost character position of the prime
+            // record key, or of another alternate record key."
+            let at = self.prog.items[id].offset;
+            let fd = &self.prog.files[f];
+            let same = fd
+                .key
+                .iter()
+                .chain(&fd.alternates)
+                .find(|k| self.prog.items[k.item].offset == at);
+            if let Some(k) = same {
+                return Err(Diag::syntax(
+                    line,
+                    format!(
+                        "the ALTERNATE RECORD KEY {} begins at the same character of the record as the key {}",
+                        key.text, k.text
+                    ),
+                ));
+            }
+            self.prog.files[f].alternates.push(key);
         }
         for (id, name, line) in std::mem::take(&mut self.disc_names) {
             let d = match self.lookup(&name, &[], line)? {
@@ -1907,6 +1978,170 @@ impl P {
             )),
             None => Ok(()),
         }
+    }
+
+    /// A sending field or a delimiter of STRING: characters. "All
+    /// identifiers except identifier-4 must reference data items described
+    /// explicitly or implicitly as usage DISPLAY"; a numeric item "must be
+    /// described as an integer"; a literal "must be of category
+    /// alphanumeric", and no figurative constant begins with ALL.
+    fn string_field(&self, o: &Operand, line: Line, what: &str) -> R<()> {
+        match o {
+            Operand::Str(_) => Ok(()),
+            Operand::Fig(Fig::All(_)) => Err(Diag::syntax(
+                line,
+                format!("{} of STRING cannot be a figurative constant that begins with ALL", what),
+            )),
+            Operand::Fig(_) => Ok(()),
+            Operand::Num(n) => Err(Diag::syntax(
+                line,
+                format!(
+                    "{} of STRING is characters: the numeric literal {} is not (write it in quotation marks)",
+                    what, n.text
+                ),
+            )),
+            Operand::Ref(r) => {
+                if self.is_return_code(o) {
+                    return Err(Diag::syntax(
+                        line,
+                        format!("{} of STRING is characters, and RETURN-CODE is a binary item", what),
+                    ));
+                }
+                let it = &self.prog.items[r.item];
+                match it.kind {
+                    Kind::Group | Kind::Alnum => Ok(()),
+                    // The sign is in the last character, which is not
+                    // the same character on every system.
+                    Kind::Num {
+                        scale: 0,
+                        signed: true,
+                        ..
+                    } if it.usage == Usage::Display => Err(Diag::unsupported(
+                        line,
+                        format!(
+                            "the signed item {} as {} of STRING (its last character holds the sign too)",
+                            r.text, what
+                        ),
+                    )),
+                    Kind::Num { scale: 0, .. } if it.usage == Usage::Display => Ok(()),
+                    Kind::Num { .. } => Err(Diag::syntax(
+                        line,
+                        format!(
+                            "{} of STRING is characters: {} must be USAGE DISPLAY and, being numeric, a whole number",
+                            what, r.text
+                        ),
+                    )),
+                }
+            }
+        }
+    }
+
+    /// The receiver of STRING and its POINTER, held against the rules and
+    /// against the sending fields.
+    fn string_receiver(
+        &self,
+        groups: &[(Vec<Operand>, Option<Operand>)],
+        into: &Ref,
+        pointer: Option<&Ref>,
+    ) -> R<()> {
+        let line = into.line;
+        if self.is_return_code(&Operand::Ref(into.clone())) {
+            return Err(Diag::syntax(
+                line,
+                "STRING ... INTO RETURN-CODE: the receiver is characters",
+            ));
+        }
+        let it = &self.prog.items[into.item];
+        if it.is_num() {
+            // Allowed where the item is USAGE DISPLAY; what it then holds
+            // need not be a number.
+            return Err(Diag::unsupported(
+                line,
+                format!(
+                    "STRING ... INTO the numeric item {} (only into an alphanumeric item or a group)",
+                    into.text
+                ),
+            ));
+        }
+        let length = it.size as u64;
+        if let Some(p) = pointer {
+            if self.is_return_code(&Operand::Ref(p.clone())) {
+                return Err(Diag::unsupported(
+                    p.line,
+                    "RETURN-CODE as the POINTER of STRING (it is two bytes to the IBM compiler and four to GnuCOBOL)",
+                ));
+            }
+            // "identifier-4 must be large enough to contain a value equal
+            // to the length of the receiving field plus 1."
+            let holds = match self.prog.items[p.item].kind {
+                Kind::Num {
+                    digits, scale: 0, ..
+                } => 10u64.checked_pow(digits).map(|x| x - 1),
+                _ => {
+                    return Err(Diag::syntax(
+                        p.line,
+                        format!(
+                            "the POINTER of STRING, {}, must be an item of whole numbers",
+                            p.text
+                        ),
+                    ))
+                }
+            };
+            if holds.is_some_and(|h| h < length + 1) {
+                return Err(Diag::syntax(
+                    p.line,
+                    format!(
+                        "the POINTER of STRING must be able to hold the length of the receiver plus 1: {} cannot hold {}",
+                        p.text,
+                        length + 1
+                    ),
+                ));
+            }
+        }
+        // "If identifier-1 or identifier-2 occupies the same storage area
+        // as identifier-3 or identifier-4, undefined results will occur",
+        // and so with identifier-3 and identifier-4.
+        let span = |r: &Ref| {
+            let base = self.prog.view_base(r.item).unwrap_or(r.item);
+            // All of a table, if the item is in one: which element is
+            // not known here.
+            let top = std::iter::once(base)
+                .chain(self.prog.ancestors(base))
+                .rfind(|&a| self.prog.items[a].occurs.is_some())
+                .unwrap_or(r.item);
+            let it = &self.prog.items[top];
+            (it.offset, it.total())
+        };
+        let meet = |a: &Ref, b: &Ref| {
+            let ((ao, al), (bo, bl)) = (span(a), span(b));
+            ao < bo + bl && bo < ao + al
+        };
+        let shared = |a: &Ref, b: &Ref, what: &str| -> R<()> {
+            if meet(a, b) {
+                return Err(Diag::syntax(
+                    a.line,
+                    format!(
+                        "STRING: {} shares storage with {} {}; what the statement then does is not defined",
+                        a.text, what, b.text
+                    ),
+                ));
+            }
+            Ok(())
+        };
+        if let Some(p) = pointer {
+            shared(p, into, "the receiver")?;
+        }
+        for (fields, by) in groups {
+            for o in fields.iter().chain(by.iter()) {
+                if let Operand::Ref(r) = o {
+                    shared(r, into, "the receiver")?;
+                    if let Some(p) = pointer {
+                        shared(r, p, "the POINTER")?;
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     fn item_ref(&mut self) -> R<Ref> {
@@ -3070,12 +3305,17 @@ impl P {
                     self.i += 1;
                     self.eat("IS");
                     let k = self.item_ref()?;
-                    let prime = self.prog.files[file].key.as_ref().map(|r| r.item);
-                    if !random || prime != Some(k.item) {
+                    let fd = &self.prog.files[file];
+                    let named = fd
+                        .key
+                        .iter()
+                        .chain(&fd.alternates)
+                        .any(|r| r.item == k.item);
+                    if !random || !named || !k.subs.is_empty() || k.part.is_some() {
                         return Err(Diag::syntax(
                             line,
                             format!(
-                                "READ {} KEY IS {}: KEY IS names the RECORD KEY of a file with ACCESS MODE RANDOM",
+                                "READ {} KEY IS {}: KEY IS names the RECORD KEY or an ALTERNATE RECORD KEY of a file with ACCESS MODE RANDOM",
                                 fname, k.text
                             ),
                         ));
@@ -3316,6 +3556,79 @@ impl P {
                     args,
                     on_exception,
                     not_exception,
+                }
+            }
+            "STRING" => {
+                let mut groups = Vec::new();
+                loop {
+                    let mut fields = Vec::new();
+                    while self.operand_starts() {
+                        let at = self.line();
+                        let o = self.operand()?;
+                        self.string_field(&o, at, "a sending field")?;
+                        fields.push(o);
+                    }
+                    if fields.is_empty() {
+                        break;
+                    }
+                    if !self.eat("DELIMITED") {
+                        return self.syntax(format!(
+                            "DELIMITED BY expected after the sending fields of STRING, found {}",
+                            self.shown()
+                        ));
+                    }
+                    self.eat("BY");
+                    let by = if self.eat("SIZE") {
+                        None
+                    } else {
+                        let at = self.line();
+                        let o = self.operand()?;
+                        self.string_field(&o, at, "a delimiter")?;
+                        Some(o)
+                    };
+                    groups.push((fields, by));
+                }
+                if groups.is_empty() {
+                    return self.syntax(format!(
+                        "STRING needs a sending field, found {}",
+                        self.shown()
+                    ));
+                }
+                self.expect("INTO")?;
+                let into = self.item_ref()?;
+                self.whole(&into, "STRING ... INTO")?;
+                let pointer = if self.is("POINTER") || (self.is("WITH") && self.is_at(1, "POINTER"))
+                {
+                    self.eat("WITH");
+                    self.i += 1;
+                    Some(self.item_ref()?)
+                } else {
+                    None
+                };
+                self.string_receiver(&groups, &into, pointer.as_ref())?;
+                let mut overflow = None;
+                let mut not_overflow = None;
+                if self.is("OVERFLOW") || (self.is("ON") && self.is_at(1, "OVERFLOW")) {
+                    self.eat("ON");
+                    self.i += 1;
+                    overflow = Some(self.block()?);
+                }
+                if self.is("NOT")
+                    && (self.is_at(1, "OVERFLOW")
+                        || (self.is_at(1, "ON") && self.is_at(2, "OVERFLOW")))
+                {
+                    self.i += 1;
+                    self.eat("ON");
+                    self.i += 1;
+                    not_overflow = Some(self.block()?);
+                }
+                self.eat("END-STRING");
+                S::StringInto {
+                    groups,
+                    into,
+                    pointer,
+                    overflow,
+                    not_overflow,
                 }
             }
             "ACCEPT" => {

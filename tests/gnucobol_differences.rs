@@ -532,7 +532,25 @@ fn keyed(body: &[&str]) -> String {
 /// What a keyed program displays in the reference interpreter and,
 /// translated, under GnuCOBOL.
 fn both_keyed(name: &str, body: &[&str]) -> (String, String) {
-    let src = keyed(body);
+    both_of(name, keyed(body))
+}
+
+/// The same with the second item of the record as an alternate key.
+fn both_keyed_twice(name: &str, body: &[&str]) -> (String, String) {
+    let src = keyed(body)
+        .replace(
+            "RECORD KEY IS S-KEY\n",
+            "RECORD KEY IS S-KEY\n               ALTERNATE RECORD KEY IS S-VAL\n",
+        )
+        .replace(
+            "RECORD KEY IS R-KEY\n",
+            "RECORD KEY IS R-KEY\n               ALTERNATE RECORD KEY IS R-VAL\n",
+        );
+    assert!(src.matches("ALTERNATE").count() == 2);
+    both_of(name, src)
+}
+
+fn both_of(name: &str, src: String) -> (String, String) {
     let built = cobol_neo::build(&src, name, Level::Warn).unwrap_or_else(|d| panic!("{:#?}", d));
     let dir = common::workdir(name);
     let (rd, gd) = (dir.join("reference"), dir.join("gnucobol"));
@@ -658,4 +676,45 @@ fn cee3abd_is_an_exception_to_gnucobol_and_the_end_of_the_run_to_ibm() {
         "GnuCOBOL does this as it did in 3.2"
     );
     assert_eq!(g.code, 0);
+}
+
+/// WRITE, one record after the other into a file opened OUTPUT, of a
+/// record whose alternate key holds a value that a record of the file has
+/// already, the key being without DUPLICATES. The Language Reference has
+/// status 22 for a record "that would create ... a duplicate alternate
+/// record key"; GnuCOBOL 3.2 gives 21, the status of a key out of order.
+/// Neither writes the record. In a file opened EXTEND or written by key,
+/// GnuCOBOL gives 22 too. Translated as written.
+#[test]
+fn an_alternate_key_twice_is_a_sequence_error_to_gnucobol_writing_a_new_file() {
+    let body = [
+        "OPEN OUTPUT SEQ-F.",
+        "MOVE 10 TO S-KEY. MOVE \"TEN\" TO S-VAL. WRITE SEQ-REC.",
+        "MOVE 20 TO S-KEY.",
+        "WRITE SEQ-REC",
+        "    INVALID KEY DISPLAY \"INVALID KEY \" ST",
+        "    NOT INVALID KEY DISPLAY \"WRITTEN \" ST",
+        "END-WRITE.",
+        "MOVE 30 TO S-KEY. MOVE \"THR\" TO S-VAL. WRITE SEQ-REC.",
+        "DISPLAY \"WRITE 30 \" ST.",
+        "CLOSE SEQ-F.",
+        "OPEN EXTEND SEQ-F.",
+        "MOVE 40 TO S-KEY.",
+        "WRITE SEQ-REC.",
+        "DISPLAY \"EXTEND 40 \" ST.",
+        "CLOSE SEQ-F.",
+        "OPEN I-O RND-F.",
+        "MOVE 50 TO R-KEY. MOVE \"TEN\" TO R-VAL.",
+        "WRITE RND-REC.",
+        "DISPLAY \"WRITE 50 BY KEY \" ST.",
+        "CLOSE RND-F.",
+    ];
+    let (r, g) = both_keyed_twice("differs-alternate-twice", &body);
+    let rest = "WRITE 30 00\nEXTEND 40 22\nWRITE 50 BY KEY 22\nIN FILE 10TEN\nIN FILE 30THR\n";
+    assert_eq!(r, format!("INVALID KEY 22\n{}", rest));
+    assert_eq!(
+        g,
+        format!("INVALID KEY 21\n{}", rest),
+        "GnuCOBOL gives this as it did in 3.2"
+    );
 }

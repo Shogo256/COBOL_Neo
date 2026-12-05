@@ -329,3 +329,14 @@ fn sections() {
     assert!(t.starts_with("MAIN\nWORK A 0011\n"), "{}", t);
     assert!(t.ends_with("WORK B 0243\nN 0243\n"), "{}", t);
 }
+
+#[test]
+fn a_statement_closed_before_a_not_phrase_stays_closed() {
+    // Written without its END- word in the translation, each of these
+    // would take the NOT phrase after it for its own, and carry it out.
+    let t = text(&run("nested.cbl", &[]));
+    assert_eq!(
+        t,
+        "A 8 B 3\nCALL: ON EXCEPTION\nREAD 00 ONE \nWRITE 00\nREWRITE 00\nDELETE 00\n"
+    );
+}

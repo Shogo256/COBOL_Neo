@@ -3,6 +3,7 @@
 //! does (falling through paragraphs, into performed ones, round loops and
 //! along GO TO) and carries what is known at each statement.
 
+use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -172,8 +173,10 @@ struct State {
     /// Discriminators that an enclosing branch tests.
     disc: Bits,
     /// FILE STATUS items set by an I/O statement and not looked at since,
-    /// on some path: the line and the statement.
-    unchecked: BTreeMap<ItemId, BTreeSet<(Line, String)>>,
+    /// on some path: the line and the statement. A statement that reads
+    /// the item has looked at it, and a read is given the state as it
+    /// stands, not to change: so this one thing can be changed there.
+    unchecked: RefCell<BTreeMap<ItemId, BTreeSet<(Line, String)>>>,
     /// Whole-number items known to lie in a range.
     ranges: BTreeMap<ItemId, (i64, i64)>,
     /// Elements of tables stored through a subscript that is not a
@@ -277,8 +280,12 @@ fn join(a: &State, b: &State) -> State {
     s.assigned.and(&b.assigned);
     s.validated.and(&b.validated);
     s.disc.and(&b.disc);
-    for (k, v) in &b.unchecked {
-        s.unchecked.entry(*k).or_default().extend(v.iter().cloned());
+    for (k, v) in b.unchecked.borrow().iter() {
+        s.unchecked
+            .get_mut()
+            .entry(*k)
+            .or_default()
+            .extend(v.iter().cloned());
     }
     s.elems = a.elems.intersection(&b.elems).cloned().collect();
     s.status = a
@@ -564,7 +571,7 @@ fn walk_program<'a>(p: &'a Program, options: &Options, fresh: bool) -> C<'a> {
         assigned: Bits::new(p.storage, false),
         validated: Bits::new(n, false),
         disc: Bits::new(n, false),
-        unchecked: BTreeMap::new(),
+        unchecked: RefCell::new(BTreeMap::new()),
         ranges: BTreeMap::new(),
         elems: BTreeSet::new(),
         status: BTreeMap::new(),
@@ -624,6 +631,29 @@ fn walk_program<'a>(p: &'a Program, options: &Options, fresh: bool) -> C<'a> {
         }
     }
     c
+}
+
+/// How many characters a STRING moves into the first positions of its
+/// receiver whatever its fields hold: those of the fields DELIMITED BY
+/// SIZE that come before any other.
+fn surely_first(groups: &[(Vec<Operand>, Option<Operand>)], p: &Program) -> Option<usize> {
+    let mut n = 0;
+    for (fields, by) in groups {
+        if by.is_some() {
+            break;
+        }
+        for o in fields {
+            n += match o {
+                // Characters whose number an item gives: how many is
+                // not known, nor where what follows them goes.
+                Operand::Ref(r) if r.part.is_some() => return (n > 0).then_some(n),
+                Operand::Ref(r) => p.items[r.item].size,
+                Operand::Str(s) => s.len(),
+                _ => 1,
+            };
+        }
+    }
+    (n > 0).then_some(n)
 }
 
 fn overlap(a: (usize, usize), b: (usize, usize)) -> bool {
@@ -1561,7 +1591,7 @@ impl<'a> C<'a> {
         let mut refs = Vec::new();
         cond_refs(c, &mut refs);
         for r in refs {
-            st.unchecked.remove(&r.item);
+            st.unchecked.get_mut().remove(&r.item);
         }
     }
 
@@ -1861,6 +1891,29 @@ impl<'a> C<'a> {
                 format!("give {} a VALUE, or MOVE to it before this statement", r.text),
             );
         }
+        // 6: a statement that reads a FILE STATUS item has looked at it.
+        // Only what is read for sure counts: with a start, a length or a
+        // subscript that is an item, the characters all of them take.
+        if !st.unchecked.borrow().is_empty() {
+            let seen = if r.part.is_some() {
+                match (reach, r.subs.is_empty()) {
+                    (Some((_, _, always)), true) => always,
+                    _ => None,
+                }
+            } else if r.subs.is_empty() {
+                Some((it.offset, it.total()))
+            } else if key.iter().all(|k| matches!(k, ESub::Lit(_))) {
+                self.cell(r.item, &key)
+            } else {
+                None
+            };
+            if let Some(seen) = seen {
+                let p = self.p;
+                st.unchecked
+                    .borrow_mut()
+                    .retain(|s, _| !overlap(seen, p.span(*s)));
+            }
+        }
         // 3: an UNTRUSTED record, not yet through VALIDATE.
         let root = self.p.root(r.item);
         let used = how == Use::Source || (how == Use::Compare && self.p.items[r.item].is_num());
@@ -1887,6 +1940,16 @@ impl<'a> C<'a> {
                 );
             }
         }
+    }
+
+    /// A read that a run may not come to (the BY of a loop that does not
+    /// go round, an item after the one VALIDATE stops at): it is checked
+    /// as a read, and it is not a look at a FILE STATUS.
+    fn no_look<T>(&mut self, st: &State, read: impl FnOnce(&mut Self) -> T) -> T {
+        let kept = st.unchecked.borrow().clone();
+        let out = read(self);
+        *st.unchecked.borrow_mut() = kept;
+        out
     }
 
     fn read_operand(&mut self, o: &Operand, st: &State, sid: usize, guardable: bool, how: Use) {
@@ -2546,6 +2609,7 @@ impl<'a> C<'a> {
     fn program_end(&mut self, st: &State, _line: Line) {
         let left: Vec<(ItemId, Line, String)> = st
             .unchecked
+            .borrow()
             .iter()
             .flat_map(|(i, set)| set.iter().map(|(l, w)| (*i, *l, w.clone())))
             .collect();
@@ -2699,7 +2763,7 @@ impl<'a> C<'a> {
             Some(s) => s.item,
             None => return,
         };
-        for (l0, w0) in st.unchecked.get(&status).cloned().unwrap_or_default() {
+        for (l0, w0) in st.unchecked.get_mut().remove(&status).unwrap_or_default() {
             let sn = self.name(status).to_string();
             self.report(
                 6,
@@ -2719,7 +2783,9 @@ impl<'a> C<'a> {
         }
         self.store_item(status, false, st);
         st.status.insert(status, can_be);
-        st.unchecked.insert(status, BTreeSet::from([(line, what)]));
+        st.unchecked
+            .get_mut()
+            .insert(status, BTreeSet::from([(line, what)]));
     }
 
     fn walk_loop(&mut self, s: &Stmt, ctl: &PerfCtl, body: &Body, mut st: State) -> State {
@@ -2739,7 +2805,7 @@ impl<'a> C<'a> {
         let mut bound: Option<(ItemId, i64, bool)> = None;
         if let PerfCtl::Varying { var, from, by, .. } = ctl {
             self.read_operand(from, &st, sid, true, Use::Source);
-            self.read_operand(by, &st, sid, true, Use::Source);
+            self.no_look(&st, |c| c.read_operand(by, &st, sid, true, Use::Source));
             if let Some(iv) = self.operand_iv(from, &st) {
                 self.check_store(
                     &iv,
@@ -2959,6 +3025,7 @@ impl<'a> C<'a> {
                     .iter()
                     .any(|(by, o)| matches!((by, o), (By::Reference, Operand::Ref(r)) if hits(r))),
                 S::Initialize(l) => l.iter().any(hits),
+                S::StringInto { into, pointer, .. } => hits(into) || pointer.iter().any(hits),
                 S::Accept(r, _) => hits(r),
                 S::PerformInline(_, PerfCtl::Varying { var, .. })
                 | S::PerformPara(_, _, PerfCtl::Varying { var, .. }) => hits(var),
@@ -3243,14 +3310,18 @@ impl<'a> C<'a> {
                 whens,
                 other,
             } => {
-                let mut inner = st.clone();
+                // The subject is read before the ways part: a look at a
+                // FILE STATUS there is a look on all of them.
                 if let EvalSubject::Expr(e) = subject {
                     self.read_expr(e, &st, sid, true, Use::Compare);
+                }
+                let mut inner = st.clone();
+                if let EvalSubject::Expr(e) = subject {
                     let mut refs = Vec::new();
                     expr_refs(e, &mut refs);
                     for r in refs {
-                        st.unchecked.remove(&r.item);
-                        inner.unchecked.remove(&r.item);
+                        st.unchecked.get_mut().remove(&r.item);
+                        inner.unchecked.get_mut().remove(&r.item);
                         if self.is_disc[r.item] {
                             inner.disc.set(r.item, true);
                         }
@@ -3436,15 +3507,16 @@ impl<'a> C<'a> {
             S::Read {
                 file,
                 into,
+                key: key_is,
                 at_end,
                 not_at_end,
-                ..
             } => {
                 let random = self.p.files[*file].random;
-                // Read by key, the key is read out of the record area.
-                let key = self.p.files[*file]
-                    .key
+                // Read by key, the key is read out of the record area:
+                // the one KEY IS names, or else the RECORD KEY.
+                let key = key_is
                     .clone()
+                    .or_else(|| self.p.files[*file].key.clone())
                     .filter(|_| random)
                     .map(|k| Ref { line: s.line, ..k });
                 if let Some(k) = &key {
@@ -3614,8 +3686,14 @@ impl<'a> C<'a> {
                 if ends_the_run(target) {
                     // It takes what it is given and does not come back:
                     // the run ends here as it does at STOP RUN.
-                    for (_, o) in args {
-                        self.read_operand(o, &st, sid, true, Use::Other);
+                    for (by, o) in args {
+                        // A program given under that name takes what is
+                        // passed BY REFERENCE as it is, unread.
+                        if *by == By::Reference {
+                            self.no_look(&st, |c| c.read_operand(o, &st, sid, true, Use::Other));
+                        } else {
+                            self.read_operand(o, &st, sid, true, Use::Other);
+                        }
                     }
                     self.program_end(&st, s.line);
                     return match on_exception {
@@ -3626,6 +3704,7 @@ impl<'a> C<'a> {
                         }
                     };
                 }
+                let unlooked = st.unchecked.borrow().clone();
                 for (by, o) in args {
                     match (by, o) {
                         // A copy is made: the item is read. The storage
@@ -3640,6 +3719,9 @@ impl<'a> C<'a> {
                 // by it, and nothing that was known of the item is known
                 // any longer: not its range, not that VALIDATE passed it.
                 let mut called = st.clone();
+                // A CALL that finds no program made no copy: on that way
+                // no FILE STATUS was looked at.
+                *st.unchecked.get_mut() = unlooked;
                 for (by, o) in args {
                     if let (By::Reference, Operand::Ref(r)) = (by, o) {
                         self.store(r, &mut called, sid);
@@ -3669,6 +3751,100 @@ impl<'a> C<'a> {
                     }
                 }
                 st
+            }
+            S::StringInto {
+                groups,
+                into,
+                pointer,
+                overflow,
+                not_overflow,
+            } => {
+                // The sending fields, the delimiters and the POINTER are
+                // read, all of them before a character is moved.
+                let mut most = 0usize;
+                for (fields, by) in groups {
+                    for o in fields {
+                        self.read_operand(o, &st, sid, true, Use::Source);
+                        let n = match o {
+                            Operand::Ref(r) => self.p.items[r.item].size,
+                            Operand::Str(s) => s.len(),
+                            _ => 1,
+                        };
+                        most += n;
+                    }
+                    if let Some(o) = by {
+                        self.read_operand(o, &st, sid, true, Use::Other);
+                    }
+                }
+                if let Some(p) = pointer {
+                    self.read(p, &st, sid, true, Use::Source);
+                }
+                self.subscripts(into, &st, sid, true);
+                let room = self.p.items[into.item].size;
+                // Where the first character can go: the first of the
+                // receiver, or what the POINTER can hold.
+                let from = match pointer {
+                    None => Some((1, 1)),
+                    Some(p) if p.subs.is_empty() => st
+                        .ranges
+                        .get(&p.item)
+                        .copied()
+                        .or_else(|| self.whole_range(p.item)),
+                    Some(_) => None,
+                };
+                let fits = from.is_some_and(|(lo, hi)| {
+                    lo >= 1 && hi <= room as i64 && hi - 1 + most as i64 <= room as i64
+                });
+                // 1: characters that do not fit are dropped, and without
+                // ON OVERFLOW nothing says so.
+                if !fits && overflow.is_none() {
+                    let why = match pointer {
+                        Some(p) => format!(
+                            "from where {} points there may not be room in {} for the sending fields (or {} may point outside it)",
+                            p.text, into.text, p.text
+                        ),
+                        None => format!(
+                            "the sending fields can come to {} characters and {} has {}",
+                            most, into.text, room
+                        ),
+                    };
+                    self.report(
+                        1,
+                        s.line,
+                        format!(
+                            "STRING ... INTO {}: {}, and there is no ON OVERFLOW: what does not fit is dropped and nothing says so",
+                            into.text, why
+                        ),
+                        format!(
+                            "add ON OVERFLOW, or give {} room for all the sending fields",
+                            into.text
+                        ),
+                    );
+                }
+                // Only the characters that were moved are changed. What is
+                // known of the receiver is known no longer; the characters
+                // moved whatever the fields hold have a value.
+                self.forget(into.item, &mut st);
+                if let (None, true, Some(n)) =
+                    (pointer, into.subs.is_empty(), surely_first(groups, self.p))
+                {
+                    let it = &self.p.items[into.item];
+                    st.assigned.set_range(it.offset, n.min(it.size));
+                }
+                if let Some(p) = pointer {
+                    self.store(p, &mut st, sid);
+                }
+                let over = if fits {
+                    // There is always room: ON OVERFLOW is not come to.
+                    State {
+                        dead: true,
+                        ..st.clone()
+                    }
+                } else {
+                    self.branch(overflow, &st)
+                };
+                let done = self.branch(not_overflow, &st);
+                join(&over, &done)
             }
             S::Accept(target, from) => {
                 self.store(target, &mut st, sid);
@@ -3757,7 +3933,7 @@ impl<'a> C<'a> {
                             refmod: None,
                             part: None,
                         };
-                        self.read(&r, &st, sid, false, Use::Other);
+                        self.no_look(&st, |c| c.read(&r, &st, sid, false, Use::Other));
                     }
                 }
                 let bad = self.walk_block(invalid, st.clone());
@@ -4215,6 +4391,14 @@ pub fn blocks(k: &S) -> Vec<&Vec<Stmt>> {
         } => {
             some(on_exception, &mut out);
             some(not_exception, &mut out);
+        }
+        S::StringInto {
+            overflow,
+            not_overflow,
+            ..
+        } => {
+            some(overflow, &mut out);
+            some(not_overflow, &mut out);
         }
         _ => {}
     }

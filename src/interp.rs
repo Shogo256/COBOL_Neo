@@ -872,6 +872,20 @@ impl<'a> I<'a> {
         Ok(())
     }
 
+    /// The characters of a sending field or of a delimiter of STRING. A
+    /// figurative constant is one character.
+    fn string_chars(&mut self, o: &Operand, line: Line) -> R<Vec<u8>> {
+        match o {
+            Operand::Str(s) => Ok(s.as_bytes().to_vec()),
+            Operand::Fig(f) => Ok(fig_bytes(f)[..1].to_vec()),
+            Operand::Ref(r) => self.bytes_of(r),
+            Operand::Num(n) => Err(format!(
+                "line {}: {} in STRING, which takes characters",
+                line, n.text
+            )),
+        }
+    }
+
     // ---- values ----
 
     fn operand_num(&mut self, o: &Operand, line: Line) -> R<Dec> {
@@ -1273,8 +1287,22 @@ impl<'a> I<'a> {
     /// Where the key lies in a record of an indexed file, and how long.
     fn key_span(&self, f: usize) -> (usize, usize) {
         let fd = &self.p.files[f];
-        let k = &self.p.items[fd.key.as_ref().expect("an indexed file has a key").item];
-        (k.offset - fd.offset, k.size)
+        self.span_in_record(f, fd.key.as_ref().expect("an indexed file has a key").item)
+    }
+
+    /// Where an item of the record of a file lies in it, and how long.
+    fn span_in_record(&self, f: usize, item: ItemId) -> (usize, usize) {
+        let k = &self.p.items[item];
+        (k.offset - self.p.files[f].offset, k.size)
+    }
+
+    /// Where the alternate keys lie in a record of an indexed file.
+    fn alternate_spans(&self, f: usize) -> Vec<(usize, usize)> {
+        let fd = &self.p.files[f];
+        fd.alternates
+            .iter()
+            .map(|k| self.span_in_record(f, k.item))
+            .collect()
     }
 
     /// The key as it stands in the record area.
@@ -1307,6 +1335,13 @@ impl<'a> I<'a> {
                 before = Some(key.clone());
                 recs.insert(key, rec.to_vec());
             }
+            // And no value of an alternate key twice.
+            for (at, len) in self.alternate_spans(f) {
+                let mut seen = std::collections::BTreeSet::new();
+                if !recs.values().all(|r| seen.insert(&r[at..at + len])) {
+                    return "39";
+                }
+            }
         }
         let high = recs.keys().next_back().cloned();
         self.files[f] = Mode::Indexed {
@@ -1321,11 +1356,13 @@ impl<'a> I<'a> {
         "00"
     }
 
-    /// READ of an indexed file: by the key in the record area, or the
-    /// next record in the order of the keys.
-    fn read_indexed(&mut self, f: usize) -> &'static str {
+    /// READ of an indexed file: by the key in the record area (the
+    /// RECORD KEY, or the alternate key at `by`), or the next record in
+    /// the order of the keys.
+    fn read_indexed(&mut self, f: usize, by: Option<(usize, usize)>) -> &'static str {
         let (random, base) = (self.p.files[f].random, self.p.files[f].offset);
         let key = self.key_now(f);
+        let wanted = by.map(|(at, len)| (at, self.mem[base + at..base + at + len].to_vec()));
         let Mode::Indexed {
             recs,
             open,
@@ -1342,7 +1379,13 @@ impl<'a> I<'a> {
         }
         *last = None;
         let rec = if random {
-            match recs.get(&key) {
+            // "until the first record having an equal value is found":
+            // of an alternate key without DUPLICATES there is one at most.
+            let hit = match &wanted {
+                Some((at, v)) => recs.values().find(|r| r[*at..*at + v.len()] == v[..]),
+                None => recs.get(&key),
+            };
+            match hit {
                 Some(r) => r.clone(),
                 None => return "23",
             }
@@ -1379,6 +1422,7 @@ impl<'a> I<'a> {
             self.mem[fd.offset..fd.offset + fd.rec_size].to_vec(),
         );
         let key = self.key_now(f);
+        let alternates = self.alternate_spans(f);
         let Mode::Indexed {
             recs,
             open,
@@ -1389,6 +1433,15 @@ impl<'a> I<'a> {
         else {
             return if rewrite { "49" } else { "48" };
         };
+        // "a record that would create ... a duplicate alternate record
+        // key without the DUPLICATES phrase": another record, not the one
+        // of this key, holds the value already.
+        let twice = |recs: &BTreeMap<Vec<u8>, Vec<u8>>| {
+            alternates.iter().any(|&(at, len)| {
+                recs.iter()
+                    .any(|(k, r)| *k != key && r[at..at + len] == rec[at..at + len])
+            })
+        };
         let was = last.take();
         if rewrite {
             if *open != OpenMode::IO {
@@ -1396,18 +1449,20 @@ impl<'a> I<'a> {
             }
             if random {
                 // The record of that key, which must be there.
-                return match recs.get_mut(&key) {
-                    Some(r) => {
-                        *r = rec;
-                        "00"
-                    }
-                    None => "23",
-                };
+                if !recs.contains_key(&key) {
+                    return "23";
+                }
+                if twice(recs) {
+                    return "22";
+                }
+                recs.insert(key, rec);
+                return "00";
             }
             // The record last read, whose key must not have been changed.
             return match was {
                 None => "43",
                 Some(k) if k != key => "21",
+                Some(_) if twice(recs) => "22",
                 Some(k) => {
                     recs.insert(k, rec);
                     "00"
@@ -1430,6 +1485,11 @@ impl<'a> I<'a> {
             if high.as_ref().is_some_and(|h| *h >= key) {
                 return "21";
             }
+        }
+        if twice(recs) {
+            return "22";
+        }
+        if !random {
             *high = Some(key.clone());
         }
         recs.insert(key, rec);
@@ -1515,10 +1575,11 @@ impl<'a> I<'a> {
         self.status(f, "00", line, false)
     }
 
-    /// The status of the READ: "00", "10" at the end, or an error.
-    fn read(&mut self, f: usize) -> &'static str {
+    /// The status of the READ: "00", "10" at the end, or an error. `by`
+    /// is where the alternate key that KEY IS names lies in the record.
+    fn read(&mut self, f: usize, by: Option<(usize, usize)>) -> &'static str {
         if self.p.files[f].indexed {
-            return self.read_indexed(f);
+            return self.read_indexed(f, by);
         }
         let fd = &self.p.files[f];
         let (size, base, line_seq) = (fd.rec_size, fd.offset, fd.line_sequential);
@@ -2184,22 +2245,28 @@ impl<'a> I<'a> {
             S::Read {
                 file,
                 into,
+                key: key_is,
                 at_end,
                 not_at_end,
-                ..
             } => {
                 let random = self.p.files[*file].random;
                 let (base, size) = (self.p.files[*file].offset, self.p.files[*file].rec_size);
+                // An alternate key that KEY IS names: where it lies.
+                let prime = self.p.files[*file].key.as_ref().map(|k| k.item);
+                let by = key_is
+                    .as_ref()
+                    .filter(|k| Some(k.item) != prime)
+                    .map(|k| self.span_in_record(*file, k.item));
                 // Read by key, the key is read out of the record area.
                 let key = if random {
-                    let (at, len) = self.key_span(*file);
+                    let (at, len) = by.unwrap_or_else(|| self.key_span(*file));
                     self.rd(base + at, len);
                     let set = self.written[base + at..base + at + len].iter().all(|w| *w);
                     Some((base + at, len, set))
                 } else {
                     None
                 };
-                let st = self.read(*file);
+                let st = self.read(*file, by);
                 // A READ that finds a record fills the record area. One
                 // that does not (the end, an error, no record of that
                 // key) leaves nothing there that can be counted on,
@@ -2444,6 +2511,79 @@ impl<'a> I<'a> {
                         self.passed[off..off + len].fill(true);
                     }
                 }
+            }
+            S::StringInto {
+                groups,
+                into,
+                pointer,
+                overflow,
+                not_overflow,
+            } => {
+                // What the statement works on is settled once, before a
+                // character is moved: the fields, as far as each goes.
+                let mut parts: Vec<Vec<u8>> = Vec::new();
+                for (fields, by) in groups {
+                    let by = match by {
+                        Some(o) => Some(self.string_chars(o, line)?),
+                        None => None,
+                    };
+                    for o in fields {
+                        let was = std::mem::replace(&mut self.using, true);
+                        let chars = self.string_chars(o, line);
+                        self.using = was;
+                        let mut chars = chars?;
+                        // Up to the delimiter, which is not moved.
+                        if let Some(d) = by.as_ref().filter(|d| !d.is_empty()) {
+                            if let Some(at) = chars.windows(d.len()).position(|w| w == &d[..]) {
+                                chars.truncate(at);
+                            }
+                        }
+                        parts.push(chars);
+                    }
+                }
+                let (off, room) = self.extent(into)?;
+                let mut at = match pointer {
+                    Some(p) => {
+                        let was = std::mem::replace(&mut self.using, true);
+                        let d = self.num_of(p);
+                        self.using = was;
+                        let (n, _) = d?.to_scale(0, Round::Truncation);
+                        n.to_i64().ok_or_else(|| {
+                            format!("line {}: the POINTER {} is out of range", line, p.text)
+                        })?
+                    }
+                    None => 1,
+                };
+                // "an overflow condition exists, and no more data is
+                // transferred": the pointer below 1 or past the receiver.
+                let first = at;
+                let mut over = at < 1 || at > room as i64;
+                if !over {
+                    'moved: for part in &parts {
+                        for &c in part {
+                            if at > room as i64 {
+                                over = true;
+                                break 'moved;
+                            }
+                            self.mem[off + at as usize - 1] = c;
+                            at += 1;
+                        }
+                    }
+                    if at > first {
+                        self.wr(off + first as usize - 1, (at - first) as usize);
+                    }
+                }
+                if let Some(p) = pointer {
+                    self.store(&Dec::from_i64(at), p, None, false)?;
+                }
+                if over && overflow.is_none() && !self.trace.truncations.contains(&line) {
+                    self.trace.truncations.push(line);
+                }
+                return if over {
+                    self.opt(overflow)
+                } else {
+                    self.opt(not_overflow)
+                };
             }
             S::Validate { .. } => {
                 return Err(format!(

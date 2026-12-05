@@ -388,16 +388,63 @@ fn what_an_indexed_file_cannot_be_asked_is_refused() {
     let rec = "       01  REC.\n           05  K PIC 9(4).\n           05  V PIC X(4).\n";
     let indexed = "               ORGANIZATION IS INDEXED\n               RECORD KEY IS K\n";
     let random = "               ORGANIZATION IS INDEXED\n               ACCESS MODE IS RANDOM\n               RECORD KEY IS K\n";
-    let cases: [(String, &str, &str); 17] = [
+    let alt = |at: &str| {
+        format!(
+            "               ORGANIZATION IS INDEXED\n               ACCESS MODE IS RANDOM\n               RECORD KEY IS K\n               ALTERNATE RECORD KEY IS {}\n",
+            at
+        )
+    };
+    let cases: [(String, &str, &str); 23] = [
         (
             select("               ORGANIZATION IS INDEXED\n               ACCESS MODE IS DYNAMIC\n               RECORD KEY IS K\n", rec, ""),
             UNSUPPORTED,
             "ACCESS MODE DYNAMIC",
         ),
         (
-            select("               ORGANIZATION IS INDEXED\n               RECORD KEY IS K\n               ALTERNATE RECORD KEY IS V\n", rec, ""),
+            select(&alt("V WITH DUPLICATES"), rec, ""),
             UNSUPPORTED,
-            "ALTERNATE RECORD KEY",
+            "ALTERNATE RECORD KEY WITH DUPLICATES",
+        ),
+        (
+            select("               ORGANIZATION IS INDEXED\n               ALTERNATE RECORD KEY IS V\n", rec, ""),
+            SYNTAX,
+            "F has an ALTERNATE RECORD KEY and no RECORD KEY",
+        ),
+        (
+            select(&alt("W"), rec, ""),
+            SYNTAX,
+            "the ALTERNATE RECORD KEY W must be an item of a record of F",
+        ),
+        // "The leftmost character position of data-name-3 must not be the
+        // same as the leftmost character position of the prime record
+        // key, or of another alternate record key."
+        (
+            select(&alt("REC"), rec, ""),
+            SYNTAX,
+            "the ALTERNATE RECORD KEY REC begins at the same character of the record as the key K",
+        ),
+        (
+            select(
+                &alt("V\n               ALTERNATE RECORD KEY IS V2"),
+                "       01  REC.\n           05  K PIC 9(4).\n           05  V PIC X(4).\n           05  V2 REDEFINES V PIC 9(4).\n",
+                "",
+            ),
+            SYNTAX,
+            "the ALTERNATE RECORD KEY V must be",
+        ),
+        (
+            select(
+                &alt("V\n               ALTERNATE RECORD KEY IS V1"),
+                "       01  REC.\n           05  K PIC 9(4).\n           05  V.\n               10  V1 PIC X(2).\n               10  V3 PIC X(2).\n",
+                "",
+            ),
+            SYNTAX,
+            "the ALTERNATE RECORD KEY V1 begins at the same character of the record as the key V",
+        ),
+        (
+            select(&alt("V"), rec, "           READ F KEY IS W.\n"),
+            SYNTAX,
+            "KEY IS names the RECORD KEY or an ALTERNATE RECORD KEY",
         ),
         (
             select("               ORGANIZATION IS RELATIVE\n", rec, ""),
@@ -442,7 +489,7 @@ fn what_an_indexed_file_cannot_be_asked_is_refused() {
         (
             select(indexed, rec, "           READ F KEY IS K.\n"),
             SYNTAX,
-            "KEY IS names the RECORD KEY of a file with ACCESS MODE RANDOM",
+            "KEY IS names the RECORD KEY or an ALTERNATE RECORD KEY of a file with ACCESS MODE RANDOM",
         ),
         (
             select(indexed, rec, "           READ F INVALID KEY CONTINUE END-READ.\n"),
@@ -482,4 +529,256 @@ fn what_an_indexed_file_cannot_be_asked_is_refused() {
         assert_eq!(d.code, code, "{:?}", d);
         assert!(d.msg.contains(what), "{} expected in: {}", what, d.msg);
     }
+}
+
+/// A file of cards, each found by its number or, with an alternate key,
+/// by its account: by key as CARD-FILE, one after the other as SEQ-FILE.
+fn cards(body: &str) -> String {
+    format!(
+        "       IDENTIFICATION DIVISION.
+       PROGRAM-ID. CARDS.
+       ENVIRONMENT DIVISION.
+       INPUT-OUTPUT SECTION.
+       FILE-CONTROL.
+           SELECT CARD-FILE ASSIGN TO \"prog-card.idx\"
+               ORGANIZATION IS INDEXED
+               ACCESS MODE IS RANDOM
+               RECORD KEY IS C-NUM
+               ALTERNATE RECORD KEY IS C-ACCT
+               FILE STATUS IS ST.
+           SELECT SEQ-FILE ASSIGN TO \"prog-card.idx\"
+               ORGANIZATION IS INDEXED
+               ACCESS MODE IS SEQUENTIAL
+               RECORD KEY IS S-NUM
+               ALTERNATE RECORD KEY IS S-ACCT OF SEQ-REC
+               FILE STATUS IS ST.
+       DATA DIVISION.
+       FILE SECTION.
+       FD  CARD-FILE.
+       01  CARD-REC.
+           05  C-NUM           PIC X(4).
+           05  C-NAME          PIC X(5).
+           05  C-ACCT          PIC 9(3).
+       FD  SEQ-FILE.
+       01  SEQ-REC.
+           05  S-NUM           PIC X(4).
+           05  S-NAME          PIC X(5).
+           05  S-ACCT          PIC 9(3).
+       WORKING-STORAGE SECTION.
+       01  ST                  PIC X(2).
+       PROCEDURE DIVISION.
+       MAIN-PARA.
+{}           STOP RUN.
+",
+        body
+    )
+}
+
+const BY_ACCOUNT: &str = "\
+\x20          OPEN OUTPUT CARD-FILE. DISPLAY \"OPEN OUTPUT \" ST.
+           MOVE \"C300\" TO C-NUM. MOVE \"THREE\" TO C-NAME.
+           MOVE 103 TO C-ACCT.
+           WRITE CARD-REC. DISPLAY \"WRITE C300 OF 103 \" ST.
+           MOVE \"C100\" TO C-NUM. MOVE \"ONE\" TO C-NAME.
+           MOVE 101 TO C-ACCT.
+           WRITE CARD-REC. DISPLAY \"WRITE C100 OF 101 \" ST.
+           MOVE \"C200\" TO C-NUM. MOVE \"TWO\" TO C-NAME.
+           MOVE 103 TO C-ACCT.
+           WRITE CARD-REC
+               INVALID KEY DISPLAY \"INVALID\"
+               NOT INVALID KEY DISPLAY \"NOT INVALID\"
+           END-WRITE.
+           DISPLAY \"WRITE C200 OF 103, WHICH HAS A CARD \" ST.
+           MOVE 102 TO C-ACCT.
+           WRITE CARD-REC. DISPLAY \"WRITE C200 OF 102 \" ST.
+           CLOSE CARD-FILE.
+           OPEN I-O CARD-FILE.
+           MOVE SPACES TO CARD-REC. MOVE 103 TO C-ACCT.
+           READ CARD-FILE KEY IS C-ACCT.
+           DISPLAY \"READ BY 103 \" ST \" \" CARD-REC.
+           MOVE SPACES TO CARD-REC. MOVE 101 TO C-ACCT.
+           READ CARD-FILE KEY IS C-ACCT
+               INVALID KEY DISPLAY \"INVALID\"
+               NOT INVALID KEY DISPLAY \"NOT INVALID\"
+           END-READ.
+           DISPLAY \"READ BY 101 \" ST \" \" CARD-REC.
+           MOVE \"C300\" TO C-NUM. MOVE 999 TO C-ACCT.
+           READ CARD-FILE KEY IS C-ACCT
+               INVALID KEY DISPLAY \"INVALID\"
+               NOT INVALID KEY DISPLAY \"NOT INVALID\"
+           END-READ.
+           DISPLAY \"READ BY 999 \" ST \" \" C-NUM \" \" C-ACCT.
+           READ CARD-FILE KEY IS C-NUM.
+           DISPLAY \"READ BY C300 \" ST \" \" CARD-REC.
+           MOVE 104 TO C-ACCT.
+           REWRITE CARD-REC. DISPLAY \"REWRITE C300 OF 104 \" ST.
+           MOVE 103 TO C-ACCT.
+           READ CARD-FILE KEY IS C-ACCT.
+           DISPLAY \"READ BY 103, WHICH HAS NONE NOW \" ST.
+           MOVE 104 TO C-ACCT.
+           READ CARD-FILE KEY IS C-ACCT.
+           DISPLAY \"READ BY 104 \" ST \" \" CARD-REC.
+           MOVE 101 TO C-ACCT.
+           REWRITE CARD-REC
+               INVALID KEY DISPLAY \"INVALID\"
+               NOT INVALID KEY DISPLAY \"NOT INVALID\"
+           END-REWRITE.
+           DISPLAY \"REWRITE C300 OF 101, WHICH HAS A CARD \" ST.
+           MOVE 104 TO C-ACCT.
+           REWRITE CARD-REC. DISPLAY \"REWRITE C300 OF 104 AGAIN \" ST.
+           MOVE \"C100\" TO C-NUM.
+           DELETE CARD-FILE. DISPLAY \"DELETE C100 \" ST.
+           MOVE 101 TO C-ACCT.
+           READ CARD-FILE KEY IS C-ACCT.
+           DISPLAY \"READ BY 101, WHOSE CARD IS GONE \" ST.
+           MOVE \"C400\" TO C-NUM. MOVE \"FOUR\" TO C-NAME.
+           WRITE CARD-REC. DISPLAY \"WRITE C400 OF 101 \" ST.
+           CLOSE CARD-FILE.
+           OPEN INPUT SEQ-FILE.
+           PERFORM 4 TIMES
+               READ SEQ-FILE
+                   AT END DISPLAY \"AT END \" ST
+                   NOT AT END DISPLAY \"READ \" ST \" \" SEQ-REC
+               END-READ
+           END-PERFORM.
+           CLOSE SEQ-FILE.
+           OPEN EXTEND SEQ-FILE.
+           MOVE \"C500\" TO S-NUM. MOVE \"FIVE\" TO S-NAME.
+           MOVE 102 TO S-ACCT.
+           WRITE SEQ-REC.
+           DISPLAY \"EXTEND C500 OF 102, WHICH HAS A CARD \" ST.
+           MOVE 105 TO S-ACCT.
+           WRITE SEQ-REC. DISPLAY \"EXTEND C500 OF 105 \" ST.
+           CLOSE SEQ-FILE.
+           OPEN I-O SEQ-FILE.
+           READ SEQ-FILE. DISPLAY \"READ \" ST \" \" SEQ-REC.
+           MOVE 105 TO S-ACCT.
+           REWRITE SEQ-REC.
+           DISPLAY \"REWRITE C200 OF 105, WHICH HAS A CARD \" ST.
+           CLOSE SEQ-FILE.
+";
+
+#[test]
+fn a_record_is_found_by_an_alternate_key_and_no_value_of_it_is_there_twice() {
+    let src = cards(BY_ACCOUNT);
+    let r = common::differential("indexed_alternate", &src, &[]);
+    // No value of the alternate key is taken twice (22), by WRITE or by
+    // REWRITE; a value is free again when its record is rewritten or
+    // deleted; read one after the other, the records come in the order
+    // of the RECORD KEY.
+    let want = "\
+OPEN OUTPUT 00
+WRITE C300 OF 103 00
+WRITE C100 OF 101 00
+INVALID
+WRITE C200 OF 103, WHICH HAS A CARD 22
+WRITE C200 OF 102 00
+READ BY 103 00 C300THREE103
+NOT INVALID
+READ BY 101 00 C100ONE  101
+INVALID
+READ BY 999 23 C300 999
+READ BY C300 00 C300THREE103
+REWRITE C300 OF 104 00
+READ BY 103, WHICH HAS NONE NOW 23
+READ BY 104 00 C300THREE104
+INVALID
+REWRITE C300 OF 101, WHICH HAS A CARD 22
+REWRITE C300 OF 104 AGAIN 00
+DELETE C100 00
+READ BY 101, WHOSE CARD IS GONE 23
+WRITE C400 OF 101 00
+READ 00 C200TWO  102
+READ 00 C300THREE104
+READ 00 C400FOUR 101
+AT END 10
+EXTEND C500 OF 102, WHICH HAS A CARD 22
+EXTEND C500 OF 105 00
+READ 00 C200TWO  102
+REWRITE C200 OF 105, WHICH HAS A CARD 22
+";
+    assert_eq!(String::from_utf8_lossy(&r.stdout), want);
+}
+
+#[test]
+fn a_read_by_an_alternate_key_reads_that_key_and_nothing_else_of_the_record() {
+    let body = "\
+\x20          OPEN INPUT CARD-FILE.
+           IF ST NOT = \"00\" STOP RUN.
+           READ CARD-FILE KEY IS C-ACCT
+               INVALID KEY DISPLAY \"NONE\"
+           END-READ.
+           MOVE 101 TO C-ACCT.
+           READ CARD-FILE KEY IS C-ACCT
+               INVALID KEY
+                   DISPLAY C-ACCT
+                   DISPLAY C-NUM
+               NOT INVALID KEY
+                   DISPLAY C-NUM
+           END-READ.
+           IF ST = \"00\"
+               DISPLAY C-NAME
+           ELSE
+               DISPLAY C-NAME
+           END-IF.
+           CLOSE CARD-FILE.
+           IF ST NOT = \"00\" STOP RUN.
+";
+    let src = cards(body);
+    let said: Vec<(u32, String)> = findings(&src, "NEO5")
+        .iter()
+        .map(|d| {
+            (
+                d.line,
+                d.msg.split(" is read here").next().unwrap().to_string(),
+            )
+        })
+        .collect();
+    // The key KEY IS names must have a value, and the RECORD KEY need not;
+    // where no record was found, the key looked for is all that is there.
+    assert_eq!(
+        said,
+        [
+            (
+                line_of(&src, "READ CARD-FILE KEY IS C-ACCT"),
+                "C-ACCT".to_string()
+            ),
+            (line_of(&src, "        DISPLAY C-NUM"), "C-NUM".to_string()),
+            (line_of(&src, "DISPLAY C-NAME") + 2, "C-NAME".to_string()),
+        ]
+    );
+}
+
+#[test]
+fn the_interpreter_takes_no_file_for_this_one_that_has_a_value_of_an_alternate_key_twice() {
+    // Written as a file whose second item is no key, and so with the same
+    // account on two cards; then opened as the file of cards.
+    let plain = cards("").replace("               ALTERNATE RECORD KEY IS C-ACCT\n", "");
+    let write = "\
+\x20          OPEN OUTPUT CARD-FILE.
+           MOVE \"C100\" TO C-NUM. MOVE \"ONE\" TO C-NAME.
+           MOVE 101 TO C-ACCT.
+           WRITE CARD-REC.
+           MOVE \"C200\" TO C-NUM. MOVE \"TWO\" TO C-NAME.
+           WRITE CARD-REC.
+           DISPLAY \"WRITE \" ST.
+           CLOSE CARD-FILE.
+";
+    let src = plain.replace(
+        "           STOP RUN.\n",
+        &format!("{}           STOP RUN.\n", write),
+    );
+    let dir = common::workdir("indexed_alternate_twice");
+    let b = build(&src, "t.cbl", Level::Warn).unwrap();
+    let run = cobol_neo::interp::run(&b.lowered, &dir);
+    assert_eq!(run.error, None);
+    assert_eq!(String::from_utf8_lossy(&run.stdout), "WRITE 00\n");
+    let open = "\
+\x20          OPEN INPUT CARD-FILE.
+           DISPLAY \"OPEN \" ST.
+";
+    let b = build(&cards(open), "t.cbl", Level::Warn).unwrap();
+    let run = cobol_neo::interp::run(&b.lowered, &dir);
+    assert_eq!(run.error, None);
+    assert_eq!(String::from_utf8_lossy(&run.stdout), "OPEN 39\n");
 }

@@ -924,6 +924,134 @@ fn neo6_quiet_when_every_status_is_tested() {
     .spotless();
 }
 
+/// A program that opens F, does `after`, and closes it with the status
+/// tested. FS lies in a group, with a second item beside it.
+fn looks(after: &[&'static str]) -> Src {
+    let mut s = io(true, &[]);
+    s.data = vec![
+        "01  G.",
+        "    05  FS PIC XX.",
+        "        88  FS-OK VALUE \"00\".",
+        "    05  BESIDE PIC XX VALUE \"AB\".",
+        "01  W PIC X(10).",
+        "01  W2 PIC XX.",
+        "01  N PIC 9 VALUE 1.",
+    ];
+    s.body = vec!["OPEN INPUT F"];
+    s.body.extend_from_slice(after);
+    s.body.extend_from_slice(&[
+        "CLOSE F",
+        "IF NOT FS-OK DISPLAY \"CLOSE\" END-IF",
+        "STOP RUN.",
+    ]);
+    s
+}
+
+/// The lines where the reference interpreter saw a status left unread.
+fn unread_in_a_run(s: &Src, name: &str) -> Vec<u32> {
+    let built = build(&s.text(), name, Level::Warn).expect("translated");
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("f.dat"), b"ABC\n").unwrap();
+    let run = cobol_neo::interp::run(&built.lowered, &dir);
+    assert!(run.error.is_none(), "the run stopped: {:?}", run.error);
+    let mut lines = run.trace.unchecked_status;
+    lines.sort();
+    lines
+}
+
+#[test]
+fn neo6_a_statement_that_reads_the_status_has_looked_at_it() {
+    // Handed on, shown, or read as a part of its group or by one of its
+    // characters: the program has looked at it.
+    for (n, look) in [
+        &["MOVE FS TO W2"][..],
+        &["DISPLAY \"OPEN \" FS"],
+        &["MOVE G TO W"],
+        &["MOVE FS(2:1) TO W2"],
+        &["STRING \"ST \" FS DELIMITED BY SIZE INTO W"],
+        &["MOVE 1 TO N", "IF FS(1:N) = \"0\" CONTINUE END-IF"],
+        &[
+            "IF W = SPACES",
+            "    MOVE FS TO W2",
+            "ELSE",
+            "    DISPLAY FS",
+            "END-IF",
+        ],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let s = looks(look);
+        s.clean("NEO6");
+        assert_eq!(
+            unread_in_a_run(&s, &format!("LOOK{}", n)),
+            Vec::<u32>::new(),
+            "{}",
+            s.text()
+        );
+    }
+    // To a program called with a copy of it, too; but a CALL that finds
+    // no program has made no copy.
+    looks(&["CALL \"SUB\" USING BY CONTENT FS"]).clean("NEO6");
+    looks(&[
+        "CALL \"SUB\" USING BY CONTENT FS",
+        "    ON EXCEPTION CONTINUE",
+        "END-CALL",
+    ])
+    .finds("NEO6", "OPEN INPUT F");
+}
+
+#[test]
+fn neo6_what_does_not_read_the_status_has_not_looked_at_it() {
+    for (n, (no_look, runs)) in [
+        // A store into it, and a read of what lies beside it.
+        (&["MOVE \"00\" TO FS"][..], true),
+        (&["MOVE BESIDE TO W2"], true),
+        // One way of two.
+        (&["IF W = SPACES", "    MOVE FS TO W2", "END-IF"], true),
+        // The storage handed to a called program, which may fill it.
+        (&["CALL \"SUB\" USING FS"], false),
+        // Characters taken by a start or a length that is an item, of
+        // which nothing more is known: they may be another's, or none.
+        (&["MOVE G(N:2) TO W2"], true),
+        (&["IF FS(1:N) = \"0\" CONTINUE END-IF"], true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let s = looks(no_look);
+        let d = s.finds("NEO6", "OPEN INPUT F");
+        assert!(d.msg.contains("CLOSE F"), "{}", d.msg);
+        if runs {
+            // W has no value in the third: it is read as it is, spaces
+            // or not, and either way the status is left on one way.
+            let seen = unread_in_a_run(&s, &format!("NOLOOK{}", n));
+            assert!(
+                seen.is_empty() || seen == [s.line_of("OPEN INPUT F")],
+                "{:?}\n{}",
+                seen,
+                s.text()
+            );
+        }
+    }
+    // A look before the statement is not a look at what it leaves.
+    let s = io(
+        true,
+        &[
+            "MOVE \"00\" TO FS",
+            "MOVE FS TO W",
+            "OPEN INPUT F",
+            "CLOSE F",
+            "IF NOT FS-OK DISPLAY \"CLOSE\" END-IF",
+            "STOP RUN.",
+        ],
+    );
+    s.finds("NEO6", "OPEN INPUT F");
+    assert_eq!(s.findings("NEO6").len(), 1);
+}
+
 // ---- 7: subscripts ----
 
 fn table(body: &[&'static str]) -> Src {
@@ -1346,7 +1474,7 @@ fn unsupported_constructs_are_errors_with_their_line() {
         ("CALL \"SUB\" USING BY VALUE A", "BY VALUE"),
         ("ACCEPT B FROM CONSOLE", "ACCEPT"),
         ("INITIALIZE A REPLACING NUMERIC DATA BY 1", "INITIALIZE"),
-        ("STRING A DELIMITED BY SIZE INTO B", "STRING"),
+        ("UNSTRING B INTO B", "UNSTRING"),
         ("INSPECT B TALLYING A FOR ALL \"X\"", "INSPECT"),
         ("EXEC SQL COMMIT END-EXEC", "EXEC"),
         ("MOVE B(A * 2:2) TO B", "reference modification"),

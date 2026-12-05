@@ -559,7 +559,7 @@ impl Gen {
                 let ops: Vec<String> = (0..1 + self.r.below(3)).map(|_| self.operand()).collect();
                 self.put(depth, format!("DISPLAY \"D \" {}", ops.join(" \" \" ")));
             }
-            6 => match self.r.below(21) {
+            6 => match self.r.below(30) {
                 0 => self.put(depth, "MOVE \"AB\" TO X1".to_string()),
                 1 => self.put(depth, "MOVE X1 TO X2".to_string()),
                 2 => self.put(depth, "MOVE \"XYZ042\" TO G1".to_string()),
@@ -610,6 +610,55 @@ impl Gen {
                     let a = self.sub(3);
                     // Digits, into the digits of the group.
                     self.put(depth, format!("MOVE \"123\" TO G1(4:{})", a));
+                }
+                // STRING: what does not fit is dropped, and what is not
+                // moved into stays as it was, set or not.
+                21 => self.put(depth, "STRING X2 DELIMITED BY SIZE INTO X1".to_string()),
+                22 => self.put(depth, "STRING X1 DELIMITED BY SIZE INTO X2".to_string()),
+                23 => {
+                    self.put(
+                        depth,
+                        "STRING \"ab\" X1 DELIMITED BY \"Y\" INTO X2".to_string(),
+                    );
+                    self.put(depth + 1, "ON OVERFLOW DISPLAY \"OV\"".to_string());
+                    self.put(depth, "END-STRING".to_string());
+                }
+                24 => self.put(depth, "STRING X2 DELIMITED BY \"D\" INTO GA".to_string()),
+                // With a POINTER of its own, so that the subscripts are
+                // left as they are: set just before, or wherever the
+                // STRING before left it.
+                25 => {
+                    if self.r.chance(50) {
+                        let v = 1 + self.r.below(7);
+                        self.put(depth, format!("MOVE {} TO SP", v));
+                    }
+                    self.put(
+                        depth,
+                        "STRING \"ab\" DELIMITED BY SIZE INTO X2 WITH POINTER SP".to_string(),
+                    );
+                }
+                26 => {
+                    self.put(
+                        depth,
+                        "STRING X1 DELIMITED BY SPACE INTO X2 POINTER SP".to_string(),
+                    );
+                    self.put(depth + 1, "ON OVERFLOW MOVE 1 TO SP".to_string());
+                    self.put(depth, "END-STRING".to_string());
+                }
+                27 => {
+                    let a = self.sub(5);
+                    self.put(
+                        depth,
+                        format!("STRING E1({}) \"-\" DELIMITED BY SIZE INTO X2", a),
+                    );
+                }
+                28 => self.put(depth, "STRING N1 DELIMITED BY ZERO INTO GA".to_string()),
+                29 => {
+                    let (a, b) = (self.sub(4), self.sub(3));
+                    self.put(
+                        depth,
+                        format!("STRING X2({}:{}) DELIMITED BY SIZE INTO X1", a, b),
+                    );
                 }
                 // INITIALIZE gives a value to what was never set.
                 11 => self.put(depth, "INITIALIZE G1".to_string()),
@@ -750,6 +799,11 @@ fn program(seed: u64) -> String {
         }
     ));
     head.push("       01  X2 PIC X(6) VALUE \"ABCDEF\".".into());
+    head.push(if g.r.chance(80) {
+        format!("       01  SP PIC 9(2) VALUE {}.", 1 + g.r.below(5))
+    } else {
+        "       01  SP PIC 9(2).".to_string()
+    });
     let v1 = if g.r.chance(50) { " VALUE 7" } else { "" };
     let v2 = if g.r.chance(50) { " VALUE 1.5" } else { "" };
     head.push("       01  T1.".into());
@@ -1173,25 +1227,30 @@ fn file_program(seed: u64) -> String {
     ] {
         a(&mut l, t);
     }
+    a(&mut l, "01  STATS.");
     a(
         &mut l,
         if r.chance(50) {
-            "01  FS1 PIC XX VALUE SPACES."
+            "    05  FS1 PIC XX VALUE SPACES."
         } else {
-            "01  FS1 PIC XX."
+            "    05  FS1 PIC XX."
         },
     );
-    a(&mut l, "    88  OUT-OK VALUE \"00\".");
+    a(&mut l, "        88  OUT-OK VALUE \"00\".");
+    a(&mut l, "    05  BESIDE PIC XX VALUE \"--\".");
     a(
         &mut l,
         if r.chance(50) {
-            "01  FS2 PIC XX VALUE SPACES."
+            "    05  FS2 PIC XX VALUE SPACES."
         } else {
-            "01  FS2 PIC XX."
+            "    05  FS2 PIC XX."
         },
     );
-    a(&mut l, "    88  IN-OK VALUE \"00\".");
-    a(&mut l, "    88  IN-END VALUE \"10\".");
+    a(&mut l, "        88  IN-OK VALUE \"00\".");
+    a(&mut l, "        88  IN-END VALUE \"10\".");
+    a(&mut l, "01  KEEP PIC XX.");
+    a(&mut l, "01  KEEP1 PIC X.");
+    a(&mut l, "01  KEEP4 PIC X(6).");
     a(
         &mut l,
         if r.chance(60) {
@@ -1237,11 +1296,29 @@ fn file_program(seed: u64) -> String {
     a(&mut l, "01  SHAPE.");
     a(&mut l, "    05  S-N PIC 9(4) VALUE 1234.");
     a(&mut l, "    05  S-X REDEFINES S-N PIC X(4).");
+    // A status handed on, shown, or read with the group it lies in or by
+    // one of its characters: a look at it as much as a test is. And what
+    // is not one: a store into it, a read of what lies beside it.
+    let hand = |r: &mut Rng, fs: &str, may_store: bool| -> String {
+        match r.below(9) {
+            0 | 1 => format!("MOVE {} TO KEEP", fs),
+            2 => format!("DISPLAY \"ST \" {}", fs),
+            3 => "MOVE STATS TO KEEP4".to_string(),
+            4 => format!("MOVE {}(2:1) TO KEEP1", fs),
+            5 => format!("IF {}(1:1) = \"0\" CONTINUE END-IF", fs),
+            6 if may_store => format!("MOVE \"00\" TO {}", fs),
+            6 => "MOVE \"AB\" TO KEEP".to_string(),
+            7 => "MOVE BESIDE TO KEEP".to_string(),
+            _ => "MOVE STATS(3:2) TO KEEP".to_string(),
+        }
+    };
     a(&mut l, "PROCEDURE DIVISION.");
     a(&mut l, "P-WRITE.");
     b(&mut l, "OPEN OUTPUT OUT-F");
-    if r.chance(60) {
-        b(&mut l, "IF NOT OUT-OK STOP RUN END-IF");
+    match r.below(10) {
+        0..=5 => b(&mut l, "IF NOT OUT-OK STOP RUN END-IF"),
+        6 => b(&mut l, &hand(&mut r, "FS1", true)),
+        _ => {}
     }
     let records = r.below(4);
     for k in 0..records {
@@ -1250,19 +1327,24 @@ fn file_program(seed: u64) -> String {
             b(&mut l, &format!("MOVE \"R{}\" TO O-X", k));
         }
         b(&mut l, "WRITE OUT-REC");
-        if r.chance(50) {
-            b(&mut l, "IF FS1 NOT = \"00\" STOP RUN END-IF");
+        match r.below(10) {
+            0..=4 => b(&mut l, "IF FS1 NOT = \"00\" STOP RUN END-IF"),
+            5 => b(&mut l, &hand(&mut r, "FS1", true)),
+            _ => {}
         }
     }
     b(&mut l, "CLOSE OUT-F");
-    if r.chance(50) {
-        b(&mut l, "IF NOT OUT-OK DISPLAY \"CLOSE \" FS1 END-IF");
+    match r.below(10) {
+        0..=4 => b(&mut l, "IF NOT OUT-OK DISPLAY \"CLOSE \" FS1 END-IF"),
+        5 => b(&mut l, &hand(&mut r, "FS1", true)),
+        _ => {}
     }
     b(&mut l, "OPEN INPUT IN-F");
-    match r.below(3) {
+    match r.below(7) {
         _ if plain => {}
-        0 => b(&mut l, "IF NOT IN-OK STOP RUN END-IF"),
-        1 => b(&mut l, "IF FS2 NOT = \"00\" DISPLAY \"OPEN \" FS2 END-IF"),
+        0 | 1 => b(&mut l, "IF NOT IN-OK STOP RUN END-IF"),
+        2 | 3 => b(&mut l, "IF FS2 NOT = \"00\" DISPLAY \"OPEN \" FS2 END-IF"),
+        4 => b(&mut l, &hand(&mut r, "FS2", true)),
         _ => {}
     }
     b(&mut l, "CONTINUE.");
@@ -1291,11 +1373,18 @@ fn file_program(seed: u64) -> String {
 
     // The look for an error after a READ, where there is a status to look at.
     let look = |r: &mut Rng, l: &mut Vec<String>, depth: &str| {
-        if !plain && r.chance(60) {
-            b(
+        if plain {
+            return;
+        }
+        match r.below(10) {
+            0..=5 => b(
                 l,
                 &format!("{}IF NOT IN-OK AND NOT IN-END STOP RUN END-IF", depth),
-            );
+            ),
+            // Handed on and not tested: the loops here go by the status,
+            // so it is not stored into.
+            6 => b(l, &format!("{}{}", depth, hand(r, "FS2", false))),
+            _ => {}
         }
     };
     let sets = ["MOVE \"Y\" TO SW", "SET SW-END TO TRUE"];
@@ -1665,8 +1754,11 @@ fn file_program(seed: u64) -> String {
     }
     a(&mut l, "P-DONE.");
     b(&mut l, "CLOSE IN-F");
-    if !plain && r.chance(50) {
-        b(&mut l, "IF NOT IN-OK DISPLAY \"CLOSE \" FS2 END-IF");
+    match r.below(10) {
+        _ if plain => {}
+        0..=4 => b(&mut l, "IF NOT IN-OK DISPLAY \"CLOSE \" FS2 END-IF"),
+        5 => b(&mut l, &hand(&mut r, "FS2", true)),
+        _ => {}
     }
     b(&mut l, "DISPLAY \"DONE \" CNT");
     b(&mut l, "STOP RUN.");
@@ -1683,6 +1775,11 @@ fn file_program(seed: u64) -> String {
     out
 }
 
+/// True for a generated program whose input file has no FILE STATUS.
+fn plain_file(src: &str) -> bool {
+    !src.contains("FILE STATUS IS FS2")
+}
+
 #[test]
 fn what_a_run_does_with_files_the_checks_have_reported() {
     let s = strength();
@@ -1693,6 +1790,9 @@ fn what_a_run_does_with_files_the_checks_have_reported() {
     // Programs that go by a switch set from a result set from the status,
     // and those of them in which NEO5 found nothing to report.
     let (mut chained, mut followed) = (0u64, 0u64);
+    // Statements whose status is handed on or shown in the next line,
+    // where others test it.
+    let mut handed = 0u64;
     let start = Instant::now();
     let programs = s.programs / 2;
     for k in 0..programs {
@@ -1711,6 +1811,43 @@ fn what_a_run_does_with_files_the_checks_have_reported() {
         if src.contains("\n       P-GET.\n") {
             chained += 1;
             followed += !built.diags.iter().any(|d| d.code == "NEO5") as u64;
+        }
+        // A status handed on or shown in the line after the statement
+        // that set it has been looked at: NEO6 says nothing of that one.
+        let text: Vec<&str> = src.lines().map(str::trim).collect();
+        for (n, pair) in text.windows(2).enumerate() {
+            let fs = match pair[0] {
+                t if t.contains("OUT-F") || t == "WRITE OUT-REC" => "FS1",
+                t if t.starts_with("READ IN-F") && t.ends_with("END-READ") => "FS2",
+                "OPEN INPUT IN-F" | "CLOSE IN-F" | "END-READ" => "FS2",
+                _ => continue,
+            };
+            let reads_it = [
+                format!("MOVE {} TO KEEP", fs),
+                format!("DISPLAY \"ST \" {}", fs),
+                "MOVE STATS TO KEEP4".to_string(),
+                format!("MOVE {}(2:1) TO KEEP1", fs),
+                format!("IF {}(1:1) = \"0\" CONTINUE END-IF", fs),
+            ];
+            if plain_file(&src) && fs == "FS2" || !reads_it.iter().any(|t| t == pair[1]) {
+                continue;
+            }
+            handed += 1;
+            // The statement, which may have begun some lines before.
+            let begun = (0..=n)
+                .rev()
+                .find(|&k| pair[0] != "END-READ" || text[k].starts_with("READ IN-F"))
+                .expect("a READ before its END-READ");
+            let said = built
+                .diags
+                .iter()
+                .any(|d| d.code == "NEO6" && d.line as usize == begun + 1);
+            if said {
+                fail(format!(
+                    "line {}: the status is read in the next line, and NEO6 reports it",
+                    begun + 1
+                ));
+            }
         }
         let dir = common::workdir("stress-files");
         let run = cobol_neo::interp::run_limited(&built.lowered, &dir, 200_000);
@@ -1775,7 +1912,8 @@ fn what_a_run_does_with_files_the_checks_have_reported() {
     println!(
         "stress ({}): {} generated programs with files in {:.1} s: {} reads of unset storage or of a record not read and \
          {} FILE STATUS left unread were seen, all reported; {} runs read nothing unset; {} also agreed with GnuCOBOL; \
-         of {} programs that go by a switch set from a result, {} had nothing for NEO5 to report",
+         of {} programs that go by a switch set from a result, {} had nothing for NEO5 to report; \
+         {} statuses were handed on or shown and not tested, and none of those was reported",
         s.name,
         programs,
         start.elapsed().as_secs_f64(),
@@ -1784,10 +1922,11 @@ fn what_a_run_does_with_files_the_checks_have_reported() {
         clean,
         compiled,
         chained,
-        followed
+        followed,
+        handed
     );
     assert!(
-        unset > 0 && unread > 0 && clean > 0 && followed > 0 && followed < chained,
+        unset > 0 && unread > 0 && clean > 0 && followed > 0 && followed < chained && handed > 0,
         "the generator should reach every kind of run"
     );
 }
@@ -1806,6 +1945,9 @@ fn indexed_program(seed: u64) -> String {
     // Some programs give the file they read by key no FILE STATUS: only
     // INVALID KEY answers a record that is not there.
     let plain = r.chance(25);
+    // Some have an alternate key: the second item of the record names
+    // one record too, and no value of it may be there twice.
+    let alt = r.chance(35);
     for t in [
         "IDENTIFICATION DIVISION.",
         "PROGRAM-ID. KEYED.",
@@ -1816,10 +1958,20 @@ fn indexed_program(seed: u64) -> String {
         "        ORGANIZATION IS INDEXED",
         "        ACCESS MODE IS SEQUENTIAL",
         "        RECORD KEY IS S-KEY",
+        if alt {
+            "        ALTERNATE RECORD KEY IS S-VAL"
+        } else {
+            ""
+        },
         "        FILE STATUS IS FS1.",
         "    SELECT RND-F ASSIGN TO \"prog-stress.idx\"",
         "        ORGANIZATION IS INDEXED",
         "        ACCESS MODE IS RANDOM",
+        if alt {
+            "        ALTERNATE RECORD KEY IS R-VAL"
+        } else {
+            ""
+        },
         if plain {
             "        RECORD KEY IS R-KEY."
         } else {
@@ -1839,7 +1991,9 @@ fn indexed_program(seed: u64) -> String {
         "    05  R-X PIC X(2).",
         "WORKING-STORAGE SECTION.",
     ] {
-        a(&mut l, t);
+        if !t.is_empty() {
+            a(&mut l, t);
+        }
     }
     for fs in ["FS1", "FS2"] {
         a(
@@ -1893,7 +2047,10 @@ fn indexed_program(seed: u64) -> String {
     }
     for k in &keys {
         b(&mut l, &format!("MOVE {} TO S-KEY", k));
-        if r.chance(85) {
+        // With an alternate key, always: the value of the record before
+        // would be there twice, and GnuCOBOL 3.2 gives that 21 where the
+        // Language Reference has 22 (see tests/gnucobol_differences.rs).
+        if r.chance(85) || alt {
             b(&mut l, &format!("MOVE {} TO S-VAL", k * 3));
         }
         if r.chance(85) {
@@ -1906,19 +2063,23 @@ fn indexed_program(seed: u64) -> String {
     look(&mut l, &mut r, "FS1", plain);
 
     // Then it is used.
-    let pattern = r.below(8);
+    let pattern = if alt { r.below(10) } else { r.below(8) };
     let key = *r.pick(&[10u64, 10, 20, 30, 40, 55]);
     let open = if (3..=6).contains(&pattern) {
         "I-O"
     } else {
         "INPUT"
     };
-    if pattern < 7 {
+    if pattern != 7 {
         b(&mut l, &format!("OPEN {} RND-F", open));
         look(&mut l, &mut r, "FS2", plain);
         // The key the statement looks for: set, most of the time.
         if r.chance(88) {
-            b(&mut l, &format!("MOVE {} TO R-KEY", key));
+            if pattern < 7 {
+                b(&mut l, &format!("MOVE {} TO R-KEY", key));
+            } else {
+                b(&mut l, &format!("MOVE {} TO R-VAL", key * 3));
+            }
         }
     }
     // What is done when a record was found, and when it was not.
@@ -2027,6 +2188,29 @@ fn indexed_program(seed: u64) -> String {
             b(&mut l, "END-READ");
             look(&mut l, &mut r, "FS2", plain);
         }
+        // READ by the alternate key: that key is read, and where no
+        // record is found nothing else of the record is there.
+        8 | 9 => {
+            b(&mut l, "READ RND-F KEY IS R-VAL");
+            if plain || r.chance(60) {
+                b(&mut l, "    INVALID KEY");
+                b(&mut l, "        DISPLAY \"NO \" R-VAL");
+                if r.chance(30) {
+                    b(&mut l, "        DISPLAY \"KEY \" R-KEY");
+                }
+                b(&mut l, "    NOT INVALID KEY");
+                b(&mut l, "        DISPLAY \"GOT \" R-KEY \" \" R-X");
+                b(&mut l, "END-READ");
+            } else if r.chance(70) {
+                b(&mut l, "IF FS2 = \"00\"");
+                b(&mut l, "    DISPLAY \"GOT \" RND-REC");
+                b(&mut l, "ELSE");
+                b(&mut l, "    DISPLAY \"NO \" R-VAL \" \" FS2");
+                b(&mut l, "END-IF");
+            } else {
+                b(&mut l, "DISPLAY \"GOT \" R-KEY");
+            }
+        }
         // Read through, in the order of the keys.
         _ => {
             b(&mut l, "OPEN INPUT SEQ-F");
@@ -2054,7 +2238,7 @@ fn indexed_program(seed: u64) -> String {
             look(&mut l, &mut r, "FS1", plain);
         }
     }
-    if pattern < 7 {
+    if pattern != 7 {
         b(&mut l, "CLOSE RND-F");
         look(&mut l, &mut r, "FS2", plain);
         // What is in the file now.

@@ -576,6 +576,80 @@ impl<'a> E<'a> {
         }
     }
 
+    /// The last statement before a NOT phrase of the statement around it
+    /// is closed, if it could take that phrase and was written without
+    /// one: left open, it would take the phrase for its own, where the
+    /// source had closed it.
+    fn close_last(&mut self, b: &[Stmt], not_text: &str, col: usize, kind: &'static str) {
+        let Some(last) = b.last().filter(|s| !s.period) else {
+            return;
+        };
+        let end = match (&last.kind, not_text) {
+            (
+                S::Compute {
+                    on_error: None,
+                    not_error: None,
+                    ..
+                },
+                "NOT ON SIZE ERROR",
+            ) => "END-COMPUTE",
+            (S::Arith(a), "NOT ON SIZE ERROR") if a.on_error.is_none() && a.not_error.is_none() => {
+                match a.verb {
+                    Verb::Add => "END-ADD",
+                    Verb::Subtract => "END-SUBTRACT",
+                    Verb::Multiply => "END-MULTIPLY",
+                    Verb::Divide => "END-DIVIDE",
+                }
+            }
+            (
+                S::Call {
+                    on_exception: None,
+                    not_exception: None,
+                    ..
+                },
+                "NOT ON EXCEPTION" | "NOT ON OVERFLOW",
+            ) => "END-CALL",
+            // GnuCOBOL's DISPLAY and ACCEPT have exception phrases of
+            // their own; IBM's have none.
+            (S::Display(..), "NOT ON EXCEPTION") => "END-DISPLAY",
+            (S::Accept(..), "NOT ON EXCEPTION") => "END-ACCEPT",
+            (
+                S::Read {
+                    at_end: None,
+                    not_at_end: None,
+                    ..
+                },
+                "NOT AT END" | "NOT INVALID KEY",
+            ) => "END-READ",
+            (
+                S::Write {
+                    invalid: None,
+                    not_invalid: None,
+                    ..
+                },
+                "NOT INVALID KEY",
+            ) => "END-WRITE",
+            (
+                S::Rewrite {
+                    invalid: None,
+                    not_invalid: None,
+                    ..
+                },
+                "NOT INVALID KEY",
+            ) => "END-REWRITE",
+            (
+                S::Delete {
+                    invalid: None,
+                    not_invalid: None,
+                    ..
+                },
+                "NOT INVALID KEY",
+            ) => "END-DELETE",
+            _ => return,
+        };
+        self.put(col, vec![end.into()], last.line, kind);
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn handlers(
         &mut self,
@@ -591,6 +665,9 @@ impl<'a> E<'a> {
         if let Some(b) = on {
             self.put(col + 4, words(on_text), s.line, kind);
             self.block(b, col + 8);
+            if not.is_some() {
+                self.close_last(b, not_text, col + 8, kind);
+            }
         }
         if let Some(b) = not {
             self.put(col + 4, words(not_text), s.line, kind);
@@ -944,13 +1021,8 @@ impl<'a> E<'a> {
                 if let Some(b) = on_exception {
                     self.put(col + 4, words("ON EXCEPTION"), line, kind);
                     self.block(b, col + 8);
-                    // GnuCOBOL's DISPLAY has exception phrases of its own,
-                    // and would take the NOT ON EXCEPTION that follows it
-                    // for its own; IBM's has none. The DISPLAY is closed.
-                    if let (Some(last), true) = (b.last(), not_exception.is_some()) {
-                        if matches!(last.kind, S::Display(..)) && !last.period {
-                            self.put(col + 8, vec!["END-DISPLAY".into()], last.line, kind);
-                        }
+                    if not_exception.is_some() {
+                        self.close_last(b, "NOT ON EXCEPTION", col + 8, kind);
                     }
                 }
                 if let Some(b) = not_exception {
@@ -960,6 +1032,46 @@ impl<'a> E<'a> {
                 if on_exception.is_some() || not_exception.is_some() {
                     self.put(col, vec!["END-CALL".into()], line, kind);
                 }
+            }
+            S::StringInto {
+                groups,
+                into,
+                pointer,
+                overflow,
+                not_overflow,
+            } => {
+                t.push("STRING".into());
+                for (fields, by) in groups {
+                    for o in fields {
+                        t.extend(operand(o));
+                    }
+                    t.extend(words("DELIMITED BY"));
+                    match by {
+                        Some(o) => t.extend(operand(o)),
+                        None => t.push("SIZE".into()),
+                    }
+                }
+                t.push("INTO".into());
+                t.push(ref_text(into));
+                if let Some(p) = pointer {
+                    t.extend(words("WITH POINTER"));
+                    t.push(ref_text(p));
+                }
+                self.put(col, t, line, kind);
+                if let Some(b) = overflow {
+                    self.put(col + 4, words("ON OVERFLOW"), line, kind);
+                    self.block(b, col + 8);
+                    if not_overflow.is_some() {
+                        self.close_last(b, "NOT ON OVERFLOW", col + 8, kind);
+                    }
+                }
+                if let Some(b) = not_overflow {
+                    self.put(col + 4, words("NOT ON OVERFLOW"), line, kind);
+                    self.block(b, col + 8);
+                }
+                // Always closed: a NOT ON OVERFLOW written after it is
+                // another statement's.
+                self.put(col, vec!["END-STRING".into()], line, kind);
             }
             S::Accept(target, from) => {
                 t.push("ACCEPT".into());

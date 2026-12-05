@@ -447,6 +447,17 @@ pub enum S {
         at_end: Option<Vec<Stmt>>,
         not_at_end: Option<Vec<Stmt>>,
     },
+    /// STRING: the sending fields in groups, each group with what its
+    /// fields are DELIMITED BY (nothing for SIZE), put one after the
+    /// other into the receiver, from its first character or from the one
+    /// the POINTER item names. Nothing else of the receiver is changed.
+    StringInto {
+        groups: Vec<(Vec<Operand>, Option<Operand>)>,
+        into: Ref,
+        pointer: Option<Ref>,
+        overflow: Option<Vec<Stmt>>,
+        not_overflow: Option<Vec<Stmt>>,
+    },
     Write {
         rec: Ref,
         from: Option<Operand>,
@@ -561,6 +572,9 @@ pub struct FileDef {
     pub random: bool,
     /// RECORD KEY: an item of the record, for an indexed file.
     pub key: Option<Ref>,
+    /// ALTERNATE RECORD KEY, each without DUPLICATES: other items of the
+    /// record by which one record, and no more than one, is found.
+    pub alternates: Vec<Ref>,
     /// ORGANIZATION, ACCESS and RECORD KEY clauses as written, for the
     /// output.
     pub clauses: Vec<String>,

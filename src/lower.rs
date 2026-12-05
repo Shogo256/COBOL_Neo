@@ -346,6 +346,19 @@ impl<'a> L<'a> {
                     on_exception: self.opt(p, on_exception),
                     not_exception: self.opt(p, not_exception),
                 },
+                S::StringInto {
+                    groups,
+                    into,
+                    pointer,
+                    overflow,
+                    not_overflow,
+                } => S::StringInto {
+                    groups,
+                    into,
+                    pointer,
+                    overflow: self.opt(p, overflow),
+                    not_overflow: self.opt(p, not_overflow),
+                },
                 k => k,
             };
             out.push(s);
