@@ -132,7 +132,11 @@ branch. Neither has been answered yet.
 15. A comma before the first digit position of an edited PICTURE
     (`-,999`). A comma is "the position within the item where the
     equivalent character is to be inserted"; GnuCOBOL writes a space
-    there.
+    there. This is GnuCOBOL's bug
+    [#1278](https://sourceforge.net/p/gnucobol/bugs/1278/), reported by
+    another on 2026-10-30 for 3.2.0 and for the development branch
+    (r5751) alike, and open on 2026-12-06. It was found here without
+    knowing of that report.
 16. A 0 or a / inside the string of Z, * or floating characters of an
     edited PICTURE, or just after it (`ZZ/ZZ/ZZ`, `ZZ0ZZ9`, `--/--9`).
     The Language Reference has "any simple insertion symbols (B 0 / ,)
@@ -177,7 +181,8 @@ The last eleven are translated as they are written, so there a
 translation under GnuCOBOL does what GnuCOBOL does, and the generated
 tests keep away from the ninth to the eleventh and from the thirteenth
 on. For the fourteenth to the eighteenth a note, `NEO-GNUCOBOL`, stands
-at each item of such a PICTURE. None of the eleven has been reported.
+at each item of such a PICTURE. None of the eleven has been reported
+from here; the fifteenth GnuCOBOL has from another (their #1278).
 
 The sixteenth to the nineteenth were found on 2026-12-06, after 1.1.0
 was out, by making PICTUREs at random and moving numbers into them
