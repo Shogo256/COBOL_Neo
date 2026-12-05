@@ -718,3 +718,72 @@ fn an_alternate_key_twice_is_a_sequence_error_to_gnucobol_writing_a_new_file() {
         "GnuCOBOL gives this as it did in 3.2"
     );
 }
+
+/// The notes of a translation that speak of GnuCOBOL, by the item they
+/// name first.
+fn gnucobol_notes(data: &[&str], body: &[&str]) -> Vec<String> {
+    let built = cobol_neo::build(&source(data, body), "notes.cbl", Level::Warn)
+        .unwrap_or_else(|d| panic!("{:#?}", d));
+    built
+        .diags
+        .iter()
+        .filter(|d| d.code == cobol_neo::diag::GNUCOBOL)
+        .map(|d| d.msg.split(' ').next().unwrap_or("").to_string())
+        .collect()
+}
+
+/// A PICTURE that begins with + or - and has the currency symbol next
+/// (-$999.99, +$$$9.99). The sign is an editing sign control symbol: a -
+/// stands for a space or -, a + for + or -, by the sign of the number;
+/// the Language Reference has -$999.99 write +123.456 as " $123.45".
+/// GnuCOBOL 3.2 writes the sign as it stands in the PICTURE, whatever the
+/// number. With the sign last, with CR or DB, or with no currency symbol
+/// after the sign, it writes it rightly. Translated as written, with a
+/// note at each such item.
+#[test]
+fn a_sign_before_the_currency_symbol_is_written_as_it_stands_by_gnucobol() {
+    let data = [
+        "01  E1 PIC -$999.99.",
+        "01  E2 PIC +$$$9.99.",
+        "01  E3 PIC $999.99-.",
+        "01  E4 PIC -999.99.",
+    ];
+    let body = [
+        "MOVE 12.3 TO E1 E2 E3 E4.",
+        "DISPLAY \"[\" E1 \"][\" E2 \"][\" E3 \"][\" E4 \"]\".",
+        "MOVE -12.3 TO E1 E2 E3 E4.",
+        "DISPLAY \"[\" E1 \"][\" E2 \"][\" E3 \"][\" E4 \"]\".",
+    ];
+    let (r, g) = both("differs-sign-currency", &data, &body);
+    assert_eq!(
+        r,
+        "[ $012.30][+ $12.30][$012.30 ][ 012.30]\n[-$012.30][- $12.30][$012.30-][-012.30]\n"
+    );
+    assert_eq!(
+        g, "[-$012.30][+ $12.30][$012.30 ][ 012.30]\n[-$012.30][+ $12.30][$012.30-][-012.30]\n",
+        "GnuCOBOL writes this as it did in 3.2"
+    );
+    assert_eq!(gnucobol_notes(&data, &body), ["E1", "E2"]);
+}
+
+/// A comma that stands before the first digit position of an edited
+/// PICTURE (-,999). A comma is a simple insertion symbol, "the position
+/// within the item where the equivalent character is to be inserted";
+/// GnuCOBOL 3.2 writes a space there. Translated as written, with a note
+/// at each such item.
+#[test]
+fn a_comma_before_the_first_digit_is_a_space_to_gnucobol() {
+    let data = ["01  E1 PIC -,999.", "01  E2 PIC 9,999."];
+    let body = [
+        "MOVE -12 TO E1.",
+        "MOVE 1234 TO E2.",
+        "DISPLAY \"[\" E1 \"][\" E2 \"]\".",
+    ];
+    let (r, g) = both("differs-leading-comma", &data, &body);
+    assert_eq!(r, "[-,012][1,234]\n");
+    assert_eq!(
+        g, "[- 012][1,234]\n",
+        "GnuCOBOL writes this as it did in 3.2"
+    );
+    assert_eq!(gnucobol_notes(&data, &body), ["E1"]);
+}

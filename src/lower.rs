@@ -126,6 +126,7 @@ impl<'a> L<'a> {
             offset: p.storage,
             size: 1,
             generated: true,
+            edit: None,
         });
         p.storage += 1;
         p.working.push(id);

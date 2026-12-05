@@ -976,6 +976,7 @@ impl P {
                 offset: 0,
                 size: 0,
                 generated: false,
+                edit: None,
             };
             let id = self.prog.items.len();
             while self.tok().kind != Tk::Dot {
@@ -1183,9 +1184,24 @@ impl P {
                         format!("{} has neither a PICTURE nor items under it", name),
                     ))
                 }
-                (Some(p), false) => parse_pic(p, line)?,
+                (Some(p), false) => {
+                    let (kind, edit) = parse_pic(p, line)?;
+                    self.prog.items[id].edit = edit.map(Box::new);
+                    kind
+                }
             };
             let it = &mut self.prog.items[id];
+            if matches!(kind, Kind::Edited { .. }) && it.usage != Usage::Display {
+                // "USAGE DISPLAY or NATIONAL must be specified or implied."
+                return Err(Diag::syntax(
+                    line,
+                    format!(
+                        "{} is numeric-edited (PIC {}) and can only be USAGE DISPLAY",
+                        name,
+                        it.pic.clone().unwrap_or_default()
+                    ),
+                ));
+            }
             if kind == Kind::Alnum && it.usage != Usage::Display {
                 if let Some(u) = &it.usage_text {
                     return Err(Diag::syntax(
@@ -1231,6 +1247,10 @@ impl P {
                         true
                     }
                     (Kind::Alnum, Lit::Str(_)) | (Kind::Alnum, Lit::Fig(_)) => true,
+                    // "any associated VALUE clause must specify an
+                    // alphanumeric literal or a figurative constant. The
+                    // value is assigned without editing."
+                    (Kind::Edited { .. }, Lit::Str(_)) | (Kind::Edited { .. }, Lit::Fig(_)) => true,
                     _ => false,
                 };
                 if !ok {
@@ -1362,6 +1382,7 @@ impl P {
             offset: cursor,
             size: 2,
             generated: true,
+            edit: None,
         });
         cursor += 2;
         self.names.entry("RETURN-CODE".into()).or_default().push(rc);
@@ -1391,6 +1412,7 @@ impl P {
                 offset: cursor,
                 size: 21,
                 generated: true,
+                edit: None,
             });
             cursor += 21;
             self.prog.current_date = Some(cd);
@@ -1577,6 +1599,7 @@ impl P {
                     Usage::Binary => binary_size(digits),
                 },
                 Kind::Alnum => pic_len(it.pic.as_deref().unwrap_or("")),
+                Kind::Edited { .. } => it.edit.as_ref().map(|e| e.size()).unwrap_or(0),
                 Kind::Group => 0,
             };
             return Ok(());
@@ -1662,7 +1685,7 @@ impl P {
         if t.up == "FUNCTION" {
             return Err(Diag::unsupported(
                 t.line,
-                "intrinsic functions (but for FUNCTION CURRENT-DATE as what a MOVE moves)",
+                "intrinsic functions (but for FUNCTION CURRENT-DATE as what a MOVE moves, and FUNCTION MOD in arithmetic and in a comparison)",
             ));
         }
         if matches!(t.up.as_str(), "LENGTH" | "ADDRESS") && self.is("OF") {
@@ -1936,6 +1959,7 @@ impl P {
                     offset: it.offset + from as usize - 1,
                     size: take as usize,
                     generated: true,
+                    edit: None,
                 };
                 let id = self.prog.items.len();
                 self.prog.items.push(v);
@@ -2009,7 +2033,9 @@ impl P {
                 }
                 let it = &self.prog.items[r.item];
                 match it.kind {
-                    Kind::Group | Kind::Alnum => Ok(()),
+                    // A numeric-edited item is "treated as if it were
+                    // redefined as category alphanumeric".
+                    Kind::Group | Kind::Alnum | Kind::Edited { .. } => Ok(()),
                     // The sign is in the last character, which is not
                     // the same character on every system.
                     Kind::Num {
@@ -2052,6 +2078,17 @@ impl P {
             ));
         }
         let it = &self.prog.items[into.item];
+        if it.is_edited() {
+            // "identifier-3 must not reference a data item of category
+            // numeric-edited".
+            return Err(Diag::syntax(
+                line,
+                format!(
+                    "STRING ... INTO {}: the receiver cannot be a numeric-edited item",
+                    into.text
+                ),
+            ));
+        }
         if it.is_num() {
             // Allowed where the item is USAGE DISPLAY; what it then holds
             // need not be a number.
@@ -2299,7 +2336,52 @@ impl P {
             self.i += 1;
             return Ok(Expr::Paren(Box::new(e)));
         }
+        if self.is("FUNCTION") && self.at(1).up == "MOD" && self.at(2).kind == Tk::LParen {
+            self.i += 3;
+            let a = self.mod_argument(line, false)?;
+            let b = self.mod_argument(line, true)?;
+            if self.tok().kind != Tk::RParen {
+                return self.unsupported(format!(
+                    "FUNCTION MOD with an argument that is not a whole number or an item of whole numbers (found {})",
+                    self.shown()
+                ));
+            }
+            self.i += 1;
+            return Ok(Expr::Mod(Box::new(a), Box::new(b)));
+        }
         Ok(Expr::Op(self.operand()?))
+    }
+
+    /// An argument of FUNCTION MOD: "Must be an integer", and the second
+    /// "Must not be zero".
+    fn mod_argument(&mut self, line: Line, second: bool) -> R<Expr> {
+        let o = self.operand()?;
+        let whole = match &o {
+            Operand::Num(n) => n.val.scale == 0,
+            Operand::Fig(Fig::Zero) => true,
+            Operand::Ref(r) => {
+                matches!(self.prog.items[r.item].kind, Kind::Num { scale: 0, .. })
+            }
+            _ => false,
+        };
+        if !whole {
+            return Err(Diag::syntax(
+                line,
+                "an argument of FUNCTION MOD must be a whole number or an item of whole numbers",
+            ));
+        }
+        let zero = match &o {
+            Operand::Num(n) => n.val.is_zero(),
+            Operand::Fig(Fig::Zero) => true,
+            _ => false,
+        };
+        if second && zero {
+            return Err(Diag::syntax(
+                line,
+                "the second argument of FUNCTION MOD must not be zero",
+            ));
+        }
+        Ok(Expr::Op(o))
     }
 
     fn arith_ok(&self, e: &Expr, line: Line) -> R<()> {
@@ -2862,6 +2944,15 @@ impl P {
     fn target(&mut self) -> R<Target> {
         let line = self.line();
         let r = self.item_ref()?;
+        if self.prog.items[r.item].is_edited() {
+            return Err(Diag::unsupported(
+                line,
+                format!(
+                    "an arithmetic result into the numeric-edited item {} (compute it into a numeric item, and MOVE that)",
+                    r.text
+                ),
+            ));
+        }
         if !self.prog.items[r.item].is_num() {
             return Err(Diag::syntax(
                 line,
@@ -3101,7 +3192,9 @@ impl P {
         let verb = self.tok().up.clone();
         if UNSUPPORTED_VERBS.contains(&verb.as_str()) {
             let what = match verb.as_str() {
-                "NEXT" => "NEXT SENTENCE".to_string(),
+                "NEXT" => {
+                    "NEXT SENTENCE other than in place of the statements of an IF".to_string()
+                }
                 "EXEC" | "EXECUTE" => "EXEC (embedded SQL, CICS and the like)".to_string(),
                 v => format!("the {} statement", v),
             };
@@ -3143,6 +3236,9 @@ impl P {
                         "MOVE of RETURN-CODE to an item that is not numeric (move it to a numeric item first)",
                     ));
                 }
+                for (d, _) in &dst {
+                    self.edited_move(&src, d, line)?;
+                }
                 S::Move(src, dst)
             }
             "COMPUTE" => {
@@ -3167,15 +3263,15 @@ impl P {
             "IF" => {
                 let c = self.cond()?;
                 self.eat("THEN");
-                if self.is("NEXT") {
-                    return self.unsupported("NEXT SENTENCE");
-                }
-                let then = self.block()?;
+                let then = match self.next_sentence()? {
+                    Some(s) => vec![s],
+                    None => self.block()?,
+                };
                 let els = if self.eat("ELSE") {
-                    if self.is("NEXT") {
-                        return self.unsupported("NEXT SENTENCE");
-                    }
-                    Some(self.block()?)
+                    Some(match self.next_sentence()? {
+                        Some(s) => vec![s],
+                        None => self.block()?,
+                    })
                 } else {
                     None
                 };
@@ -3292,6 +3388,12 @@ impl P {
                 let into = if self.eat("INTO") {
                     let r = self.item_ref()?;
                     self.whole(&r, "READ ... INTO")?;
+                    if self.prog.items[r.item].is_edited() {
+                        return Err(Diag::unsupported(
+                            line,
+                            format!("READ ... INTO the numeric-edited item {}", r.text),
+                        ));
+                    }
                     Some(r)
                 } else {
                     None
@@ -3667,6 +3769,12 @@ impl P {
                 if Some(target.item) == self.prog.return_code {
                     return Err(Diag::unsupported(line, "ACCEPT of RETURN-CODE"));
                 }
+                if it.is_edited() {
+                    return Err(Diag::unsupported(
+                        line,
+                        format!("ACCEPT of the numeric-edited item {}", target.text),
+                    ));
+                }
                 if matches!(from, AcceptFrom::Sysin(_)) && it.is_num() {
                     return Err(Diag::unsupported(
                         line,
@@ -3893,6 +4001,74 @@ impl P {
         })
     }
 
+    /// A MOVE that has a numeric-edited item on one side. Into one, a
+    /// number is moved and written out by the PICTURE. Out of one, its
+    /// characters are moved as they stand.
+    fn edited_move(&self, src: &Operand, dst: &Ref, line: Line) -> R<()> {
+        let d = &self.prog.items[dst.item];
+        let from_edited = match src {
+            Operand::Ref(r) => self.prog.items[r.item].is_edited(),
+            _ => false,
+        };
+        if d.is_edited() {
+            let number = match src {
+                Operand::Num(_) | Operand::Fig(Fig::Zero) => true,
+                Operand::Ref(r) => self.prog.items[r.item].is_num(),
+                _ => false,
+            };
+            if number {
+                return Ok(());
+            }
+            if matches!(src, Operand::Fig(Fig::Space)) {
+                // "Alphabetic and SPACE sending item ... Numeric-edited:
+                // No", in the table of valid and invalid elementary moves.
+                return Err(Diag::syntax(
+                    line,
+                    format!(
+                        "MOVE SPACE TO {}: SPACE cannot be moved to a numeric-edited item (move ZERO to it, or SPACES to the group it is in)",
+                        dst.text
+                    ),
+                ));
+            }
+            return Err(Diag::unsupported(
+                line,
+                format!(
+                    "MOVE of what is not a number to the numeric-edited item {} (characters are taken there for a whole number, and a numeric-edited item is de-edited)",
+                    dst.text
+                ),
+            ));
+        }
+        if from_edited && d.is_num() {
+            return Err(Diag::unsupported(
+                line,
+                format!(
+                    "MOVE of a numeric-edited item to the numeric item {} (de-editing)",
+                    dst.text
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    /// NEXT SENTENCE where the statements of an IF would stand, and in
+    /// their place: "IF condition-1 THEN { statement-1 | NEXT SENTENCE }".
+    fn next_sentence(&mut self) -> R<Option<Stmt>> {
+        if !(self.is("NEXT") && self.is_at(1, "SENTENCE")) {
+            return Ok(None);
+        }
+        let line = self.line();
+        self.i += 2;
+        let id = self.prog.next_stmt_id;
+        self.prog.next_stmt_id += 1;
+        Ok(Some(Stmt {
+            id,
+            line,
+            period: false,
+            generated: false,
+            kind: S::NextSentence,
+        }))
+    }
+
     fn arith(&mut self, verb: &str) -> R<S> {
         if self.is_any(&["CORRESPONDING", "CORR"]) {
             return self.unsupported(format!("{} CORRESPONDING", verb));
@@ -4067,7 +4243,30 @@ fn pic_len(pic: &str) -> usize {
 }
 
 /// PIC 9 / S9 / V / X only; anything else is refused.
-fn parse_pic(pic: &str, line: Line) -> R<Kind> {
+fn parse_pic(pic: &str, line: Line) -> R<(Kind, Option<crate::edit::Edit>)> {
+    let upper = pic.to_ascii_uppercase();
+    if crate::edit::is_edited(&upper) {
+        if upper.contains(['X', 'A']) {
+            return Err(Diag::unsupported(
+                line,
+                format!("PICTURE {} (an alphanumeric-edited item)", pic),
+            ));
+        }
+        return match crate::edit::parse(&upper) {
+            Ok(e) => Ok((
+                Kind::Edited {
+                    digits: e.digits,
+                    scale: e.scale,
+                    signed: e.signed,
+                },
+                Some(e),
+            )),
+            Err(why) if why.contains("is not read") => {
+                Err(Diag::unsupported(line, format!("PICTURE {}: {}", pic, why)))
+            }
+            Err(why) => Err(Diag::syntax(line, format!("PICTURE {}: {}", pic, why))),
+        };
+    }
     let b = pic.as_bytes();
     let mut i = 0;
     let mut signed = false;
@@ -4138,7 +4337,7 @@ fn parse_pic(pic: &str, line: Line) -> R<Kind> {
                 format!("PICTURE {} (X mixed with 9, S or V)", pic),
             ));
         }
-        return Ok(Kind::Alnum);
+        return Ok((Kind::Alnum, None));
     }
     if int + frac == 0 {
         return Err(Diag::syntax(line, format!("PICTURE {} holds nothing", pic)));
@@ -4149,9 +4348,12 @@ fn parse_pic(pic: &str, line: Line) -> R<Kind> {
             format!("PICTURE {}: more than 18 digits", pic),
         ));
     }
-    Ok(Kind::Num {
-        digits: int + frac,
-        scale: frac,
-        signed,
-    })
+    Ok((
+        Kind::Num {
+            digits: int + frac,
+            scale: frac,
+            signed,
+        },
+        None,
+    ))
 }

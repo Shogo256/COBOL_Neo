@@ -590,6 +590,12 @@ impl Gen {
 
     fn expr(&mut self, depth: u32) -> String {
         if depth == 0 || self.r.chance(35) {
+            // Seldom FUNCTION MOD of a whole-number item and a number.
+            if self.r.chance(6) {
+                let a = *self.r.pick(&["N1", "N2", "N5", "N6", "N7", "K1"]);
+                let b = *self.r.pick(&["2", "3", "5", "7", "-4"]);
+                return format!("FUNCTION MOD({}, {})", a, b);
+            }
             return self.operand();
         }
         let (a, b) = (self.expr(depth - 1), self.expr(depth - 1));
@@ -659,6 +665,13 @@ impl Gen {
     fn block(&mut self, depth: usize, count: u64, para: usize) {
         for _ in 0..count {
             self.stmt(depth, para);
+            // Some statements of a paragraph end their sentence, so that
+            // NEXT SENTENCE has somewhere to go on to.
+            if depth == 0 && self.r.chance(20) {
+                if let Some(last) = self.lines.last_mut() {
+                    last.push('.');
+                }
+            }
         }
     }
 
@@ -704,7 +717,7 @@ impl Gen {
                 let ops: Vec<String> = (0..1 + self.r.below(3)).map(|_| self.operand()).collect();
                 self.put(depth, format!("DISPLAY \"D \" {}", ops.join(" \" \" ")));
             }
-            6 => match self.r.below(30) {
+            6 => match self.r.below(36) {
                 0 => self.put(depth, "MOVE \"AB\" TO X1".to_string()),
                 1 => self.put(depth, "MOVE X1 TO X2".to_string()),
                 2 => self.put(depth, "MOVE \"XYZ042\" TO G1".to_string()),
@@ -805,6 +818,28 @@ impl Gen {
                         format!("STRING X2({}:{}) DELIMITED BY SIZE INTO X1", a, b),
                     );
                 }
+                // Numbers written out by an edited PICTURE: what it has
+                // no place for is dropped.
+                30 => {
+                    let o = self.operand();
+                    self.put(depth, format!("MOVE {} TO ED1", o));
+                }
+                31 => {
+                    // A literal, which often has more digits, or a
+                    // fraction, than these have a place for.
+                    let o = self.lit();
+                    self.put(depth, format!("MOVE {} TO ED2 ED4", o));
+                }
+                32 => {
+                    let o = self.operand();
+                    self.put(depth, format!("MOVE {} TO ED3 TRUNCATED", o));
+                }
+                33 => self.put(
+                    depth,
+                    "DISPLAY \"E \" ED1 \" \" ED2 \" \" ED3 \" \" ED4".to_string(),
+                ),
+                34 => self.put(depth, "MOVE ED1 TO X2".to_string()),
+                35 => self.put(depth, "INITIALIZE ED1 ED3".to_string()),
                 // INITIALIZE gives a value to what was never set.
                 11 => self.put(depth, "INITIALIZE G1".to_string()),
                 12 => self.put(depth, "INITIALIZE T1".to_string()),
@@ -846,9 +881,19 @@ impl Gen {
             9 | 10 => {
                 let c = self.cond();
                 self.put(depth, format!("IF {}", c));
-                let n = 1 + self.r.below(3);
-                self.block(depth + 1, n, para);
-                if self.r.chance(40) {
+                // Seldom NEXT SENTENCE for one way: on to after the next
+                // period of the paragraph, out of what it stands in.
+                let next = self.r.below(20);
+                if next == 0 {
+                    self.put(depth + 1, "NEXT SENTENCE".to_string());
+                } else {
+                    let n = 1 + self.r.below(3);
+                    self.block(depth + 1, n, para);
+                }
+                if next == 1 {
+                    self.put(depth, "ELSE".to_string());
+                    self.put(depth + 1, "NEXT SENTENCE".to_string());
+                } else if self.r.chance(40) {
                     self.put(depth, "ELSE".to_string());
                     let n = 1 + self.r.below(2);
                     self.block(depth + 1, n, para);
@@ -951,6 +996,14 @@ fn program(seed: u64) -> String {
     });
     let v1 = if g.r.chance(50) { " VALUE 7" } else { "" };
     let v2 = if g.r.chance(50) { " VALUE 1.5" } else { "" };
+    head.push("       01  ED1 PIC -ZZ,ZZ9.99.".into());
+    head.push("       01  ED2 PIC $$$9.99CR.".into());
+    head.push(if g.r.chance(50) {
+        "       01  ED3 PIC ZZZ VALUE SPACES.".to_string()
+    } else {
+        "       01  ED3 PIC ZZZ.".to_string()
+    });
+    head.push("       01  ED4 PIC +++9.".into());
     head.push("       01  T1.".into());
     head.push(format!("           05  E1 PIC 9(3) OCCURS 5 TIMES{}.", v1));
     head.push("       01  T2.".into());
@@ -1050,6 +1103,9 @@ fn what_a_run_does_the_checks_have_reported() {
     let dir = common::workdir("stress-sound");
     let (mut stopped, mut ended, mut truncations, mut unset, mut compiled) =
         (0u64, 0u64, 0u64, 0u64, 0u64);
+    // Programs with NEXT SENTENCE, with FUNCTION MOD, and with a number
+    // moved into an edited item.
+    let (mut sentences, mut modulos, mut edited) = (0u64, 0u64, 0u64);
     let start = Instant::now();
     // COBNEO_STRESS_SEED=n runs that one program, GnuCOBOL included.
     let only: Option<u64> = std::env::var("COBNEO_STRESS_SEED")
@@ -1061,6 +1117,9 @@ fn what_a_run_does_the_checks_have_reported() {
             continue;
         }
         let src = program(seed);
+        sentences += src.contains("NEXT SENTENCE") as u64;
+        modulos += src.contains("FUNCTION MOD") as u64;
+        edited += (src.contains(" TO ED1") || src.contains(" TO ED2")) as u64;
         let fail = |what: String| -> ! {
             panic!("seed {}: {}\n---- the program ----\n{}", seed, what, src)
         };
@@ -1123,7 +1182,8 @@ fn what_a_run_does_the_checks_have_reported() {
     }
     println!(
         "stress ({}): {} generated programs in {:.1} s: {} ran to their end, {} were stopped by a generated subscript check; \
-         {} lossy stores and {} reads of unset storage were seen, all reported; {} also agreed with GnuCOBOL",
+         {} lossy stores and {} reads of unset storage were seen, all reported; {} also agreed with GnuCOBOL; \
+         {} have NEXT SENTENCE, {} FUNCTION MOD, {} a number moved into an edited item",
         s.name,
         s.programs,
         start.elapsed().as_secs_f64(),
@@ -1131,13 +1191,22 @@ fn what_a_run_does_the_checks_have_reported() {
         stopped,
         truncations,
         unset,
-        compiled
+        compiled,
+        sentences,
+        modulos,
+        edited
     );
     if only.is_some() {
         return;
     }
     assert!(
-        stopped > 0 && ended > 0 && truncations > 0 && unset > 0,
+        stopped > 0
+            && ended > 0
+            && truncations > 0
+            && unset > 0
+            && sentences > 0
+            && modulos > 0
+            && edited > 0,
         "the generator should reach every kind of run"
     );
 }

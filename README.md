@@ -17,12 +17,13 @@ Neo's needed to run it.
 This is version 1.0, the first release, with the steps taken since
 towards 1.1: COPY, sections, binary items, CALL with the LINKAGE
 SECTION, indexed files with alternate keys, ACCEPT, INITIALIZE, STRING,
-reference modification, EXIT PARAGRAPH and FUNCTION CURRENT-DATE are
-read. It covers a part of COBOL, named below, and that part is still
-narrower than most COBOL in use: of the 19 batch programs of one public
-application, it reads eight (see "Real programs"). UNSTRING, INSPECT,
-SEARCH, the other intrinsic functions, edited pictures,
-variable-length records and embedded SQL, among others, are not read.
+reference modification, numeric-edited items, EXIT PARAGRAPH, NEXT
+SENTENCE, FUNCTION CURRENT-DATE and FUNCTION MOD are read. It covers a
+part of COBOL, named below, and that part is still narrower than most
+COBOL in use: of the 19 batch programs of one public application, it
+reads nine (see "Real programs"). UNSTRING, INSPECT, SEARCH, the other
+intrinsic functions, variable-length records and embedded SQL, among
+others, are not read.
 Anything outside it is refused with its line, never passed through
 unread.
 It has been verified with GnuCOBOL 3.2 only. **It has not been run against
@@ -160,14 +161,17 @@ Each finding gives its line, the reason, and a way to put it right.
    counter of PERFORM VARYING that its BY step can carry past what it
    holds (a PIC 9 counter never passes 9, and `UNTIL I > 9` never ends),
    and a STRING whose sending fields may not fit its receiver, with no
-   ON OVERFLOW (the characters that do not fit are dropped).
+   ON OVERFLOW (the characters that do not fit are dropped). A number
+   moved into a numeric-edited item is held against its PICTURE in the
+   same way. And a second argument of FUNCTION MOD that can be zero,
+   which the Language Reference has that it must not be.
    Ranges are kept for items with fractions too, so a `RANGE` or a test
    on a rate or an amount counts, and `IS NEGATIVE` and its kind are
    tests against zero.
-2. **NEO2, control flow.** GO TO, ALTER, and PERFORM ... THRU; a PERFORM
-   that leads back into a paragraph still being performed (COBOL does not
-   define a PERFORM that performs itself); and a PERFORM VARYING whose
-   statements store into its own counter.
+2. **NEO2, control flow.** GO TO, ALTER, NEXT SENTENCE and PERFORM ...
+   THRU; a PERFORM that leads back into a paragraph still being
+   performed (COBOL does not define a PERFORM that performs itself); and
+   a PERFORM VARYING whose statements store into its own counter.
 3. **NEO3, unvalidated input.** An item of an `UNTRUSTED` record used as
    the source of a MOVE, in arithmetic, or as a subscript before
    `VALIDATE` has passed it. So is a numeric item in a comparison (a
@@ -308,7 +312,8 @@ the error comes a line or more later, and names the line that was cut.
   under it. A copybook that copies itself is refused. See "Copybooks"
   below for where they are looked for and how their lines are named.
 - **Data.** Levels 01 to 49 and 77, and 88 (condition names, with THRU).
-  PIC 9, S, V and X, up to 18 digits. USAGE DISPLAY, COMP-3
+  PIC 9, S, V and X, up to 18 digits, and the PICTURE of a
+  numeric-edited item (see below). USAGE DISPLAY, COMP-3
   (PACKED-DECIMAL) and BINARY (COMP, COMP-4), also on a group. VALUE.
   OCCURS n TIMES, nested. REDEFINES. Qualification with OF and IN.
 - **Binary items.** BINARY, COMP, COMPUTATIONAL, COMP-4 and
@@ -424,7 +429,50 @@ the error comes a line or more later, and names the line that was cut.
   in UTC, and so gives `+0000` for the last five; GnuCOBOL gives those
   of the time zone it runs in, and the tests run it in UTC. The first
   16 characters are digits, and NEO8 lets them go to a numeric item. No
-  other intrinsic function is read, and this one nowhere else.
+  other intrinsic function is read but MOD, and this one nowhere else.
+- **FUNCTION MOD** of two whole numbers, each a number or an item of
+  whole numbers, in arithmetic and in a comparison: the first less the
+  second times the greatest whole number not above their quotient, so
+  that it has the sign of the second (11 and 5 give 1; -11 and 5, 4; 11
+  and -5, -4). The second "must not be zero": written out as zero it is
+  refused; where an item that can be zero stands there NEO1 reports it,
+  and the interpreter stops rather than give a result nobody defines.
+  The checks know the result lies short of the second argument, so
+  `COMPUTE I = FUNCTION MOD(N, 5) + 1` is a subscript from 1 to 5.
+- **Numeric-edited items.** A PICTURE of 9 with Z or * (leading zeros
+  written as spaces or asterisks), comma, B, 0 and / (put in where they
+  stand), a period (the decimal point), + - CR or DB (the sign), and
+  the currency symbol $; + - and $ also as a floating string (`$$$,$$9`,
+  `---9`), which puts the one character before the first digit written.
+  Up to 18 digit positions, USAGE DISPLAY. A number moved into such an
+  item (a numeric item of any usage, a numeric literal, ZERO) is lined
+  up on the decimal point, cut to the digit positions and written out
+  as the PICTURE says; the 30 examples of the Language Reference come
+  out as it shows them. Where every digit position is a Z or of a
+  floating string, zero is written as spaces. What the PICTURE has no
+  place for is dropped, and NEO1 reports it as for a numeric receiver:
+  integer digits, fraction digits, and the sign where the PICTURE shows
+  none. Such an item is characters: it is displayed, moved to an
+  alphanumeric item or with the group it is in, compared as characters,
+  strung, taken by its characters `(start:length)`. INITIALIZE moves
+  ZERO to it. A VALUE is an alphanumeric literal or a figurative
+  constant, "assigned without editing". With no VALUE it starts as zero
+  written by its PICTURE, as GnuCOBOL has it, and is storage nothing
+  has set all the same (NEO5).
+  Refused as the Language Reference has it invalid: MOVE of SPACE to
+  such an item (move SPACES to its group); the item as an operand of
+  arithmetic, or as the receiver of STRING. Not read: P, and V with
+  editing symbols; alphanumeric-edited items (`XXBXX`); BLANK WHEN
+  ZERO; CURRENCY SIGN and DECIMAL-POINT IS COMMA; an edited item as the
+  receiver of arithmetic (COMPUTE into a numeric item, and MOVE that);
+  MOVE of characters to one, and MOVE of one to a numeric item
+  (de-editing); ACCEPT and READ ... INTO one.
+- **NEXT SENTENCE**, where the statements of an IF would stand: control
+  goes on "after the closest following period", not after END-IF, and
+  so out of every statement it stands in, a PERFORM ... END-PERFORM
+  among them. NEO2 reports it, and says so where it leaves a loop. The
+  checks follow it: what the rest of the sentence would have stored is
+  not stored on that way.
 - **RETURN-CODE.** An item every program has and none describes: `PIC
   S9(4) BINARY`, as the Language Reference has it, zero when a run
   starts. It is stored into and read like any such item (MOVE,
@@ -482,8 +530,8 @@ Each of these is an error naming the line; nothing is skipped silently.
   options TRUNC(BIN) and TRUNC(OPT), under which a binary item holds
   more than its PICTURE says (a program that relies on them is read as
   if under TRUNC(STD), with no warning: COBOL Neo does not see compiler
-  options); edited
-  pictures and PIC A; SIGN, JUSTIFIED, BLANK WHEN ZERO, SYNCHRONIZED;
+  options); alphanumeric-edited pictures, P, and PIC A; SIGN,
+  JUSTIFIED, BLANK WHEN ZERO, SYNCHRONIZED;
   level 66; OCCURS DEPENDING ON and INDEXED BY; more than 18 digits;
   VALUE on a group; hexadecimal and national literals.
 - Relative files; of indexed files: ACCESS MODE DYNAMIC, START,
@@ -493,9 +541,10 @@ Each of these is an error naming the line; nothing is skipped silently.
   WRITE ... ADVANCING, records of different lengths under one FD.
 - ACCEPT from the console or any other name, and of a numeric item from
   the system input; UNSTRING, INSPECT, SEARCH, SET for indexes,
-  MOVE CORRESPONDING, NEXT SENTENCE, GO TO ... DEPENDING ON, EVALUATE ...
-  ALSO, exponentiation, intrinsic functions (but for CURRENT-DATE in a
-  MOVE), LENGTH OF, class tests other than NUMERIC, SPECIAL-NAMES;
+  MOVE CORRESPONDING, NEXT SENTENCE other than in place of the
+  statements of an IF, GO TO ... DEPENDING ON, EVALUATE ... ALSO,
+  exponentiation, intrinsic functions (but for CURRENT-DATE in a MOVE,
+  and MOD), LENGTH OF, class tests other than NUMERIC, SPECIAL-NAMES;
   INITIALIZE with REPLACING or any other phrase; reference modification
   with a start or a length that is an expression other than an item
   plus or minus a number, or of an item that has OCCURS itself, or with
@@ -737,6 +786,11 @@ monitor of the stress tests) is recorded for the first program only.
   belonging to the DISPLAY (see the seventh difference below). COBOL
   Neo reads it as IBM does and closes such a DISPLAY with END-DISPLAY,
   so that GnuCOBOL reads the same.
+- Numeric-edited items are written as they stand. Two shapes of their
+  PICTURE come out otherwise under GnuCOBOL 3.2 than the Language
+  Reference has them (the fourteenth and fifteenth differences below: a
+  sign with the currency symbol next, and a comma before the first
+  digit position); a note, `NEO-GNUCOBOL`, stands at each such item.
 - Binary items are written as they stand. GnuCOBOL with `-std=default`
   gives a binary item of one or two digits one byte, where IBM (and
   COBOL Neo's interpreter) gives two: a translation that has such an
@@ -814,7 +868,7 @@ expansion to ICSF and PKCS #11 are planned for 1.1.
 ## Verification
 
 Measured on 2026-12-06, Linux x86-64, rustc 1.99.1, `cobc (GnuCOBOL) 3.2.0`
-with `-std=default -fbinary-size=2-4-8`, cyclonedx-cli 0.30.0. `cargo test` runs 267 tests; all
+with `-std=default -fbinary-size=2-4-8`, cyclonedx-cli 0.30.0. `cargo test` runs 282 tests; all
 pass.
 
 Wherever a suite below runs a translation both in the reference
@@ -825,15 +879,16 @@ COBOL it writes").
 
 | Suite | Tests | What it shows |
 |---|---|---|
-| `src` (unit) | 21 | decimal arithmetic against i128, rounding modes, the lexer, the numbering of lines through copybooks, the reserved words, the table of ICSF entry points |
+| `src` (unit) | 25 | decimal arithmetic against i128, rounding modes, the lexer, the numbering of lines through copybooks, the reserved words, the table of ICSF entry points; numeric editing: the 30 examples of the Language Reference, and 17 pictures that are none |
 | `tests/accept.rs` | 6 | FUNCTION CURRENT-DATE at three instants, moved whole and in part, three ways that agree, with the digits let go to a number and five things refused; ACCEPT: the date and the time at five instants (a leap day, the last second of a year, the first day of a century) and four inputs (lines cut and filled out, an empty one, none), each run three ways that agree, GnuCOBOL being given the same date and input; digits dropped, and reported; an UNTRUSTED record accepted into; six things refused |
 | `tests/binary.rs` | 7 | binary items: every spelling and size written to a file and compared byte for byte with what GnuCOBOL writes; stores cut to the PICTURE, and reported; group moves; VALIDATE of a binary item; a value past the PICTURE stopping the interpreter; seven things refused; the note for GnuCOBOL |
 | `tests/call.rs` | 12 | CALL and the LINKAGE SECTION: five sets of programs run three ways that agree (the translations in the reference interpreter and, in one executable, under GnuCOBOL; and the sources as they stand under GnuCOBOL), with BY REFERENCE and BY CONTENT, storage kept and cancelled, nested calls, STOP RUN and RETURN-CODE from a called program, RETURN-CODE read after a CALL, a called program with a file; what the checks take a CALL to do; 19 things refused; seven things COBOL does not define, stopping the interpreter |
-| `tests/checks.rs` | 91 | each of the eight checks finds what it should and is quiet on sound code; the three levels; 35 unsupported constructs refused with their line; a tab that takes text past column 72 named, in the warning and in the error that follows from what was cut; for NEO6, seven statements that read a FILE STATUS and so have looked at it, and six that have not, each held against what the monitor of the interpreter sees in a run; a loop that fills a table only by statements sure to store; VALIDATE refused where it cannot name an item |
+| `tests/checks.rs` | 94 | each of the eight checks finds what it should and is quiet on sound code; the three levels; 35 unsupported constructs refused with their line; a tab that takes text past column 72 named, in the warning and in the error that follows from what was cut; for NEO6, seven statements that read a FILE STATUS and so have looked at it, and six that have not, each held against what the monitor of the interpreter sees in a run; a loop that fills a table only by statements sure to store; VALIDATE refused where it cannot name an item; NEXT SENTENCE reported, and followed to after the period, as a run goes; FUNCTION MOD's range, a second argument that can be zero, and six things that are no argument of it |
 | `tests/copy.rs` | 13 | COPY and REPLACING: six programs with copybooks run three ways that agree (the translation in the reference interpreter and under GnuCOBOL, and the source as it stands under GnuCOBOL, which carries out the COPY itself); 12 REPLACING phrases against the text written out; findings, refusals, the source map and messages name the copybook and its line; 12 COPY statements that cannot be carried out, refused |
-| `tests/differential.rs` | 19 | 18 written programs and the README example: the reference interpreter and the generated COBOL under GnuCOBOL display the same, leave the same files, exit the same; one of them has a statement closed just before a NOT phrase of the statement around it, for each of ten kinds of statement |
+| `tests/differential.rs` | 20 | 19 written programs and the README example: the reference interpreter and the generated COBOL under GnuCOBOL display the same, leave the same files, exit the same; one of them has a statement closed just before a NOT phrase of the statement around it, for each of ten kinds of statement |
 | `tests/generated.rs` | 7 | 104 generated programs, 3,600 arithmetic statements, compared the same way; and 24 more, each also shared out between a program and one it calls, which together must display what the one displays |
-| `tests/gnucobol_differences.rs` | 14 | the thirteen differences listed below, as they stand, and that the first, the sixth (in a comparison, and in a range of EVALUATE, of a level-88 name, of VALIDATE), the seventh and the eighth do not reach a translated program |
+| `tests/edited.rs` | 5 | numeric-edited items: the 30 examples of the Language Reference moved and displayed in the reference interpreter, 28 of them also under GnuCOBOL; 18 lines of every way such an item is used, the same under GnuCOBOL; what the PICTURE has no place for reported, and dropped in a run only where it was; when such an item has a value; 23 things refused |
+| `tests/gnucobol_differences.rs` | 16 | the fifteen differences listed below, as they stand, and that the first, the sixth (in a comparison, and in a range of EVALUATE, of a level-88 name, of VALIDATE), the seventh and the eighth do not reach a translated program |
 | `tests/indexed.rs` | 9 | indexed files: one file read and written one after the other and by key, in every state it can be in, with the status each statement should leave (47 lines of statuses and records, the same under GnuCOBOL); the file as the interpreter keeps it, and what is not such a file refused with 39; what is written; a record there only when the READ found it; a file with an alternate key read by it, written, rewritten and deleted from, no value of the key there twice (29 lines, the same under GnuCOBOL); what a READ by an alternate key reads; a file with a value of the key twice refused with 39; 23 things refused |
 | `tests/initialize.rs` | 4 | INITIALIZE: a record with FILLER, a redefinition, a table and three usages, against GnuCOBOL; what it sets counted as set and no more; a validated record no longer validated; five phrases refused |
 | `tests/refmod.rs` | 7 | reference modification: read, stored into, compared, after subscripts and qualifiers, run three ways that agree; which characters have a value; characters of an UNTRUSTED record; with items for the start and the length, three ways, the checks generated and left out where a loop keeps its counter within the item; a start or a length outside the item stopping the run four ways with RETURN-CODE 16, reported where it is known and where no check can be put; what the checks take such characters to read and to set; 20 things refused |
@@ -876,7 +931,7 @@ default; `medium`; `strong`). All three were run on 2026-12-06 and pass.
 | | weak | medium | strong |
 |---|---|---|---|
 | Sources damaged at random (lines dropped, swapped, words and characters changed, COPY statements put in) | 3,000 | 40,000 | 400,000 |
-| Generated programs with loops, tables, branches and paragraphs, EXIT PARAGRAPH, INITIALIZE, STRING and reference modification (by numbers and by items), over zoned, packed and binary items, run with the monitor | 150 | 2,000 | 20,000 |
+| Generated programs with loops, tables, branches and paragraphs, sentences and NEXT SENTENCE, EXIT PARAGRAPH, INITIALIZE, STRING, FUNCTION MOD and reference modification (by numbers and by items), over zoned, packed, binary and numeric-edited items, run with the monitor | 150 | 2,000 | 20,000 |
 | Of those, also compiled and run by GnuCOBOL | 12 | 80 | 400 |
 | Generated programs that write a file and read it back, run with the monitor | 75 | 1,000 | 10,000 |
 | Of those, also compiled and run by GnuCOBOL | 6 | 40 | 200 |
@@ -895,7 +950,7 @@ default; `medium`; `strong`). All three were run on 2026-12-06 and pass.
   a line; none makes COBOL Neo panic, and no translation makes the
   reference interpreter panic. The damage includes COPY statements,
   with and without REPLACING, of copybooks that are sound, damaged,
-  missing, or copy themselves. At strong: 44,334 translated, 355,666
+  missing, or copy themselves. At strong: 44,880 translated, 355,120
   refused, 0 panics.
 - **Soundness.** The reference interpreter records what a run does:
   stores that drop digits, reads of storage never set, FILE STATUS left
@@ -904,10 +959,12 @@ default; `medium`; `strong`). All three were run on 2026-12-06 and pass.
   and no reference modification its item, without a generated check
   stopping the run; and GnuCOBOL must display what the interpreter
   displays. A STRING that drops characters with no ON OVERFLOW counts
-  as a lossy store. At strong, 24,986 lossy stores and 75,441 reads of
+  as a lossy store. At strong, 23,868 lossy stores and 74,428 reads of
   unset storage were seen in 20,000 programs, and every one had been
-  reported; 10,608 runs were stopped by a generated check, none ran
-  outside a table or an item. This shows the checks did not miss what
+  reported; 10,184 runs were stopped by a generated check, none ran
+  outside a table or an item. Of the 20,000, 8,143 have a NEXT
+  SENTENCE, 12,490 a FUNCTION MOD, and 3,871 move a number into a
+  numeric-edited item. This shows the checks did not miss what
   these runs did. It does not show they miss nothing: a run covers the
   paths it takes. Four changes that make the checks wrong for a
   reference modification by an item (a store counted as setting all it
@@ -922,6 +979,16 @@ default; `medium`; `strong`). All three were run on 2026-12-06 and pass.
   of the POINTER, left standing. For two of these (the characters
   numbered by an item, and what was known of the receiver) no test
   caught the change when it was tried; the tests were written then.
+  Five were tried for numeric-edited items, NEXT SENTENCE and FUNCTION
+  MOD. This test caught three: a store into an edited item not held
+  against its PICTURE, at weak and at medium; and, at medium but not
+  at weak, what a NEXT SENTENCE carries on not taken up after the
+  period, and the interpreter going on after END-IF. `tests/edited.rs`
+  caught the first of these, `tests/checks.rs` the other two. The two
+  it did not catch in 2,000 programs are of FUNCTION MOD: its greatest
+  result taken for one less than it is, and a second argument that can
+  be zero not reported (the generated programs give it a literal
+  there). `tests/checks.rs` caught both.
 - **Soundness with files.** The second kind of generated program writes
   none to three records and reads them back in one of twelve ways (a
   loop on the status, AT END, READ INTO, GO TO, EVALUATE of the status,
@@ -999,10 +1066,10 @@ default; `medium`; `strong`). All three were run on 2026-12-06 and pass.
   and the same run with the same events seen at the same lines; or be
   refused for the same reason at the same line. (The message of a
   generated subscript check names its line, and so differs: `44` whole,
-  `8 of CUT3` cut.) At strong, 20,000 programs were cut into 78,109
-  copybooks, 28,976 of them copied with REPLACING and 15,968 from inside
-  a copybook; 19,807 were translated alike, with 373,418 findings, and
-  193 refused alike. This shows that COPY changes nothing where the text
+  `8 of CUT3` cut.) At strong, 20,000 programs were cut into 78,082
+  copybooks, 28,839 of them copied with REPLACING and 15,962 from inside
+  a copybook; 19,831 were translated alike, with 367,603 findings, and
+  169 refused alike. This shows that COPY changes nothing where the text
   is the same. It says nothing of text that REPLACING makes differ in
   more than one word, which the 12 phrases of `tests/copy.rs` cover.
 - **Sections.** Section headers are put before paragraphs of a program
@@ -1015,12 +1082,13 @@ default; `medium`; `strong`). All three were run on 2026-12-06 and pass.
   sections and without, a program must have the same findings at the
   same lines and the same run with the same events; some are compiled
   by GnuCOBOL as well, which must take the sections the same way. At
-  strong, 20,000 programs were put into 38,311 sections and 15,531
-  PERFORM and GO TO statements turned; 19,412 came out alike, with
-  367,960 findings, 211 were refused alike, and 400 agreed with
-  GnuCOBOL. This found one thing: a loop that performs a section did not
-  see through the empty header to what the paragraph stores, and
-  reported a read of a table the loop had filled.
+  strong, 20,000 programs were put into 38,173 sections and 15,515
+  PERFORM and GO TO statements turned; 19,413 came out alike, with
+  364,931 findings, 198 were refused alike, and 400 agreed with
+  GnuCOBOL. (The other 389 were left as they are: they have sections
+  already, or no paragraph.) This found one thing: a loop that performs
+  a section did not see through the empty header to what the paragraph
+  stores, and reported a read of a table the loop had filled.
 - **Read again.** GnuCOBOL is given only some of the generated programs
   (400 of 20,000 at strong). So the translation of every generated
   program of the four soundness tests, and of every damaged source that
@@ -1032,15 +1100,16 @@ default; `medium`; `strong`). All three were run on 2026-12-06 and pass.
   what was meant. The generators write a statement closed by its END-
   word as the last before a NOT phrase, inside ON SIZE ERROR, AT END
   and INVALID KEY. At strong, the translations of 50,000 generated
-  programs and of 44,043 damaged sources were read again, and none did
+  programs and of 44,622 damaged sources were read again, and none did
   anything else than its source. With the error of 1.0.0 put back (a
   statement left open before a NOT phrase), six tests fail at the weak
   strength: the written program, the soundness tests without files,
-  with files and with indexed files (the third generated program shows
-  it), the programs put into sections, and the damaged sources (9 of
-  346).
-- **Scale.** The long program is checked and translated in about 10
-  seconds at strong (153,462 lines), and run in about 1.
+  with files and with indexed files (the first of these by its seventh
+  generated program), the programs put into sections, and the damaged
+  sources (13 of 342).
+- **Scale.** The long program is checked and translated in about 12
+  seconds at strong (153,462 lines), and run in about 2, when this test
+  runs alone.
 
 What these tests found, all since put right: a paragraph that performs
 itself was not reported, and brought the interpreter down; a store that
@@ -1091,33 +1160,35 @@ test in this repository: the programs are not copied here.
 
 - 25 use EXEC CICS, and stop at the first COPY of a copybook that CICS
   supplies and CardDemo does not (DFHAID, DFHBMSCA) or at the EXEC.
-- Of the 19 batch programs, **8 are read, checked and translated**, and
+- Of the 19 batch programs, **9 are read, checked and translated**, and
   GnuCOBOL accepts the translation (`cobc -fsyntax-only`, no message):
-  CBACT02C, CBACT03C, CBACT04C, CBCUS01C, CBSTM03B, CBTRN01C, CBTRN02C
-  and COBSWAIT, 2,682 lines. They were not run: their files are VSAM
-  data sets, which neither GnuCOBOL nor the reference interpreter reads.
-- The other 11 stop at: USAGE COMP-5 (3; they are IMS programs, and
+  CBACT02C, CBACT03C, CBACT04C, CBCUS01C, CBSTM03B, CBTRN01C, CBTRN02C,
+  CBTRN03C and COBSWAIT, 3,331 lines. They were not run: their files
+  are VSAM data sets, which neither GnuCOBOL nor the reference
+  interpreter reads.
+- The other 10 stop at: USAGE COMP-5 (3; they are IMS programs, and
   the ENTRY statement and the calls of DL/I come next), a RECORD KEY
   that is not an item of the record of its file but of WORKING-STORAGE
   (2; the Language Reference has that the key "must be described within
   a record description entry associated with the file", so these are
-  refused, not unread), EXEC DLI and EXEC SQL (2), and one each at an
-  edited PICTURE, a hexadecimal literal, RECORDING MODE V, and a
-  copybook whose lines begin with tab characters, which take its text
-  past column 72 (GnuCOBOL refuses it as well).
+  refused, not unread), EXEC DLI and EXEC SQL (2), and one each at a
+  hexadecimal literal, RECORDING MODE V, and a copybook whose lines
+  begin with tab characters, which take its text past column 72
+  (GnuCOBOL refuses it as well).
   Each is the first thing that stops the program, not all that would.
-  Behind the edited PICTURE (CBTRN03C) there are NEXT SENTENCE and
-  FUNCTION MOD. Behind RECORDING MODE V (CBACT01C) there are records of
+  Behind RECORDING MODE V (CBACT01C) there are records of
   varying length (RECORD IS VARYING ... DEPENDING ON) and a CALL of an
   assembler routine. Behind the hexadecimal literal (CSUTLDTC) there
   are level-88 names on a group, with such literals for values, OCCURS
   DEPENDING ON and LENGTH OF, in a program that is there to call
   CEEDAYS, a service of IBM Language Environment.
 
-Three of the eight were added by reading one or two things each:
+Four of the nine were added by reading one to three things each:
 FUNCTION CURRENT-DATE in a MOVE (CBTRN02C), reference modification with
-an item for the length (CBSTM03B), and ALTERNATE RECORD KEY with STRING
-(CBACT04C). An earlier count here gave "a RECORD KEY that is binary" and
+an item for the length (CBSTM03B), ALTERNATE RECORD KEY with STRING
+(CBACT04C), and numeric-edited items with NEXT SENTENCE and FUNCTION
+MOD (CBTRN03C). An earlier count here gave "a RECORD KEY that is
+binary" and
 "a data description COBOL Neo does not read" for what are the key
 outside the record and the tab characters; that came of reading the
 message and not the program.
@@ -1143,8 +1214,21 @@ followed both, it reported four places more, where the record had in
 fact been read; those are gone. (This section used to call all eight
 NEO5 reports wrong. Four were.)
 
-On the three that were added the checks report 74 more, which have not
-all been gone through one by one. CBTRN02C (32) is written as CBTRN01C
+On the four that were added the checks report 111 more, which have not
+all been gone through one by one. One of them is read off the source:
+in CBTRN03C, which prints the report of transactions, the loop that
+reads the file has `IF` the date is in the range asked for `CONTINUE
+ELSE NEXT SENTENCE END-IF`, and the next period is the one after
+`END-PERFORM`. By the rule of the Language Reference the first
+transaction outside the range ends the loop, and the report with it,
+before the totals; NEO2 reports the NEXT SENTENCE and says that it
+leaves the PERFORM. (CBTRN03C has 37 in all. NEO1, 16: 14 are sums
+that can overflow, and one is the second argument of FUNCTION MOD, the
+size of a page, an item whose VALUE the checks do not go by in a
+program that ends with GOBACK. NEO5, 7: fields of records used where
+their READ is not known to have found one. NEO6, 9: on three READs by
+key answered by INVALID KEY alone. NEO8, 4.) CBTRN02C (32) is written
+as CBTRN01C
 is: two READs by key and a REWRITE answered by INVALID KEY alone, their
 status never looked at (NEO6, 11), and what those READs should have
 read used further on, besides two records written to their files with
@@ -1312,11 +1396,27 @@ branch. Neither has been answered yet.
     answers both. In a file opened EXTEND, and writing by key, GnuCOBOL
     gives 22 as well. Found on 2026-12-06 by the generated programs,
     the day alternate keys were first read.
+14. A numeric-edited PICTURE that begins with + or - and has the
+    currency symbol next (`-$999.99`, `+$$$9.99`). The sign is an
+    editing sign control symbol: a - stands for a space or -, a + for +
+    or -, by the sign of the number. The Language Reference has
+    `-$999.99` write +123.456 as ` $123.45`, and so does the
+    interpreter. GnuCOBOL writes the sign as it stands in the PICTURE,
+    whatever the number: `-$123.45`. With the sign last, with CR or DB,
+    or with no currency symbol after the sign, it writes it rightly.
+    Found on 2026-12-06 by the examples of the Language Reference, the
+    day edited items were first read: 28 of its 30 examples come out
+    the same under GnuCOBOL, and the two of this PICTURE do not.
+15. A comma before the first digit position of an edited PICTURE
+    (`-,999`). A comma is "the position within the item where the
+    equivalent character is to be inserted"; GnuCOBOL writes a space
+    there.
 
-The last five are translated as they are written, so there a
+The last seven are translated as they are written, so there a
 translation under GnuCOBOL does what GnuCOBOL does, and the generated
-tests keep away from the ninth to the eleventh and from the thirteenth.
-None has been reported.
+tests keep away from the ninth to the eleventh and from the thirteenth
+to the fifteenth. For the last two a note, `NEO-GNUCOBOL`, stands at
+each item of such a PICTURE. None has been reported.
 
 Two things in the interpreter follow GnuCOBOL rather than any standard,
 and are part of what was compared: a quotient carries 38 more digits and
@@ -1378,11 +1478,12 @@ items carries a sign of F from an unsigned source into a signed receiver.
 - **1.1.** First, what real programs cannot do without: COPY, sections
   in the PROCEDURE DIVISION, USAGE COMP and BINARY, CALL and the LINKAGE
   SECTION, and what a look at real programs showed next: indexed files,
-  ACCEPT, INITIALIZE, reference modification, STRING and alternate
-  keys (all done, see above).
-  What that look shows is still missing: edited pictures, NEXT
-  SENTENCE, the other intrinsic functions, variable-length records,
-  OCCURS DEPENDING ON, hexadecimal literals, ACCESS MODE DYNAMIC with
+  ACCEPT, INITIALIZE, reference modification, STRING, alternate keys,
+  numeric-edited items, NEXT SENTENCE and FUNCTION MOD (all done, see
+  above).
+  What that look shows is still missing: the other intrinsic functions,
+  variable-length records, OCCURS DEPENDING ON, hexadecimal literals,
+  de-editing and arithmetic into edited items, ACCESS MODE DYNAMIC with
   START. Then: procedures with typed arguments and local variables;
   typed module imports in place of COPY; free-format source; a date type;
   a CRYPTO statement switched by policy, with a key-handle type, expanding

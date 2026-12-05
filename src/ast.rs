@@ -35,6 +35,14 @@ pub enum Kind {
         scale: u32,
         signed: bool,
     },
+    /// A numeric-edited item: characters, which a MOVE of a number makes
+    /// by the item's PICTURE. As many digit positions, so many of them
+    /// after the decimal point, and whether the PICTURE shows a sign.
+    Edited {
+        digits: u32,
+        scale: u32,
+        signed: bool,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -173,6 +181,8 @@ pub struct Item {
     pub size: usize,
     /// True for an entry COBOL Neo added.
     pub generated: bool,
+    /// For a numeric-edited item: its PICTURE, position by position.
+    pub edit: Option<Box<crate::edit::Edit>>,
 }
 
 impl Item {
@@ -187,6 +197,31 @@ impl Item {
 
     pub fn is_num(&self) -> bool {
         matches!(self.kind, Kind::Num { .. })
+    }
+
+    /// True for a numeric-edited item: not a number to compute with, but
+    /// characters that a number was written out as.
+    pub fn is_edited(&self) -> bool {
+        matches!(self.kind, Kind::Edited { .. })
+    }
+
+    /// The digits a number stored into the item can keep, those of them
+    /// after the decimal point, and whether a sign is kept: of a numeric
+    /// item and of a numeric-edited one.
+    pub fn shape(&self) -> Option<(u32, u32, bool)> {
+        match self.kind {
+            Kind::Num {
+                digits,
+                scale,
+                signed,
+            }
+            | Kind::Edited {
+                digits,
+                scale,
+                signed,
+            } => Some((digits, scale, signed)),
+            _ => None,
+        }
     }
 }
 
@@ -275,6 +310,9 @@ pub enum Expr {
     Neg(Box<Expr>),
     Bin(Box<Expr>, char, Box<Expr>),
     Paren(Box<Expr>),
+    /// FUNCTION MOD of two whole numbers: the first less the second
+    /// times the greatest whole number not above their quotient.
+    Mod(Box<Expr>, Box<Expr>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -500,6 +538,9 @@ pub enum S {
     Goback,
     Exit,
     Continue,
+    /// NEXT SENTENCE, as what an IF does: on to after the next period,
+    /// out of every statement it stands in.
+    NextSentence,
     SetTrue(Vec<(usize, Ref)>),
     /// Written by the translation where a VALIDATE has made its tests: the
     /// record, and the item that holds "Y" if it passed. Nothing in the

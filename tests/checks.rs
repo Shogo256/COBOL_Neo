@@ -657,6 +657,216 @@ fn neo3_validate_must_be_able_to_name_each_number_it_tests() {
     }
 }
 
+#[test]
+fn neo2_next_sentence_leaves_what_it_stands_in() {
+    let data = ["01  A PIC 9 VALUE 1.", "01  X PIC 9."];
+    let s = src(
+        &data,
+        &[
+            "IF A = 1 NEXT SENTENCE END-IF",
+            "MOVE 2 TO X.",
+            "PERFORM 3 TIMES",
+            "    IF A = 2 CONTINUE ELSE NEXT SENTENCE END-IF",
+            "    DISPLAY A",
+            "END-PERFORM.",
+            "STOP RUN.",
+        ],
+    );
+    let d = s.finds("NEO2", "IF A = 1 NEXT SENTENCE END-IF");
+    assert!(
+        d.msg.contains("after the next period, not after END-IF") && !d.msg.contains("PERFORM"),
+        "{}",
+        d.msg
+    );
+    assert!(d.fix.contains("CONTINUE"), "{}", d.fix);
+    let d = s.finds("NEO2", "IF A = 2 CONTINUE ELSE NEXT SENTENCE END-IF");
+    assert!(
+        d.msg
+            .contains("out of the PERFORM it stands in, which is not gone round again"),
+        "{}",
+        d.msg
+    );
+}
+
+#[test]
+fn neo5_follows_next_sentence_to_after_the_period() {
+    let data = [
+        "01  A PIC 9 VALUE 1.",
+        "01  X PIC 9.",
+        "01  Y PIC 9.",
+        "01  Z PIC 9.",
+    ];
+    // X is given a value only where the IF goes through; Y on both ways;
+    // Z in the next sentence, which both ways come to.
+    let s = src(
+        &data,
+        &[
+            "MOVE 3 TO Y",
+            "IF A = 1 NEXT SENTENCE END-IF",
+            "MOVE 2 TO X.",
+            "MOVE 4 TO Z.",
+            "DISPLAY X",
+            "DISPLAY Y",
+            "DISPLAY Z",
+            "STOP RUN.",
+        ],
+    );
+    let neo5: Vec<u32> = s.findings("NEO5").iter().map(|d| d.line).collect();
+    assert_eq!(neo5, [s.line_of("DISPLAY X")]);
+    // And so it is in a run.
+    let built = build(&s.text(), "sentence.cbl", Level::Warn).expect("translated");
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("neo5_sentence");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let run = cobol_neo::interp::run(&built.lowered, &dir);
+    assert!(run.error.is_none(), "{:?}", run.error);
+    assert_eq!(run.trace.uninitialised, neo5);
+    // Both ways of an IF going on after the period: what follows in the
+    // sentence is not come to, and what follows the period is.
+    let s = src(
+        &data,
+        &[
+            "IF A = 1 NEXT SENTENCE ELSE NEXT SENTENCE END-IF",
+            "DISPLAY X.",
+            "DISPLAY Y",
+            "STOP RUN.",
+        ],
+    );
+    let neo5: Vec<u32> = s.findings("NEO5").iter().map(|d| d.line).collect();
+    assert!(neo5.contains(&s.line_of("DISPLAY Y")), "{:?}", neo5);
+}
+
+#[test]
+fn function_mod_is_a_whole_number_short_of_its_second_argument() {
+    let data = [
+        "01  N PIC 9(4) VALUE 17.",
+        "01  D PIC 9(2) VALUE 5.",
+        "01  I PIC 9(2).",
+        "01  R PIC S9(4).",
+        "01  RATE PIC 9V9 VALUE 1.5.",
+        "01  X PIC X VALUE \"A\".",
+        "01  T.",
+        "    05  E PIC 9 OCCURS 5 VALUE 0.",
+    ];
+    // From 1 to 5, whatever N holds: no check is generated for E(I).
+    let s = src(
+        &data,
+        &[
+            "COMPUTE I = FUNCTION MOD(N, 5) + 1",
+            "MOVE 1 TO E(I)",
+            "STOP RUN.",
+        ],
+    );
+    assert!(
+        s.diags(Level::Warn).is_empty(),
+        "{:#?}",
+        s.diags(Level::Warn)
+    );
+    // From 1 to 7 it can leave the table: a check is generated.
+    let s = src(
+        &data,
+        &[
+            "COMPUTE I = FUNCTION MOD(N, 7) + 1",
+            "MOVE 1 TO E(I)",
+            "STOP RUN.",
+        ],
+    );
+    let notes: Vec<Diag> = s
+        .diags(Level::Warn)
+        .into_iter()
+        .filter(|d| d.code == "NEO7")
+        .collect();
+    assert_eq!(notes.len(), 1, "{:#?}", notes);
+    // Up to 6 with a second argument of 7, and E has five: with the zero
+    // tested away, a check is still generated; with 6 for 7, none.
+    for (by, checks) in [("7", 1), ("6", 0)] {
+        let s = Src {
+            neo: false,
+            files: Vec::new(),
+            fd: Vec::new(),
+            data: data.to_vec(),
+            body: vec![
+                if by == "7" {
+                    "COMPUTE I = FUNCTION MOD(N, 7)"
+                } else {
+                    "COMPUTE I = FUNCTION MOD(N, 6)"
+                },
+                "IF I > 0",
+                "    MOVE 1 TO E(I)",
+                "END-IF",
+                "STOP RUN.",
+            ],
+        };
+        let notes = s
+            .diags(Level::Warn)
+            .into_iter()
+            .filter(|d| d.code == "NEO7")
+            .count();
+        assert_eq!(notes, checks, "MOD by {}", by);
+    }
+    // With a second argument below zero it is zero or below.
+    let s = src(&data, &["COMPUTE I = FUNCTION MOD(N, -4)", "STOP RUN."]);
+    assert!(s
+        .finds("NEO1", "COMPUTE I = FUNCTION MOD(N, -4)")
+        .msg
+        .contains("can be negative"),);
+    src(&data, &["COMPUTE R = FUNCTION MOD(N, -4)", "STOP RUN."]).clean("NEO1");
+    // A second argument that can be zero: "Must not be zero".
+    let s = src(&data, &["COMPUTE R = FUNCTION MOD(N, D)", "STOP RUN."]);
+    let d = s.finds("NEO1", "COMPUTE R = FUNCTION MOD(N, D)");
+    assert!(d.msg.contains("D can be zero here"), "{}", d.msg);
+    src(
+        &data,
+        &[
+            "IF D > 0",
+            "    COMPUTE R = FUNCTION MOD(N, D)",
+            "END-IF",
+            "STOP RUN.",
+        ],
+    )
+    .clean("NEO1");
+    // What is no argument of it.
+    for (stmt, code, what) in [
+        (
+            "COMPUTE R = FUNCTION MOD(RATE, 2)",
+            cobol_neo::diag::SYNTAX,
+            "must be a whole number or an item of whole numbers",
+        ),
+        (
+            "COMPUTE R = FUNCTION MOD(N, 1.5)",
+            cobol_neo::diag::SYNTAX,
+            "must be a whole number or an item of whole numbers",
+        ),
+        (
+            "COMPUTE R = FUNCTION MOD(N, X)",
+            cobol_neo::diag::SYNTAX,
+            "must be a whole number or an item of whole numbers",
+        ),
+        (
+            "COMPUTE R = FUNCTION MOD(N, 0)",
+            cobol_neo::diag::SYNTAX,
+            "the second argument of FUNCTION MOD must not be zero",
+        ),
+        (
+            "COMPUTE R = FUNCTION MOD(N + 1, 2)",
+            UNSUPPORTED,
+            "FUNCTION MOD with an argument that is not a whole number or an item",
+        ),
+        (
+            "MOVE FUNCTION MOD(N, 2) TO R",
+            UNSUPPORTED,
+            "intrinsic functions",
+        ),
+    ] {
+        let s = src(&data, &[stmt, "STOP RUN."]);
+        let d = check_source(&s.text(), Level::Warn)
+            .err()
+            .unwrap_or_else(|| panic!("{} was read", stmt));
+        assert_eq!(d.code, code, "{}: {}", stmt, d.msg);
+        assert!(d.msg.contains(what), "{}: {}", stmt, d.msg);
+    }
+}
+
 // ---- 4: discriminated REDEFINES ----
 
 fn tagged(body: &[&'static str]) -> Src {
@@ -1532,10 +1742,11 @@ fn every_check_switches_with_the_level() {
 
 #[test]
 fn unsupported_constructs_are_errors_with_their_line() {
-    let data: [(&str, &str); 11] = [
+    let data: [(&str, &str); 12] = [
         ("01  A PIC 9(4) COMP-5.", "COMP-5"),
         ("01  A COMP-1.", "COMP-1"),
-        ("01  A PIC ZZ9.", "PICTURE ZZ9"),
+        ("01  A PIC XXBXX.", "an alphanumeric-edited item"),
+        ("01  A PIC ZZV99.", "V with symbols of editing is not read"),
         ("01  A PIC 9(3)V99 SIGN IS LEADING SEPARATE.", "SIGN"),
         ("01  A PIC X(3) JUSTIFIED RIGHT.", "JUSTIFIED"),
         ("01  A PIC 9(19).", "more than 18 digits"),
@@ -1578,7 +1789,10 @@ fn unsupported_constructs_are_errors_with_their_line() {
             "EVALUATE A ALSO A WHEN 1 ALSO 1 CONTINUE END-EVALUATE",
             "ALSO",
         ),
-        ("IF A = 1 NEXT SENTENCE ELSE CONTINUE.", "NEXT SENTENCE"),
+        (
+            "PERFORM 2 TIMES NEXT SENTENCE END-PERFORM",
+            "NEXT SENTENCE other than in place of the statements of an IF",
+        ),
         ("SET A TO 1", "SET"),
         ("MOVE FUNCTION LENGTH(B) TO A", "intrinsic functions"),
         ("GO TO P1 P1 DEPENDING ON A", "DEPENDING"),

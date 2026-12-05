@@ -7,6 +7,7 @@ pub mod cbom;
 pub mod check;
 pub mod copy;
 pub mod diag;
+pub mod edit;
 pub mod emit;
 pub mod interp;
 pub mod lexer;

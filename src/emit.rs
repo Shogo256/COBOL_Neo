@@ -130,6 +130,13 @@ fn expr(e: &Expr, out: &mut Vec<String>) {
             out.push(op.to_string());
             expr(b, out);
         }
+        Expr::Mod(a, b) => {
+            out.extend(words("FUNCTION MOD"));
+            out.push("(".into());
+            expr(a, out);
+            expr(b, out);
+            out.push(")".into());
+        }
     }
 }
 
@@ -1113,6 +1120,7 @@ impl<'a> E<'a> {
                 kind,
             ),
             S::Continue => self.put(col, words("CONTINUE"), line, kind),
+            S::NextSentence => self.put(col, words("NEXT SENTENCE"), line, kind),
             S::SetTrue(list) => {
                 t.push("SET".into());
                 t.extend(list.iter().map(|(_, r)| ref_text(r)));

@@ -370,7 +370,7 @@ fn the_current_date_function_is_moved_as_21_characters() {
             "intrinsic functions",
         ),
         ("MOVE FUNCTION UPPER-CASE(X4) TO X30", "intrinsic functions"),
-        ("COMPUTE N4 = FUNCTION MOD(N8, 7)", "intrinsic functions"),
+        ("COMPUTE N4 = FUNCTION LENGTH(X4)", "intrinsic functions"),
     ] {
         let src = program(data, &format!("           {}.\n", stmt));
         let d = check_source(&src, Level::Warn)

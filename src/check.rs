@@ -398,6 +398,12 @@ struct C<'a> {
     frames: Vec<(usize, usize, Jumps)>,
     /// For a paragraph named in ALTER, where its GO TO may be sent.
     altered: HashMap<usize, Vec<usize>>,
+    /// What NEXT SENTENCE has sent on to the end of the sentence being
+    /// walked, until the paragraph takes it up there.
+    sentence_ends: Vec<State>,
+    /// Inline PERFORM statements around the statement the syntactic pass
+    /// is at.
+    loops: usize,
     cur_para: usize,
     /// Statements the walk has reached, by id.
     reached: Vec<bool>,
@@ -534,6 +540,41 @@ pub fn check_with(p: &Program, options: &Options) -> Analysis {
             copied_at: None,
         });
     }
+    // Two shapes of edited PICTURE that GnuCOBOL 3.2 writes otherwise
+    // than the Language Reference has them.
+    for it in &p.items {
+        let Some(edit) = &it.edit else { continue };
+        let pic = it.pic.clone().unwrap_or_default();
+        let mut note = |msg: String| {
+            diags.push(Diag {
+                line: it.line,
+                sev: Sev::Note,
+                code: GNUCOBOL,
+                msg,
+                fix: String::new(),
+                file: None,
+                copied_at: None,
+            })
+        };
+        if edit.sign_before_currency() {
+            note(format!(
+                "{} (PIC {}) begins with a sign and has the currency symbol next: a + there stands for + or -, and a - for a space or -, by the sign of the number. GnuCOBOL 3.2 writes the sign as it stands in the PICTURE, whatever the number: under it the translation shows {} for every number. With the sign last, or with CR or DB, it writes it rightly",
+                it.name,
+                pic,
+                if matches!(edit.syms.first(), Some(crate::edit::Sym::Plus)) {
+                    "+"
+                } else {
+                    "-"
+                }
+            ));
+        }
+        if edit.comma_before_digits() {
+            note(format!(
+                "{} (PIC {}) has a comma before its first digit position, which is written as a comma; GnuCOBOL 3.2 writes a space there",
+                it.name, pic
+            ));
+        }
+    }
     diags.sort_by(|a, b| (a.line, a.code, &a.msg).cmp(&(b.line, b.code, &b.msg)));
     // Until here a line is a line of the text COPY put together.
     let diags = diags.into_iter().map(|d| p.sources.place(d)).collect();
@@ -559,6 +600,8 @@ fn walk_program<'a>(p: &'a Program, options: &Options, fresh: bool) -> C<'a> {
         jumps: Jumps::default(),
         frames: Vec::new(),
         altered: HashMap::new(),
+        sentence_ends: Vec::new(),
+        loops: 0,
         cur_para: 0,
         reached: vec![false; p.next_stmt_id],
         stack: Vec::new(),
@@ -643,6 +686,8 @@ fn may_divide_by_zero(e: &Expr) -> bool {
         Expr::Bin(a, op, b) => {
             (*op == '/' && !nonzero_number(b)) || may_divide_by_zero(a) || may_divide_by_zero(b)
         }
+        // Not a division that keeps a statement from storing.
+        Expr::Mod(a, b) => may_divide_by_zero(a) || may_divide_by_zero(b),
     }
 }
 
@@ -1079,6 +1124,22 @@ impl<'a> C<'a> {
                         "use PERFORM for a call, an inline PERFORM ... END-PERFORM for a loop, or IF / EVALUATE for a branch".into(),
                     );
                 }
+                S::NextSentence => {
+                    let out_of = if self.loops > 0 {
+                        ": here that is out of the PERFORM it stands in, which is not gone round again"
+                    } else {
+                        ""
+                    };
+                    self.report(
+                        2,
+                        s.line,
+                        format!(
+                            "NEXT SENTENCE: control goes on after the next period, not after END-IF, and leaves every statement it stands in{}",
+                            out_of
+                        ),
+                        "write CONTINUE to go on after the END-IF; to leave what follows undone, put it under the condition".to_string(),
+                    );
+                }
                 S::Alter(a, b) => {
                     self.altered.entry(*a).or_default().push(*b);
                     let (a, b) = (
@@ -1151,9 +1212,12 @@ impl<'a> C<'a> {
                 }
                 _ => {}
             }
+            let looped = matches!(s.kind, S::PerformInline(..)) as usize;
+            self.loops += looped;
             for b in blocks(&s.kind) {
                 self.syntactic_block(b);
             }
+            self.loops -= looped;
         }
     }
 
@@ -2007,6 +2071,31 @@ impl<'a> C<'a> {
                 self.read_expr(a, st, sid, guardable, how);
                 self.read_expr(b, st, sid, guardable, how);
             }
+            Expr::Mod(a, b) => {
+                // The arguments are used as numbers, wherever it stands.
+                self.read_expr(a, st, sid, guardable, Use::Source);
+                self.read_expr(b, st, sid, guardable, Use::Source);
+                // "argument-2 ... Must not be zero."
+                let zero = match self.expr_iv(b, st) {
+                    Some(d) => d.lo.is_zero() || d.hi.is_zero() || d.lo.is_neg() != d.hi.is_neg(),
+                    None => true,
+                };
+                if zero {
+                    let (line, name) = match strip_expr(b) {
+                        Expr::Op(Operand::Ref(r)) => (r.line, r.text.clone()),
+                        _ => (0, "the second argument".to_string()),
+                    };
+                    self.report(
+                        1,
+                        line,
+                        format!(
+                            "{} can be zero here, as the second argument of FUNCTION MOD, which must not be zero: what the function then gives is not defined, and nothing says so",
+                            name
+                        ),
+                        format!("test {} before this statement", name),
+                    );
+                }
+            }
         }
     }
 
@@ -2242,7 +2331,7 @@ impl<'a> C<'a> {
                         seen.pop();
                     }
                 }
-                S::GoTo(_) | S::ExitTo(..) | S::StopRun | S::Goback => return,
+                S::GoTo(_) | S::ExitTo(..) | S::NextSentence | S::StopRun | S::Goback => return,
                 _ => {}
             }
             for r in stored {
@@ -2423,6 +2512,32 @@ impl<'a> C<'a> {
                 let (a, b) = (self.expr_iv(a, st)?, self.expr_iv(b, st)?);
                 Some(combine(&a, *op, &b))
             }
+            // Between zero and the second argument, short of it: so far
+            // from zero at most, on either side.
+            Expr::Mod(_, b) => {
+                let b = self.expr_iv(b, st)?;
+                let far = if b.lo.abs().sub(&b.hi.abs()).is_neg() {
+                    b.hi.abs()
+                } else {
+                    b.lo.abs()
+                };
+                let far = far.sub(&Dec::from_i64(1));
+                let far = if far.is_neg() { Dec::zero() } else { far };
+                Some(Iv {
+                    lo: if b.lo.is_neg() {
+                        far.neg()
+                    } else {
+                        Dec::zero()
+                    },
+                    hi: if b.hi.is_neg() || b.hi.is_zero() {
+                        Dec::zero()
+                    } else {
+                        far
+                    },
+                    scale: 0,
+                    inexact: false,
+                })
+            }
         }
     }
 
@@ -2453,14 +2568,13 @@ impl<'a> C<'a> {
         size_error: Option<bool>,
         what: &str,
     ) {
-        let (digits, scale, signed) = match self.p.items[t.item].kind {
-            Kind::Num {
-                digits,
-                scale,
-                signed,
-            } => (digits, scale, signed),
-            _ => return,
+        // A numeric item, or a numeric-edited one: what its PICTURE has
+        // no place for is dropped the same way.
+        let (digits, scale, signed) = match self.p.items[t.item].shape() {
+            Some(shape) => shape,
+            None => return,
         };
+        let edited = self.p.items[t.item].is_edited();
         if truncated {
             return;
         }
@@ -2545,11 +2659,25 @@ impl<'a> C<'a> {
             );
         }
         if !signed && lo.is_neg() {
+            let (how, fix) = if edited {
+                (
+                    "shows no sign",
+                    format!("give the PICTURE of {} a sign (+, -, CR or DB), or write TRUNCATED after {} to drop the sign on purpose", tn, tn),
+                )
+            } else {
+                (
+                    "is unsigned",
+                    format!("declare {} with S, or write TRUNCATED after {} to drop the sign on purpose", tn, tn),
+                )
+            };
             self.report(
                 1,
                 line,
-                format!("{} can be negative, but {} ({}) is unsigned: the sign is dropped without notice", what, tn, pic),
-                format!("declare {} with S, or write TRUNCATED after {} to drop the sign on purpose", tn, tn),
+                format!(
+                    "{} can be negative, but {} ({}) {}: the sign is dropped without notice",
+                    what, tn, pic, how
+                ),
+                fix,
             );
         }
     }
@@ -2682,13 +2810,29 @@ impl<'a> C<'a> {
         }
     }
 
-    fn walk_para(&mut self, q: usize, st: State) -> State {
+    fn walk_para(&mut self, q: usize, mut st: State) -> State {
         let saved = self.cur_para;
         self.cur_para = q;
         let p = self.p;
-        let out = self.walk_block(&p.paras[q].stmts, st);
+        // A paragraph is sentences: after the period that ends one, what
+        // NEXT SENTENCE sent on from inside it comes together with what
+        // ran through.
+        let first = self.sentence_ends.len();
+        for s in &p.paras[q].stmts {
+            if !st.dead {
+                st = self.walk_stmt(s, st);
+            }
+            if s.period {
+                for sent in self.sentence_ends.split_off(first) {
+                    st = join(&st, &sent);
+                }
+            }
+        }
+        for sent in self.sentence_ends.split_off(first) {
+            st = join(&st, &sent);
+        }
         self.cur_para = saved;
-        out
+        st
     }
 
     fn walk_block(&mut self, stmts: &[Stmt], mut st: State) -> State {
@@ -2705,7 +2849,10 @@ impl<'a> C<'a> {
     fn sweep(&mut self, stmts: &[Stmt], top: &State) {
         for s in stmts {
             if !self.reached[s.id] {
+                let sent = self.sentence_ends.len();
                 self.walk_stmt(s, top.clone());
+                // A NEXT SENTENCE met here goes nowhere that is walked.
+                self.sentence_ends.truncate(sent);
             }
             for b in blocks(&s.kind) {
                 self.sweep(b, top);
@@ -3081,7 +3228,7 @@ impl<'a> C<'a> {
                 S::Accept(r, _) => hits(r),
                 S::PerformInline(_, PerfCtl::Varying { var, .. })
                 | S::PerformPara(_, _, PerfCtl::Varying { var, .. }) => hits(var),
-                S::GoTo(_) | S::ExitTo(..) => leaving,
+                S::GoTo(_) | S::ExitTo(..) | S::NextSentence => leaving,
                 _ => false,
             };
             if direct {
@@ -3144,6 +3291,7 @@ impl<'a> C<'a> {
                     };
                 here || self.divides_by_zero(a, st) || self.divides_by_zero(b, st)
             }
+            Expr::Mod(a, b) => self.divides_by_zero(a, st) || self.divides_by_zero(b, st),
         }
     }
 
@@ -3536,6 +3684,13 @@ impl<'a> C<'a> {
                 st
             }
             S::Alter(..) | S::Exit | S::Continue => st,
+            S::NextSentence => {
+                // On to after the period that ends this sentence: the
+                // paragraph takes it up there.
+                self.sentence_ends.push(st.clone());
+                st.dead = true;
+                st
+            }
             S::ReturnCode(_) => {
                 if let Some(rc) = self.p.return_code {
                     self.store_item(rc, false, &mut st);
@@ -4462,7 +4617,7 @@ pub fn expr_refs<'e>(e: &'e Expr, out: &mut Vec<&'e Ref>) {
         Expr::Op(Operand::Ref(r)) => out.push(r),
         Expr::Op(_) => {}
         Expr::Neg(e) | Expr::Paren(e) => expr_refs(e, out),
-        Expr::Bin(a, _, b) => {
+        Expr::Bin(a, _, b) | Expr::Mod(a, b) => {
             expr_refs(a, out);
             expr_refs(b, out);
         }

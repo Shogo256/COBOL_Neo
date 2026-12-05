@@ -346,3 +346,17 @@ fn validate_names_items_of_one_name_by_their_groups() {
     let t = text(&run_neo("samename.neo.cbl", &[]));
     assert_eq!(t, "INVALID\nINVALID\nVALID 123 456 7\n007\n");
 }
+
+#[test]
+fn next_sentence_goes_on_after_the_period_and_function_mod() {
+    // Out of the loop at 4, past what else stands in the sentence; in a
+    // performed paragraph, on to its next sentence. FUNCTION MOD has the
+    // sign of its second argument: 1, 4, -4, -1 in the table of the
+    // Language Reference.
+    let t = text(&run("nextsentence.cbl", &[]));
+    assert_eq!(
+        t,
+        "IN THE LOOP 01\nIN THE LOOP 02\nIN THE LOOP 03\nAFTER THE PERIOD 04\nNEXT\n\
+         P1 NEXT SENTENCE\n11 5 +001\n-11 5 +004\n11 -5 -004\n-11 -5 -001\nN M +097\nODD\nEVEN\n"
+    );
+}

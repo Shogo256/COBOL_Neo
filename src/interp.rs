@@ -159,6 +159,9 @@ pub struct Trace {
 
 enum Flow {
     Next,
+    /// NEXT SENTENCE: on to after the period that ends the sentence, out
+    /// of every statement on the way.
+    Sentence,
     Goto(usize),
     /// STOP RUN: the run is over, whichever program said so.
     Stop,
@@ -580,6 +583,13 @@ impl<'a> I<'a> {
                 }
                 (_, Some(Lit::Str(s))) => pad(s.as_bytes(), it.size),
                 (_, Some(Lit::Fig(f))) => fill(&fig_bytes(f), it.size),
+                // With no VALUE a numeric-edited item starts as zero
+                // written by its PICTURE, as GnuCOBOL has it; it is storage
+                // that nothing has set, all the same.
+                (Kind::Edited { digits, .. }, None) => match &it.edit {
+                    Some(edit) => edit.write("0".repeat(*digits as usize).as_bytes(), false),
+                    None => vec![b' '; it.size],
+                },
                 _ => vec![b' '; it.size],
             };
             let mut offs = vec![it.offset];
@@ -816,13 +826,11 @@ impl<'a> I<'a> {
     fn store(&mut self, v: &Dec, r: &Ref, mode: Option<Round>, on_size_error: bool) -> R<bool> {
         let off = self.addr(r)?;
         let it = &self.p.items[r.item];
-        let (digits, scale, signed) = match it.kind {
-            Kind::Num {
-                digits,
-                scale,
-                signed,
-            } => (digits, scale, signed),
-            _ => return Err(format!("line {}: {} is not numeric", r.line, it.name)),
+        // A numeric item, or a numeric-edited one: the number is cut to
+        // its digit positions the same way, and then written out.
+        let (digits, scale, signed) = match it.shape() {
+            Some(shape) => shape,
+            None => return Err(format!("line {}: {} is not numeric", r.line, it.name)),
         };
         let (scaled, inexact) = v.to_scale(scale, mode.unwrap_or(Round::Truncation));
         // ROUNDED MODE IS PROHIBITED: a value that does not fit exactly is a
@@ -849,13 +857,24 @@ impl<'a> I<'a> {
         // Zero is stored with a positive sign, whatever sign the value had
         // before its digits were dropped. (GnuCOBOL can store a negative
         // zero there; the two compare and display alike.)
-        let bytes = encode(
-            &it.kind,
-            it.usage,
-            it.size,
-            &mag,
-            neg && signed && !mag.is_zero(),
-        );
+        let bytes = match &it.edit {
+            Some(edit) => {
+                let text = mag.digits();
+                let all = format!(
+                    "{}{}",
+                    "0".repeat((digits as usize).saturating_sub(text.len())),
+                    text
+                );
+                edit.write(all.as_bytes(), neg && signed)
+            }
+            None => encode(
+                &it.kind,
+                it.usage,
+                it.size,
+                &mag,
+                neg && signed && !mag.is_zero(),
+            ),
+        };
         self.mem[off..off + it.size].copy_from_slice(&bytes);
         self.wr(off, it.size);
         Ok(false)
@@ -917,6 +936,29 @@ impl<'a> I<'a> {
                     '*' => Some(a.mul(&b)),
                     _ => a.div(&b),
                 }
+            }
+            Expr::Mod(a, b) => {
+                let (a, b) = match (self.eval(a, line)?, self.eval(b, line)?) {
+                    (Some(a), Some(b)) => (a, b),
+                    _ => return Ok(None),
+                };
+                // "argument-1 - (argument-2 * FUNCTION INTEGER (argument-1
+                // / argument-2))", INTEGER being the greatest whole number
+                // not above: what is left has the sign of the second.
+                let (x, _) = a.to_scale(0, Round::Truncation);
+                let (y, _) = b.to_scale(0, Round::Truncation);
+                let (_, r) = x.divrem(&y).ok_or_else(|| {
+                    format!(
+                        "line {}: FUNCTION MOD with a second argument of zero, which it must not be: what it gives is not defined",
+                        line
+                    )
+                })?;
+                let r = if !r.is_zero() && r.is_neg() != y.is_neg() {
+                    r.add(&y)
+                } else {
+                    r
+                };
+                Some(Dec { v: r, scale: 0 })
             }
         })
     }
@@ -1093,6 +1135,18 @@ impl<'a> I<'a> {
                 let v = self.operand_num(src, line)?;
                 self.store(&v, dst, None, false)?;
             }
+            // Into a numeric-edited item a number is moved, and written
+            // out by the PICTURE.
+            (Kind::Edited { .. }, Operand::Num(_))
+            | (Kind::Edited { .. }, Operand::Fig(Fig::Zero)) => {
+                let v = self.operand_num(src, line)?;
+                self.store(&v, dst, None, false)?;
+            }
+            (Kind::Edited { .. }, Operand::Ref(r)) if self.p.items[r.item].is_num() => {
+                let v = self.num_of(r)?;
+                self.store(&v, dst, None, false)?;
+            }
+            (Kind::Edited { .. }, _) => return undefined("what is not a number"),
             (Kind::Num { .. }, Operand::Ref(r)) => match self.p.items[r.item].kind {
                 Kind::Num { .. } => {
                     let v = self.num_of(r)?;
@@ -1130,6 +1184,9 @@ impl<'a> I<'a> {
                 Kind::Group => {
                     let b = self.bytes_of(r)?;
                     self.put_bytes(dst, &Val::Bytes(b))?;
+                }
+                Kind::Edited { .. } => {
+                    return undefined("a numeric-edited item (de-editing is not read)")
                 }
             },
             (Kind::Num { .. }, Operand::Str(s)) => {
@@ -1679,8 +1736,8 @@ impl<'a> I<'a> {
                 break Flow::Back;
             }
             self.cur_para = pc;
-            match self.block(&p.paras[pc].stmts)? {
-                Flow::Next => {
+            match self.sentences(&p.paras[pc].stmts)? {
+                Flow::Next | Flow::Sentence => {
                     if pc == end {
                         break Flow::Next;
                     }
@@ -1694,6 +1751,25 @@ impl<'a> I<'a> {
         self.cur_para = saved;
         self.depth -= 1;
         Ok(flow)
+    }
+
+    /// The statements of a paragraph, which are sentences: NEXT SENTENCE
+    /// goes on after the statement that the period follows.
+    fn sentences(&mut self, stmts: &[Stmt]) -> R<Flow> {
+        let mut k = 0;
+        while k < stmts.len() {
+            match self.stmt(&stmts[k])? {
+                Flow::Next => k += 1,
+                Flow::Sentence => {
+                    while k < stmts.len() && !stmts[k].period {
+                        k += 1;
+                    }
+                    k += 1;
+                }
+                other => return Ok(other),
+            }
+        }
+        Ok(Flow::Next)
     }
 
     fn block(&mut self, stmts: &[Stmt]) -> R<Flow> {
@@ -2455,14 +2531,21 @@ impl<'a> I<'a> {
                     let (base, len) = self.arg_span(r)?;
                     for e in self.p.initialize_set(r.item) {
                         let it = &self.p.items[e];
-                        let bytes = match it.kind {
-                            Kind::Num { .. } => encode(
+                        let bytes = match (&it.kind, &it.edit) {
+                            (Kind::Num { .. }, _) => encode(
                                 &it.kind,
                                 it.usage,
                                 it.size,
                                 &BigInt::parse("0").expect("zero"),
                                 false,
                             ),
+                            // "ZERO is the implied sending item for
+                            // receiving items of category numeric or
+                            // numeric-edited": zero, as the PICTURE
+                            // writes it.
+                            (Kind::Edited { digits, .. }, Some(edit)) => {
+                                edit.write("0".repeat(*digits as usize).as_bytes(), false)
+                            }
                             _ => vec![b' '; it.size],
                         };
                         for off in self.p.occurrences(e) {
@@ -2489,6 +2572,7 @@ impl<'a> I<'a> {
                 }
             }
             S::Exit | S::Continue => {}
+            S::NextSentence => return Ok(Flow::Sentence),
             S::SetTrue(list) => {
                 for (cid, r) in list {
                     let target = Ref {
