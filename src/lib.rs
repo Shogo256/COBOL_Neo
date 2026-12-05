@@ -78,11 +78,13 @@ pub fn check_source_in(
     library: &dyn copy::Library,
     options: &Options,
 ) -> Result<Checked, Diag> {
-    on_a_deep_stack(|| {
-        let program = parser::parse_in(src, library)?;
-        let analysis = check::check_with(&program, options);
-        Ok(Checked { program, analysis })
-    })
+    on_a_deep_stack(|| check_here(src, library, options))
+}
+
+fn check_here(src: &str, library: &dyn copy::Library, options: &Options) -> Result<Checked, Diag> {
+    let program = parser::parse_in(src, library)?;
+    let analysis = check::check_with(&program, options);
+    Ok(Checked { program, analysis })
 }
 
 /// Translate a source to plain COBOL. With any error, the errors and
@@ -102,11 +104,12 @@ pub fn build_in(
     library: &dyn copy::Library,
     options: &Options,
 ) -> Result<Built, Vec<Diag>> {
-    let checked = check_source_in(src, library, options).map_err(|d| vec![d])?;
-    if checked.analysis.diags.iter().any(|d| d.sev == Sev::Error) {
-        return Err(checked.analysis.diags);
-    }
+    // One stack for the reading, the checks and the translation.
     on_a_deep_stack(|| {
+        let checked = check_here(src, library, options).map_err(|d| vec![d])?;
+        if checked.analysis.diags.iter().any(|d| d.sev == Sev::Error) {
+            return Err(checked.analysis.diags);
+        }
         let lowered = lower::lower_with(&checked.program, &checked.analysis, options.keep_gnucobol);
         let output = emit::emit(&lowered, source_name);
         Ok(Built {
