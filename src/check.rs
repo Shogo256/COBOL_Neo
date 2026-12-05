@@ -540,7 +540,7 @@ pub fn check_with(p: &Program, options: &Options) -> Analysis {
             copied_at: None,
         });
     }
-    // Two shapes of edited PICTURE that GnuCOBOL 3.2 writes otherwise
+    // The shapes of edited PICTURE that GnuCOBOL 3.2 writes otherwise
     // than the Language Reference has them.
     for it in &p.items {
         let Some(edit) = &it.edit else { continue };
@@ -558,7 +558,7 @@ pub fn check_with(p: &Program, options: &Options) -> Analysis {
         };
         if edit.sign_before_currency() {
             note(format!(
-                "{} (PIC {}) begins with a sign and has the currency symbol next: a + there stands for + or -, and a - for a space or -, by the sign of the number. GnuCOBOL 3.2 writes the sign as it stands in the PICTURE, whatever the number: under it the translation shows {} for every number. With the sign last, or with CR or DB, it writes it rightly",
+                "{} (PIC {}) begins with a sign and has the currency symbol after it: a + there stands for + or -, and a - for a space or -, by the sign of the number. GnuCOBOL 3.2 writes the sign as it stands in the PICTURE, whatever the number: under it the translation shows {} for every number. With the sign last, or with CR or DB, it writes it rightly",
                 it.name,
                 pic,
                 if matches!(edit.syms.first(), Some(crate::edit::Sym::Plus)) {
@@ -573,6 +573,29 @@ pub fn check_with(p: &Program, options: &Options) -> Analysis {
                 "{} (PIC {}) has a comma before its first digit position, which is written as a comma; GnuCOBOL 3.2 writes a space there",
                 it.name, pic
             ));
+        }
+        if edit.zero_or_slash_in_string() {
+            note(format!(
+                "{} (PIC {}) has a 0 or a / inside its string of Z, * or floating characters, or just after it. That 0 or / is part of the string, as a comma or a B there is: it is not written while the number has not begun. GnuCOBOL 3.2 writes it always: under it the translation shows a 0 or a / before a number that has fewer digits",
+                it.name, pic
+            ));
+        }
+        if edit.insertion_after_point() {
+            note(format!(
+                "{} (PIC {}) has a comma or a B after its decimal point, among digit positions that are all Z, * or floating characters. After the point everything is written as it stands. GnuCOBOL 3.2 writes a 0 in place of that comma or B while the digits before it are zeros: under it the translation shows another number (.04 for 0.4 in ZZ.BZ)",
+                it.name, pic
+            ));
+        }
+        match edit.currency_before_sign() {
+            Some(false) => note(format!(
+                "{} (PIC {}) is a floating currency symbol with no 9 and a + or - last. GnuCOBOL 3.2 takes the last $ before the sign for a currency symbol that stands last: under it the translation shows a $ among the digits and no sign ($4$6 for 456 in $$$+). With a 9 before the sign, or with CR or DB, it writes it rightly",
+                it.name, pic
+            )),
+            Some(true) => note(format!(
+                "{} (PIC {}) is a floating currency symbol that goes on after the decimal point, with a sign last. GnuCOBOL 3.2 takes the last $ before the sign for a currency symbol that stands last, and refuses this PICTURE: the translation will not compile under it",
+                it.name, pic
+            )),
+            None => {}
         }
     }
     diags.sort_by(|a, b| (a.line, a.code, &a.msg).cmp(&(b.line, b.code, &b.msg)));
@@ -2575,12 +2598,41 @@ impl<'a> C<'a> {
             None => return,
         };
         let edited = self.p.items[t.item].is_edited();
-        if truncated {
-            return;
-        }
         let tn = t.text.clone();
         let pic = self.pic(t.item);
         let frac_loss = iv.inexact || iv.scale > scale;
+        if truncated {
+            // Digits dropped on purpose. Of an edited item what is left is
+            // then edited; GnuCOBOL 3.2 edits some such items by the digits
+            // it dropped, and nothing else says so here.
+            if let Some(edit) = self.p.items[t.item].edit.as_deref() {
+                let limit = pow10(digits - scale);
+                let over = iv.hi.cmp(&limit) != Ordering::Less
+                    || iv.lo.cmp(&limit.neg()) != Ordering::Greater;
+                let gives_way = edit
+                    .syms
+                    .iter()
+                    .any(|s| matches!(s, crate::edit::Sym::Supp | crate::edit::Sym::Float));
+                if (over || frac_loss) && (gives_way || edit.signed) {
+                    let d = Diag {
+                        line,
+                        sev: Sev::Note,
+                        code: GNUCOBOL,
+                        msg: format!(
+                            "{} ({}) is given {} cut to its digit positions, as TRUNCATED says. What is left is then edited: zeros in front are left out, and a number of which no digit is left is zero. GnuCOBOL 3.2 edits some such items by the digits it dropped: under it the translation can show a zero in front, or a sign, where there is none (-Z999 given 90521 shows 0521, and 999- given -0.5 shows 000-)",
+                            tn, pic, what
+                        ),
+                        fix: String::new(),
+                        file: None,
+                        copied_at: None,
+                    };
+                    if !self.diags.contains(&d) {
+                        self.diags.push(d);
+                    }
+                }
+            }
+            return;
+        }
         if frac_loss && !rounded {
             let have = if iv.inexact {
                 "a quotient with any number of fraction digits".to_string()

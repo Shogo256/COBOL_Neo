@@ -307,12 +307,75 @@ impl Edit {
     }
 
     /// True for a PICTURE that begins with + or - and has the currency
-    /// symbol next: GnuCOBOL 3.2 writes that sign as it stands in the
-    /// PICTURE, whatever the sign of the number.
+    /// symbol after it, next or further on: GnuCOBOL 3.2 writes that sign
+    /// as it stands in the PICTURE, whatever the sign of the number.
     pub fn sign_before_currency(&self) -> bool {
         matches!(self.syms.first(), Some(Sym::Plus | Sym::Minus))
-            && matches!(self.syms.get(1), Some(Sym::Dollar | Sym::Float))
-            && (self.syms.get(1) == Some(&Sym::Dollar) || self.float == Some(b'$'))
+            && (self.syms.contains(&Sym::Dollar) || self.float == Some(b'$'))
+    }
+
+    /// True for a PICTURE with a 0 or a / inside its string of Z, * or
+    /// floating characters, or just after it, and a digit position further
+    /// on. Such a 0 or / is part of the string, and is not written while
+    /// the number has not begun; GnuCOBOL 3.2 writes it always.
+    pub fn zero_or_slash_in_string(&self) -> bool {
+        let mut in_string = false;
+        for (k, s) in self.syms.iter().enumerate() {
+            match s {
+                Sym::Supp | Sym::Float => in_string = true,
+                Sym::Nine | Sym::Point => return false,
+                Sym::Zero | Sym::Slash if in_string => {
+                    return self.syms[k + 1..]
+                        .iter()
+                        .any(|s| matches!(s, Sym::Nine | Sym::Supp | Sym::Float));
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
+    /// True for a PICTURE whose digit positions are all Z, * or floating
+    /// characters and that has a comma or a B after its decimal point with
+    /// a digit position after it. Past the point everything is written as
+    /// it stands; GnuCOBOL 3.2 writes a 0 for that comma or B while the
+    /// digits before it are zeros.
+    pub fn insertion_after_point(&self) -> bool {
+        if !self.all {
+            return false;
+        }
+        let Some(p) = self.syms.iter().position(|s| *s == Sym::Point) else {
+            return false;
+        };
+        (p..self.syms.len()).any(|k| {
+            matches!(self.syms[k], Sym::Comma | Sym::Blank)
+                && self.syms[k + 1..]
+                    .iter()
+                    .any(|s| matches!(s, Sym::Supp | Sym::Float))
+        })
+    }
+
+    /// For a PICTURE of a floating currency symbol with no 9 and a sign
+    /// after it: what GnuCOBOL 3.2 makes of it. It takes the last $ before
+    /// the sign for a currency symbol of another kind, one that stands
+    /// last. `Some(false)`: it writes the item wrongly (a + or - last).
+    /// `Some(true)`: it refuses the PICTURE (the string goes on past the
+    /// decimal point, with + - CR or DB last).
+    pub fn currency_before_sign(&self) -> Option<bool> {
+        if self.float != Some(b'$') || self.syms.contains(&Sym::Nine) {
+            return None;
+        }
+        let last = self.syms.last()?;
+        let past_point = self
+            .syms
+            .iter()
+            .position(|s| *s == Sym::Point)
+            .is_some_and(|p| self.syms[p..].contains(&Sym::Float));
+        match last {
+            Sym::Plus | Sym::Minus | Sym::Cr2 | Sym::Db2 if past_point => Some(true),
+            Sym::Plus | Sym::Minus => Some(false),
+            _ => None,
+        }
     }
 
     /// True for a PICTURE with a comma before its first digit position:
@@ -546,6 +609,62 @@ mod tests {
         assert_eq!(written("---,--9", "-42"), "    -42");
         assert_eq!(written("---,--9", "42"), "     42");
         assert_eq!(written("+++,++9", "1234"), " +1,234");
+    }
+
+    /// The shapes that GnuCOBOL 3.2 writes otherwise, each told from the
+    /// shapes beside it that it writes the same (measured; see
+    /// tests/gnucobol_differences.rs and the random PICTUREs of
+    /// tests/stress.rs).
+    #[test]
+    fn the_shapes_that_gnucobol_writes_otherwise() {
+        let e = |pic: &str| parse(pic).unwrap_or_else(|m| panic!("{}: {}", pic, m));
+        for pic in ["-$999.99", "+$$$9.99", "-/$$9", "-0$$9", "-B$$9", "+$$,$$9"] {
+            assert!(e(pic).sign_before_currency(), "{}", pic);
+        }
+        for pic in ["$99-", "$$9-", "-999", "$$$9.99CR", "+++9"] {
+            assert!(!e(pic).sign_before_currency(), "{}", pic);
+        }
+        for pic in [
+            "ZZ0ZZ9", "ZZ/ZZ9", "**0**9", "--/--9", "$$0$$9", "ZZ/ZZ/ZZ", "ZZZ09", "ZZZ/9", "-0-",
+            "ZZ0.99", "ZZB0Z9",
+        ] {
+            assert!(e(pic).zero_or_slash_in_string(), "{}", pic);
+        }
+        for pic in [
+            "ZZ,ZZ9",
+            "ZZBZZ9",
+            "ZZZ0",
+            "ZZZ/",
+            "--/",
+            "0ZZ9",
+            "/ZZ9",
+            "$0ZZ9",
+            "ZZ9/99",
+            "ZZ.0Z",
+            "Z9/99/99",
+            "99/99/9999",
+        ] {
+            assert!(!e(pic).zero_or_slash_in_string(), "{}", pic);
+        }
+        for pic in ["ZZ.ZBZ", "--.-,-", "**.*B*", "$$.$B$", "ZZ.BZ", "ZZ.,Z"] {
+            assert!(e(pic).insertion_after_point(), "{}", pic);
+        }
+        for pic in [
+            "ZZ.9B9", "99.9B9", "ZZ.ZB", "ZZ.Z0Z", "ZZ.Z/Z", "ZZBZZ.ZZ", "ZZ,ZZZ",
+        ] {
+            assert!(!e(pic).insertion_after_point(), "{}", pic);
+        }
+        for pic in ["$$$+", "$$$-", "$$$B+", "$$$,$$$-"] {
+            assert_eq!(e(pic).currency_before_sign(), Some(false), "{}", pic);
+        }
+        for pic in ["$$$.$$+", "$$$.$$CR", "$$$$.$0-", "$$$.$B$DB"] {
+            assert_eq!(e(pic).currency_before_sign(), Some(true), "{}", pic);
+        }
+        for pic in [
+            "$$$CR", "$$$DB", "$$$9+", "$$$.99-", "$$$B9-", "$$$.$$", "+++", "ZZZ-", "$99-",
+        ] {
+            assert_eq!(e(pic).currency_before_sign(), None, "{}", pic);
+        }
     }
 
     #[test]

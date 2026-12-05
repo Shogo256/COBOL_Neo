@@ -1119,7 +1119,7 @@ fn what_a_run_does_the_checks_have_reported() {
         let src = program(seed);
         sentences += src.contains("NEXT SENTENCE") as u64;
         modulos += src.contains("FUNCTION MOD") as u64;
-        edited += (src.contains(" TO ED1") || src.contains(" TO ED2")) as u64;
+        edited += src.contains(" TO ED") as u64;
         let fail = |what: String| -> ! {
             panic!("seed {}: {}\n---- the program ----\n{}", seed, what, src)
         };
@@ -1208,6 +1208,258 @@ fn what_a_run_does_the_checks_have_reported() {
             && modulos > 0
             && edited > 0,
         "the generator should reach every kind of run"
+    );
+}
+
+// ---- numeric-edited PICTUREs made at random ----
+
+/// A numeric-edited PICTURE made at random: a sign (first, last, CR, DB
+/// or floating) or none, a currency symbol (by itself or floating) or
+/// none, leading positions of Z, * or the floating character, 9s, a
+/// decimal point, and , B 0 / put in among them. With it, how many digit
+/// positions it has before and after the point.
+fn edited_picture(r: &mut Rng) -> (String, usize, usize) {
+    const INS: [char; 4] = [',', 'B', '0', '/'];
+    let sign = *r.pick(&["", "", "", "+L", "-L", "+T", "-T", "CR", "DB", "+F", "-F"]);
+    let floating_sign = sign.ends_with('F');
+    let cur = if floating_sign {
+        ""
+    } else {
+        *r.pick(&["", "", "", "$", "$F"])
+    };
+    let floatc: Option<char> = if floating_sign {
+        sign.chars().next()
+    } else if cur == "$F" {
+        Some('$')
+    } else {
+        None
+    };
+    let lead: Option<char> = floatc.or(*r.pick(&[Some('Z'), Some('Z'), Some('*'), None]));
+    let mut n_lead = if lead.is_some() {
+        1 + r.below(6) as usize
+    } else {
+        0
+    };
+    let mut n_nine = r.below(6) as usize;
+    let n_frac = *r.pick(&[0usize, 0, 1, 2, 2, 3, 4]);
+    if n_lead + n_nine == 0 {
+        n_nine = 1;
+    }
+    // GnuCOBOL 3.2 refuses a floating currency symbol of two characters
+    // with something between them and no 9 after ("$,$"): it takes the
+    // second for a currency symbol that stands last. Three and more it
+    // reads as a string.
+    if floatc == Some('$') && n_nine == 0 && n_lead < 2 {
+        n_lead = 2;
+    }
+    let all = lead.is_some() && n_nine == 0 && n_frac > 0 && r.chance(50);
+    let mut pos: Vec<char> = Vec::new();
+    pos.extend(floatc);
+    if let Some(l) = lead {
+        pos.extend(std::iter::repeat_n(l, n_lead));
+    }
+    pos.extend(std::iter::repeat_n('9', n_nine));
+    let mut body = String::new();
+    if r.chance(8) {
+        body.push(*r.pick(&INS));
+    }
+    for (k, p) in pos.iter().enumerate() {
+        body.push(*p);
+        if k + 1 < pos.len() && r.chance(22) {
+            body.push(*r.pick(&INS));
+        }
+    }
+    if n_frac > 0 {
+        body.push('.');
+        for k in 0..n_frac {
+            body.push(if all { lead.expect("a string") } else { '9' });
+            if k + 1 < n_frac && r.chance(if all { 30 } else { 8 }) {
+                body.push(*r.pick(&INS));
+            }
+        }
+    }
+    if r.chance(6) {
+        body.push(*r.pick(&['B', '0', '/']));
+    }
+    if cur == "$" {
+        body.insert(0, '$');
+    }
+    match sign {
+        "+L" | "-L" => body.insert(0, sign.chars().next().expect("a sign")),
+        "+T" | "-T" => body.push(sign.chars().next().expect("a sign")),
+        "CR" | "DB" => body.push_str(sign),
+        _ => {}
+    }
+    (body, n_lead + n_nine, n_frac)
+}
+
+/// A numeric literal that an item of `ni` and `nf` digit positions has
+/// room for on both sides of the point.
+fn fitting_number(r: &mut Rng, ni: usize, nf: usize) -> String {
+    let a = r.below(ni as u64 + 1) as usize;
+    let b = r.below(nf as u64 + 1) as usize;
+    let digits =
+        |r: &mut Rng, n: usize| -> Vec<u8> { (0..n).map(|_| b'0' + r.below(10) as u8).collect() };
+    let mut i = digits(r, a);
+    let mut f = digits(r, b);
+    // Zeros in front, a whole part of zeros, a fraction of zeros.
+    if a > 1 && r.chance(30) {
+        let z = 1 + r.below(a as u64 - 1) as usize;
+        i[..z].fill(b'0');
+    }
+    if r.chance(10) {
+        i.fill(b'0');
+    }
+    if r.chance(10) {
+        f.fill(b'0');
+    }
+    // A number that begins after the point, and not at once.
+    if r.chance(15) {
+        i.fill(b'0');
+        if let Some(d) = f.first_mut() {
+            *d = b'0';
+        }
+    }
+    let zero = i.iter().chain(f.iter()).all(|d| *d == b'0');
+    let mut lit = String::new();
+    if !zero && r.chance(40) {
+        lit.push('-');
+    }
+    if i.is_empty() {
+        lit.push('0');
+    }
+    lit.push_str(std::str::from_utf8(&i).expect("digits"));
+    if !f.is_empty() {
+        lit.push('.');
+        lit.push_str(std::str::from_utf8(&f).expect("digits"));
+    }
+    lit
+}
+
+/// One program that moves each number into its item and displays the
+/// item: the reference interpreter and GnuCOBOL must write the same.
+fn edited_programs_agree(name: &str, batch: &[(String, Vec<String>)]) {
+    let mut src = String::from(
+        "       IDENTIFICATION DIVISION.\n       PROGRAM-ID. EDITED.\n       DATA DIVISION.\n       WORKING-STORAGE SECTION.\n",
+    );
+    for (k, (pic, _)) in batch.iter().enumerate() {
+        src.push_str(&format!("       01  E{} PIC {}.\n", k, pic));
+    }
+    src.push_str("       PROCEDURE DIVISION.\n       MAIN-PARA.\n");
+    for (k, (_, numbers)) in batch.iter().enumerate() {
+        for v in numbers {
+            src.push_str(&format!(
+                "           MOVE {} TO E{}\n           DISPLAY \"[\" E{} \"]\"\n",
+                v, k, k
+            ));
+        }
+    }
+    src.push_str("           STOP RUN.\n");
+    let built = cobol_neo::build(&src, "edited.cbl", Level::Warn)
+        .unwrap_or_else(|d| panic!("{}: not translated: {:#?}\n{}", name, d, src));
+    // What the test took to be written the same has no note.
+    assert!(
+        built
+            .diags
+            .iter()
+            .all(|d| d.code != cobol_neo::diag::GNUCOBOL),
+        "{}: a note for GnuCOBOL at an item the test took to have none",
+        name
+    );
+    let dir = common::workdir(name);
+    let (rd, gd) = (dir.join("reference"), dir.join("gnucobol"));
+    std::fs::create_dir_all(&rd).unwrap();
+    std::fs::create_dir_all(&gd).unwrap();
+    let reference = common::run_reference(&built.lowered, &rd, &[]);
+    let gnu = common::run_cobol(&built.output.cobol, &gd, &[]);
+    let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+    let (ours, theirs) = (text(&reference.stdout), text(&gnu.stdout));
+    let (mut ours, mut theirs) = (ours.lines(), theirs.lines());
+    for (pic, numbers) in batch {
+        for v in numbers {
+            let (a, b) = (ours.next(), theirs.next());
+            assert!(
+                a.is_some() && a == b,
+                "{}: PIC {} with {} moved to it: the reference interpreter writes {:?}, GnuCOBOL {:?}",
+                name,
+                pic,
+                v,
+                a,
+                b
+            );
+        }
+    }
+    assert_eq!(reference.code, gnu.code, "{}: the exit status", name);
+}
+
+/// Numeric-edited PICTUREs made at random, and numbers that fit them
+/// moved in. Where COBOL Neo has no note for GnuCOBOL at the item, the
+/// reference interpreter and GnuCOBOL 3.2 must write the same; so a shape
+/// that GnuCOBOL writes otherwise, and that no note names, fails here.
+/// (Numbers that do not fit are another matter: see the differences.)
+#[test]
+fn edited_pictures_made_at_random_are_written_as_gnucobol_writes_them() {
+    let s = strength();
+    let start = Instant::now();
+    let mut r = Rng::new(24_000_000);
+    // A sign before the currency symbol; a comma before the digits; a 0
+    // or a / in the string; a comma or a B after the point; a floating
+    // currency symbol up to a sign.
+    let mut noted = [0u64; 5];
+    let (mut compared, mut programs, mut moves) = (0u64, 0u64, 0u64);
+    let mut batch: Vec<(String, Vec<String>)> = Vec::new();
+    for k in 0..s.programs {
+        let (pic, ni, nf) = edited_picture(&mut r);
+        let e = cobol_neo::edit::parse(&pic)
+            .unwrap_or_else(|m| panic!("the generator made PIC {}: {}", pic, m));
+        assert_eq!(
+            ((e.digits - e.scale) as usize, e.scale as usize),
+            (ni, nf),
+            "PIC {}",
+            pic
+        );
+        let kinds = [
+            e.sign_before_currency(),
+            e.comma_before_digits(),
+            e.zero_or_slash_in_string(),
+            e.insertion_after_point(),
+            e.currency_before_sign().is_some(),
+        ];
+        for (n, kind) in noted.iter_mut().zip(kinds) {
+            *n += kind as u64;
+        }
+        if !kinds.contains(&true) {
+            let mut numbers = vec!["0".to_string(), "1".to_string()];
+            for _ in 0..8 {
+                numbers.push(fitting_number(&mut r, ni, nf));
+            }
+            moves += numbers.len() as u64;
+            compared += 1;
+            batch.push((pic, numbers));
+        }
+        if batch.len() == 50 || (k + 1 == s.programs && !batch.is_empty()) {
+            programs += 1;
+            edited_programs_agree(&format!("stress-edited-{}", programs), &batch);
+            batch.clear();
+        }
+    }
+    println!(
+        "stress ({}): {} numeric-edited PICTUREs made at random in {:.1} s: {} have no note, and {} numbers moved into them were written by GnuCOBOL as by the reference interpreter ({} programs); the others have a note: {} a sign before the currency symbol, {} a comma before the digits, {} a 0 or a / in the string, {} a comma or a B after the point, {} a floating currency symbol up to a sign",
+        s.name,
+        s.programs,
+        start.elapsed().as_secs_f64(),
+        compared,
+        moves,
+        programs,
+        noted[0],
+        noted[1],
+        noted[2],
+        noted[3],
+        noted[4]
+    );
+    assert!(
+        compared > 0 && noted[0] > 0 && noted[2] > 0,
+        "the generator should make PICTUREs with a note and without"
     );
 }
 

@@ -199,7 +199,8 @@ Each finding gives its line, the reason, and a way to put it right.
    a switch of the program's own says so. A switch is an elementary
    item, outside any table, that is given literals (by MOVE, or SET of a
    condition name; ZERO and SPACE count as literals) and tested against
-   them (by = and NOT =, a condition name of one value, or EVALUATE). Where two ways through the program come together, one on
+   them (by = and NOT =, a condition name of one value, or EVALUATE).
+   Where two ways through the program come together, one on
    which the switch was given a value and the other not, the checks keep
    what was set on that way as true whenever the switch holds that value.
    So a switch that the AT END of the READ sets is followed, and one set
@@ -218,7 +219,8 @@ Each finding gives its line, the reason, and a way to put it right.
    reported once.
 7. **NEO7, subscript range.** A subscript that is always outside its
    table is a finding (and at `warn`, where the program is translated all
-   the same, it gets the check too). One that cannot be decided gets a range check in
+   the same, it gets the check too). One that cannot be decided gets a
+   range check in
    the generated COBOL (a note, not a finding); in range it changes
    nothing, out of range it displays a message and stops with
    RETURN-CODE 16. Where no check can be placed (the subscript is in the
@@ -524,7 +526,8 @@ Each of these is an error naming the line; nothing is skipped silently.
   CICS; of CALL: BY VALUE, RETURNING, OMITTED, ADDRESS OF and LENGTH
   OF, and numeric literals and figurative constants as arguments; the
   LOCAL-STORAGE SECTION; ENTRY; RECURSIVE, EXTERNAL and GLOBAL; nested
-  programs, and several programs in one source; DECLARATIVES, and sections with a segment
+  programs, and several programs in one source; DECLARATIVES, and
+  sections with a segment
   number (`SECTION 50.`); EXIT PERFORM.
 - USAGE COMP-1, COMP-2, COMP-5, INDEX, POINTER; IS NUMERIC of a binary
   item; an alphanumeric item in a group that is BINARY; the compiler
@@ -716,7 +719,8 @@ GnuCOBOL; a literal with small letters gets a note, `NEO-GNUCOBOL`.
 **The reference interpreter** runs a CALL when it is given the called
 programs (`cobneo run MAIN.cbl SUB.cbl ...`). A called program keeps its
 storage and its open files from one CALL to the next, until CANCEL;
-RETURN-CODE is one for the whole run (see above); STOP RUN in any program ends the
+RETURN-CODE is one for the whole run (see above); STOP RUN in any
+program ends the
 run, and the end of a called program goes back. The arguments are
 copied in, and those passed BY REFERENCE copied back, which is the same
 as working on the caller's storage as long as no storage is passed
@@ -787,11 +791,12 @@ monitor of the stress tests) is recorded for the first program only.
   belonging to the DISPLAY (see the seventh difference below). COBOL
   Neo reads it as IBM does and closes such a DISPLAY with END-DISPLAY,
   so that GnuCOBOL reads the same.
-- Numeric-edited items are written as they stand. Two shapes of their
+- Numeric-edited items are written as they stand. Five shapes of their
   PICTURE come out otherwise under GnuCOBOL 3.2 than the Language
-  Reference has them (the fourteenth and fifteenth differences below: a
-  sign with the currency symbol next, and a comma before the first
-  digit position); a note, `NEO-GNUCOBOL`, stands at each such item.
+  Reference has them (the fourteenth to the eighteenth differences
+  below); a note, `NEO-GNUCOBOL`, stands at each such item. And where a
+  MOVE into such an item drops digits because TRUNCATED says so, a note
+  stands at the MOVE (the nineteenth).
 - Binary items are written as they stand. GnuCOBOL with `-std=default`
   gives a binary item of one or two digits one byte, where IBM (and
   COBOL Neo's interpreter) gives two: a translation that has such an
@@ -869,7 +874,8 @@ expansion to ICSF and PKCS #11 are planned for 1.2.
 ## Verification
 
 Measured on 2026-12-06, Linux x86-64, rustc 1.99.1, `cobc (GnuCOBOL) 3.2.0`
-with `-std=default -fbinary-size=2-4-8`, cyclonedx-cli 0.30.0. `cargo test` runs 282 tests; all
+with `-std=default -fbinary-size=2-4-8`, cyclonedx-cli 0.30.0.
+`cargo test` runs 288 tests; all
 pass.
 
 Wherever a suite below runs a translation both in the reference
@@ -880,7 +886,7 @@ COBOL it writes").
 
 | Suite | Tests | What it shows |
 |---|---|---|
-| `src` (unit) | 25 | decimal arithmetic against i128, rounding modes, the lexer, the numbering of lines through copybooks, the reserved words, the table of ICSF entry points; numeric editing: the 30 examples of the Language Reference, and 17 pictures that are none |
+| `src` (unit) | 26 | decimal arithmetic against i128, rounding modes, the lexer, the numbering of lines through copybooks, the reserved words, the table of ICSF entry points; numeric editing: the 30 examples of the Language Reference, 17 pictures that are none, and the shapes GnuCOBOL writes otherwise told from those beside them |
 | `tests/accept.rs` | 6 | FUNCTION CURRENT-DATE at three instants, moved whole and in part, three ways that agree, with the digits let go to a number and five things refused; ACCEPT: the date and the time at five instants (a leap day, the last second of a year, the first day of a century) and four inputs (lines cut and filled out, an empty one, none), each run three ways that agree, GnuCOBOL being given the same date and input; digits dropped, and reported; an UNTRUSTED record accepted into; six things refused |
 | `tests/binary.rs` | 7 | binary items: every spelling and size written to a file and compared byte for byte with what GnuCOBOL writes; stores cut to the PICTURE, and reported; group moves; VALIDATE of a binary item; a value past the PICTURE stopping the interpreter; seven things refused; the note for GnuCOBOL |
 | `tests/call.rs` | 12 | CALL and the LINKAGE SECTION: five sets of programs run three ways that agree (the translations in the reference interpreter and, in one executable, under GnuCOBOL; and the sources as they stand under GnuCOBOL), with BY REFERENCE and BY CONTENT, storage kept and cancelled, nested calls, STOP RUN and RETURN-CODE from a called program, RETURN-CODE read after a CALL, a called program with a file; what the checks take a CALL to do; 19 things refused; seven things COBOL does not define, stopping the interpreter |
@@ -889,13 +895,13 @@ COBOL it writes").
 | `tests/differential.rs` | 20 | 19 written programs and the README example: the reference interpreter and the generated COBOL under GnuCOBOL display the same, leave the same files, exit the same; one of them has a statement closed just before a NOT phrase of the statement around it, for each of ten kinds of statement |
 | `tests/generated.rs` | 7 | 104 generated programs, 3,600 arithmetic statements, compared the same way; and 24 more, each also shared out between a program and one it calls, which together must display what the one displays |
 | `tests/edited.rs` | 5 | numeric-edited items: the 30 examples of the Language Reference moved and displayed in the reference interpreter, 28 of them also under GnuCOBOL; 18 lines of every way such an item is used, the same under GnuCOBOL; what the PICTURE has no place for reported, and dropped in a run only where it was; when such an item has a value; 23 things refused |
-| `tests/gnucobol_differences.rs` | 16 | the fifteen differences listed below, as they stand, and that the first, the sixth (in a comparison, and in a range of EVALUATE, of a level-88 name, of VALIDATE), the seventh and the eighth do not reach a translated program |
+| `tests/gnucobol_differences.rs` | 20 | the nineteen differences listed below, as they stand, and that the first, the sixth (in a comparison, and in a range of EVALUATE, of a level-88 name, of VALIDATE), the seventh and the eighth do not reach a translated program |
 | `tests/indexed.rs` | 9 | indexed files: one file read and written one after the other and by key, in every state it can be in, with the status each statement should leave (47 lines of statuses and records, the same under GnuCOBOL); the file as the interpreter keeps it, and what is not such a file refused with 39; what is written; a record there only when the READ found it; a file with an alternate key read by it, written, rewritten and deleted from, no value of the key there twice (29 lines, the same under GnuCOBOL); what a READ by an alternate key reads; a file with a value of the key twice refused with 39; 23 things refused |
 | `tests/initialize.rs` | 4 | INITIALIZE: a record with FILLER, a redefinition, a table and three usages, against GnuCOBOL; what it sets counted as set and no more; a validated record no longer validated; five phrases refused |
 | `tests/refmod.rs` | 7 | reference modification: read, stored into, compared, after subscripts and qualifiers, run three ways that agree; which characters have a value; characters of an UNTRUSTED record; with items for the start and the length, three ways, the checks generated and left out where a loop keeps its counter within the item; a start or a length outside the item stopping the run four ways with RETURN-CODE 16, reported where it is known and where no check can be put; what the checks take such characters to read and to set; 20 things refused |
 | `tests/sections.rs` | 12 | sections: four programs run three ways that agree (as for COPY); names that two sections have, and the nine ways a name cannot be told apart, refused; what is written; NEO2 on a section and on a THRU; the checks following a performed section; EXIT PARAGRAPH and EXIT SECTION three ways, an EXIT SECTION that leaves a PERFORM, and the checks following an EXIT |
 | `tests/string.rs` | 6 | STRING: 29 lines of every way it is written (delimiters, a POINTER, overflow, a STRING that just fills its receiver, one inside ON OVERFLOW of another), the same in the reference interpreter and under GnuCOBOL; NEO1 where the fields may not fit and nothing answers it, and a run dropping characters only where it was reported; what is read and which characters have a value afterwards; what was known of the receiver and the POINTER ended, a switch among it; 20 things refused |
-| `tests/stress.rs` | 9 | fuzzing, soundness against a monitored run (arithmetic and tables, files, indexed files, VALIDATE and discriminators), every translation made there read again and run, programs cut into copybooks, programs put into sections, scale, and a run that goes ever deeper, at the weak strength (see below) |
+| `tests/stress.rs` | 10 | fuzzing, soundness against a monitored run (arithmetic and tables, files, indexed files, VALIDATE and discriminators), every translation made there read again and run, programs cut into copybooks, programs put into sections, numeric-edited PICTUREs made at random, scale, and a run that goes ever deeper, at the weak strength (see below) |
 | `tests/switches.rs` | 9 | switches: a program that turns the FILE STATUS into a result and the result into its end-of-file switch, written four ways, with nothing reported and run three ways that agree; an error left unanswered, a record used outside the test, a switch stored into, a file read again, each reported, and three of them seen to happen in a run; a switch of three values; ZERO and SPACE as values; VALUE counting only in a program that ends the run; CEE3ABD and CEE3AB2 |
 | `tests/systems.rs` | 3 | three whole programs written in COBOL Neo (see below) |
 | `tests/legacy.rs` | 3 | three older-style programs that trip the checks: translated at `warn`, refused at `strict`, and under GnuCOBOL the translation does what the original does |
@@ -943,6 +949,7 @@ default; `medium`; `strong`). All three were run on 2026-12-06 and pass.
 | Programs cut into copybooks at random, compared with themselves whole | 150 | 2,000 | 20,000 |
 | Programs put into sections at random, compared with themselves without | 150 | 2,000 | 20,000 |
 | Of those, also compiled and run by GnuCOBOL | 12 | 80 | 400 |
+| Numeric-edited PICTUREs made at random, ten numbers moved into each that has no note for GnuCOBOL, written both ways | 150 | 2,000 | 20,000 |
 | Lines of the long program | 3,138 | 31,327 | 153,462 |
 | Depth of nesting tried | 40 | 150 | 2,000 (refused at 200) |
 | Elements of the large tables | 10,000 | 250,000 | 1,000,000 |
@@ -964,7 +971,7 @@ default; `medium`; `strong`). All three were run on 2026-12-06 and pass.
   unset storage were seen in 20,000 programs, and every one had been
   reported; 10,184 runs were stopped by a generated check, none ran
   outside a table or an item. Of the 20,000, 8,143 have a NEXT
-  SENTENCE, 12,490 a FUNCTION MOD, and 3,871 move a number into a
+  SENTENCE, 12,490 a FUNCTION MOD, and 5,494 move a number into a
   numeric-edited item. This shows the checks did not miss what
   these runs did. It does not show they miss nothing: a run covers the
   paths it takes. Four changes that make the checks wrong for a
@@ -1016,7 +1023,8 @@ default; `medium`; `strong`). All three were run on 2026-12-06 and pass.
   for a look at every status; a store taken for a look; characters that
   a start or a length can reach, but need not, taken for a look; a CALL
   that finds no program taken to have read what it was to pass): this
-  test caught the first two, and `tests/checks.rs` all four. Four changes that
+  test caught the first two, and `tests/checks.rs` all four. Four
+  changes that
   make the checks wrong here (what both ways have set taken from one
   way only; a store into the switch, or another READ, not ending what
   the switch said; VALUE believed in a program that goes back) were
@@ -1069,7 +1077,7 @@ default; `medium`; `strong`). All three were run on 2026-12-06 and pass.
   generated subscript check names its line, and so differs: `44` whole,
   `8 of CUT3` cut.) At strong, 20,000 programs were cut into 78,082
   copybooks, 28,839 of them copied with REPLACING and 15,962 from inside
-  a copybook; 19,831 were translated alike, with 367,603 findings, and
+  a copybook; 19,831 were translated alike, with 367,819 findings, and
   169 refused alike. This shows that COPY changes nothing where the text
   is the same. It says nothing of text that REPLACING makes differ in
   more than one word, which the 12 phrases of `tests/copy.rs` cover.
@@ -1085,7 +1093,7 @@ default; `medium`; `strong`). All three were run on 2026-12-06 and pass.
   by GnuCOBOL as well, which must take the sections the same way. At
   strong, 20,000 programs were put into 38,173 sections and 15,515
   PERFORM and GO TO statements turned; 19,413 came out alike, with
-  364,931 findings, 198 were refused alike, and 400 agreed with
+  365,146 findings, 198 were refused alike, and 400 agreed with
   GnuCOBOL. (The other 389 were left as they are: they have sections
   already, or no paragraph.) This found one thing: a loop that performs
   a section did not see through the empty header to what the paragraph
@@ -1108,6 +1116,21 @@ default; `medium`; `strong`). All three were run on 2026-12-06 and pass.
   with files and with indexed files (the first of these by its seventh
   generated program), the programs put into sections, and the damaged
   sources (13 of 342).
+- **Edited PICTUREs.** Numeric-edited PICTUREs are made at random (a
+  sign first, last, floating, CR or DB; a currency symbol by itself or
+  floating; Z, * and 9; a decimal point; comma, B, 0 and / among them),
+  and ten numbers that fit are moved into each. Where COBOL Neo has no
+  note for GnuCOBOL at the item, GnuCOBOL must write what the reference
+  interpreter writes. At strong, of 20,000 PICTUREs 12,840 have no
+  note, and the 128,400 numbers moved into them came out the same. The
+  others have a note, some for more than one thing: 1,447 a sign
+  before the currency symbol, 343 a comma before the first digit,
+  5,731 a 0 or a / in the string, 172 a comma or a B after the point,
+  125 a floating currency symbol up to a sign. With each of these five
+  notes taken out in turn the test fails: four of them at weak, and
+  the first, made as narrow as 1.1.0 had it, at medium. This holds for
+  numbers that fit; of those that do not, see the nineteenth
+  difference below.
 - **Scale.** The long program is checked and translated in about 12
   seconds at strong (153,462 lines), and run in about 2, when this test
   runs alone.
@@ -1140,6 +1163,15 @@ with two numeric items of one name wrote two tests that name neither:
 GnuCOBOL refuses the translation as ambiguous, and so did COBOL Neo,
 reading it again (9 of 44,317 damaged sources at strong). Such a
 VALIDATE is now refused.
+
+And the same day, after 1.1.0 was out, the PICTUREs made at random:
+four differences from GnuCOBOL 3.2 that 1.1.0 neither lists nor notes
+(the sixteenth to the nineteenth below), and one that it lists too
+narrowly (the fourteenth). Of the first 3,000 PICTUREs GnuCOBOL wrote
+881 otherwise than the reference interpreter for some number. Each
+kind was held against the Language Reference, and in each the
+interpreter writes what it says; so nothing was changed in what COBOL
+Neo writes or runs, and the notes, this list and the tests were.
 
 What they did not find: the statement left open before a NOT phrase
 (see "The COBOL it writes"), which was in 1.0.0 and made a translation
@@ -1290,8 +1322,10 @@ unless asked to: COBOL Neo writes them so that GnuCOBOL does what COBOL
 says, notes each place, and the generated tests cover them; the same
 holds for the eighth. Nor does
 the seventh, which is not a fault of GnuCOBOL's but a statement it reads
-otherwise than the IBM compiler. The other four are translated as they are written, and the generated
-tests keep away from the second and third. The first is known to GnuCOBOL's maintainers (their
+otherwise than the IBM compiler. The other four are translated as
+they are written, and the generated
+tests keep away from the second and third. The first is known to
+GnuCOBOL's maintainers (their
 bug #934, "BCD ADD/SUBTRACT does not apply default ROUNDED mode") and is
 put right in the development branch (r5289, July 2024), but not in 3.2,
 which is still the newest release. The fourth and the sixth were
@@ -1399,7 +1433,8 @@ branch. Neither has been answered yet.
     gives 22 as well. Found on 2026-12-06 by the generated programs,
     the day alternate keys were first read.
 14. A numeric-edited PICTURE that begins with + or - and has the
-    currency symbol next (`-$999.99`, `+$$$9.99`). The sign is an
+    currency symbol after it, next (`-$999.99`, `+$$$9.99`) or further
+    on (`-/$$9`). The sign is an
     editing sign control symbol: a - stands for a space or -, a + for +
     or -, by the sign of the number. The Language Reference has
     `-$999.99` write +123.456 as ` $123.45`, and so does the
@@ -1413,12 +1448,61 @@ branch. Neither has been answered yet.
     (`-,999`). A comma is "the position within the item where the
     equivalent character is to be inserted"; GnuCOBOL writes a space
     there.
+16. A 0 or a / inside the string of Z, * or floating characters of an
+    edited PICTURE, or just after it (`ZZ/ZZ/ZZ`, `ZZ0ZZ9`, `--/--9`).
+    The Language Reference has "any simple insertion symbols (B 0 / ,)
+    within or to the immediate right of the string" be "part of the
+    string": while the number has not begun they are not written, and
+    123 comes out of `ZZ/ZZ/ZZ` as `    1/23`. GnuCOBOL leaves a comma
+    or a B out there, and writes the 0 and the / always: `  / 1/23`.
+    After a 9 or the decimal point (`Z9/99/99`), or with no digit
+    position after them (`ZZZ0`), both write the same.
+17. A floating currency symbol with no 9 after it and a + or - last
+    (`$$$+`, `$$$,$$$-`). GnuCOBOL has a currency symbol that stands
+    last, which the Language Reference has not, and takes the last $
+    before the sign for it: -23 comes out of `$$$+` as ` $$3`, where
+    it is `$23-`. Where the string goes on after the decimal point and
+    a sign, CR or DB is last (`$$$.$$+`), GnuCOBOL refuses the PICTURE,
+    and the translation does not compile. With a 9 before the sign, or
+    with CR or DB and no point in the string, it writes the item
+    rightly. (It also refuses some strings of two $ with a comma, B, 0
+    or / between them and no 9, `$,$` and `$B$CR` among them; for
+    those there is no note, and the compiler says so.)
+18. A comma or a B after the decimal point of an edited PICTURE whose
+    digit positions are all Z, * or floating characters (`ZZ.BZ`,
+    `--.-,-`). Of such an item that is not zero, suppression stops at
+    the decimal point, and what follows the point is written as it
+    stands: 0.4 comes out of `ZZ.BZ` as `  . 4`. GnuCOBOL writes a 0
+    for the comma or the B while the digits before it are zeros:
+    `  .04`, which reads as another number. Where 9s follow the point
+    (`ZZ.9B9`) both write the same.
+19. A MOVE into an edited item that has no place for all of the
+    number. The digits it has no place for are dropped, on the left
+    and on the right, and what is left is edited: 90521 is 0521 in
+    `-Z999` and is written `  521`, and 0.5 is zero in `ZZZZ+`, written
+    as spaces. GnuCOBOL edits some such items by the digits it dropped.
+    Measured: `-Z999` given 90521 shows ` 0521`; `++++.99` given
+    7004.26, `+004.26`; `ZZZZ+` given 0.5, `    +`; `999-` given -0.5,
+    `000-`. Others it writes the same: `ZZZ9`, `ZZ,ZZ9`, `$$$9`, `***9`
+    and `---9` given a number too large. NEO1 reports every such MOVE.
+    Where the MOVE has TRUNCATED, and NEO1 so has nothing to report, a
+    note stands at the MOVE.
 
-The last seven are translated as they are written, so there a
+The last eleven are translated as they are written, so there a
 translation under GnuCOBOL does what GnuCOBOL does, and the generated
 tests keep away from the ninth to the eleventh and from the thirteenth
-to the fifteenth. For the last two a note, `NEO-GNUCOBOL`, stands at
-each item of such a PICTURE. None has been reported.
+on. For the fourteenth to the eighteenth a note, `NEO-GNUCOBOL`, stands
+at each item of such a PICTURE. None of the eleven has been reported.
+
+The sixteenth to the nineteenth were found on 2026-12-06, after 1.1.0
+was out, by making PICTUREs at random and moving numbers into them
+under both (see "Stress tests"). Version 1.1.0 has no note for them,
+nor for a sign with something between it and the currency symbol
+(`-/$$9`), and its README names two shapes where there are five: a
+translation made with 1.1.0 of a program with such a PICTURE says
+nothing of it, and under GnuCOBOL 3.2 shows something else than the
+reference interpreter does. The COBOL that 1.1.0 writes for it is the
+same.
 
 Two things in the interpreter follow GnuCOBOL rather than any standard,
 and are part of what was compared: a quotient carries 38 more digits and

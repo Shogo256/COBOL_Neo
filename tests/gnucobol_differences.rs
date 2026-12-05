@@ -732,14 +732,14 @@ fn gnucobol_notes(data: &[&str], body: &[&str]) -> Vec<String> {
         .collect()
 }
 
-/// A PICTURE that begins with + or - and has the currency symbol next
-/// (-$999.99, +$$$9.99). The sign is an editing sign control symbol: a -
-/// stands for a space or -, a + for + or -, by the sign of the number;
-/// the Language Reference has -$999.99 write +123.456 as " $123.45".
-/// GnuCOBOL 3.2 writes the sign as it stands in the PICTURE, whatever the
-/// number. With the sign last, with CR or DB, or with no currency symbol
-/// after the sign, it writes it rightly. Translated as written, with a
-/// note at each such item.
+/// A PICTURE that begins with + or - and has the currency symbol after
+/// it, next (-$999.99, +$$$9.99) or further on (-/$$9). The sign is an
+/// editing sign control symbol: a - stands for a space or -, a + for +
+/// or -, by the sign of the number; the Language Reference has -$999.99
+/// write +123.456 as " $123.45". GnuCOBOL 3.2 writes the sign as it
+/// stands in the PICTURE, whatever the number. With the sign last, with
+/// CR or DB, or with no currency symbol after the sign, it writes it
+/// rightly. Translated as written, with a note at each such item.
 #[test]
 fn a_sign_before_the_currency_symbol_is_written_as_it_stands_by_gnucobol() {
     let data = [
@@ -747,23 +747,26 @@ fn a_sign_before_the_currency_symbol_is_written_as_it_stands_by_gnucobol() {
         "01  E2 PIC +$$$9.99.",
         "01  E3 PIC $999.99-.",
         "01  E4 PIC -999.99.",
+        "01  E5 PIC -/$$9.",
     ];
     let body = [
         "MOVE 12.3 TO E1 E2 E3 E4.",
-        "DISPLAY \"[\" E1 \"][\" E2 \"][\" E3 \"][\" E4 \"]\".",
+        "MOVE 5 TO E5.",
+        "DISPLAY \"[\" E1 \"][\" E2 \"][\" E3 \"][\" E4 \"][\" E5 \"]\".",
         "MOVE -12.3 TO E1 E2 E3 E4.",
-        "DISPLAY \"[\" E1 \"][\" E2 \"][\" E3 \"][\" E4 \"]\".",
+        "MOVE -5 TO E5.",
+        "DISPLAY \"[\" E1 \"][\" E2 \"][\" E3 \"][\" E4 \"][\" E5 \"]\".",
     ];
     let (r, g) = both("differs-sign-currency", &data, &body);
     assert_eq!(
         r,
-        "[ $012.30][+ $12.30][$012.30 ][ 012.30]\n[-$012.30][- $12.30][$012.30-][-012.30]\n"
+        "[ $012.30][+ $12.30][$012.30 ][ 012.30][ / $5]\n[-$012.30][- $12.30][$012.30-][-012.30][-/ $5]\n"
     );
     assert_eq!(
-        g, "[-$012.30][+ $12.30][$012.30 ][ 012.30]\n[-$012.30][+ $12.30][$012.30-][-012.30]\n",
+        g, "[-$012.30][+ $12.30][$012.30 ][ 012.30][-/ $5]\n[-$012.30][+ $12.30][$012.30-][-012.30][-/ $5]\n",
         "GnuCOBOL writes this as it did in 3.2"
     );
-    assert_eq!(gnucobol_notes(&data, &body), ["E1", "E2"]);
+    assert_eq!(gnucobol_notes(&data, &body), ["E1", "E2", "E5"]);
 }
 
 /// A comma that stands before the first digit position of an edited
@@ -786,4 +789,227 @@ fn a_comma_before_the_first_digit_is_a_space_to_gnucobol() {
         "GnuCOBOL writes this as it did in 3.2"
     );
     assert_eq!(gnucobol_notes(&data, &body), ["E1"]);
+}
+
+/// A 0 or a / inside the string of Z, * or floating characters of an
+/// edited PICTURE, or just after it (ZZ/ZZ/ZZ, ZZ0ZZ9). "Any simple
+/// insertion symbols (B 0 / ,) within or to the immediate right of the
+/// string of floating editing symbols are considered part of the string":
+/// while the number has not begun they are not written, the 0 and the /
+/// no more than the comma. GnuCOBOL 3.2 leaves the comma and the B out,
+/// and writes the 0 and the / always. Where a 9 or the decimal point
+/// stands before them (Z9/99/99), or no digit position after them (ZZZ0),
+/// both write the same. Translated as written, with a note at each such
+/// item.
+#[test]
+fn a_zero_or_a_slash_inside_the_string_is_always_written_by_gnucobol() {
+    let data = [
+        "01  E1 PIC ZZ/ZZ/ZZ.",
+        "01  E2 PIC ZZ0ZZ9.",
+        "01  E3 PIC --/--9.",
+        "01  E4 PIC $$0$$9.",
+        "01  E5 PIC ZZ,ZZ9.",
+        "01  E6 PIC Z9/99/99.",
+        "01  E7 PIC ZZZ0.",
+    ];
+    let body = [
+        "MOVE 123 TO E1 E2 E3 E4 E5 E6 E7.",
+        "DISPLAY \"[\" E1 \"][\" E2 \"][\" E3 \"][\" E4 \"]\".",
+        "DISPLAY \"[\" E5 \"][\" E6 \"][\" E7 \"]\".",
+        "MOVE 123456 TO E1 E6.",
+        "MOVE 12345 TO E2.",
+        "DISPLAY \"[\" E1 \"][\" E2 \"][\" E6 \"]\".",
+    ];
+    let (r, g) = both("differs-zero-slash", &data, &body);
+    assert_eq!(
+        r,
+        "[    1/23][   123][   123][  $123]\n[   123][ 0/01/23][1230]\n[12/34/56][120345][12/34/56]\n"
+    );
+    assert_eq!(
+        g,
+        "[  / 1/23][  0123][  /123][ $0123]\n[   123][ 0/01/23][1230]\n[12/34/56][120345][12/34/56]\n",
+        "GnuCOBOL writes this as it did in 3.2"
+    );
+    assert_eq!(gnucobol_notes(&data, &body), ["E1", "E2", "E3", "E4"]);
+}
+
+/// What GnuCOBOL makes of the COBOL as it is written, when it does not
+/// compile it.
+fn refused_by_gnucobol(name: &str, data: &[&str], body: &[&str]) -> String {
+    let src = source(data, body);
+    let built = cobol_neo::build(&src, name, Level::Warn).unwrap_or_else(|d| panic!("{:#?}", d));
+    let dir = common::workdir(name);
+    let ran = std::panic::catch_unwind(|| common::run_cobol(&built.output.cobol, &dir, &[]));
+    match ran {
+        Ok(_) => panic!("{}: GnuCOBOL compiled it", name),
+        Err(e) => e
+            .downcast_ref::<String>()
+            .cloned()
+            .or_else(|| e.downcast_ref::<&str>().map(|m| m.to_string()))
+            .unwrap_or_default(),
+    }
+}
+
+/// A floating currency symbol with no 9 after it and a sign last ($$$+,
+/// $$$,$$$-). GnuCOBOL 3.2 has a currency symbol of another kind, one
+/// that stands last, and takes the last $ before the sign for it: it
+/// writes a $ among the digits and no sign. Where the string goes on
+/// after the decimal point ($$$.$$+, and with CR or DB) it refuses the
+/// PICTURE. With a 9 before the sign, or with CR or DB and no point in
+/// the string, it writes the item rightly. Translated as written, with a
+/// note at each such item.
+#[test]
+fn a_floating_currency_symbol_up_to_a_sign_is_not_one_to_gnucobol() {
+    let data = [
+        "01  E1 PIC $$$+.",
+        "01  E2 PIC $$$,$$$-.",
+        "01  E3 PIC $$$9+.",
+        "01  E4 PIC $$$CR.",
+    ];
+    let body = [
+        "MOVE -23 TO E1 E2 E3 E4.",
+        "DISPLAY \"[\" E1 \"][\" E2 \"][\" E3 \"][\" E4 \"]\".",
+        "MOVE 1 TO E1 E2 E3 E4.",
+        "DISPLAY \"[\" E1 \"][\" E2 \"][\" E3 \"][\" E4 \"]\".",
+    ];
+    let (r, g) = both("differs-currency-sign", &data, &body);
+    assert_eq!(
+        r,
+        "[$23-][    $23-][ $23-][$23CR]\n[ $1+][     $1 ][  $1+][ $1  ]\n"
+    );
+    assert_eq!(
+        g, "[ $$3][  $  $23][ $23-][$23CR]\n[ $$1][  $   $1][  $1+][ $1  ]\n",
+        "GnuCOBOL writes this as it did in 3.2"
+    );
+    assert_eq!(gnucobol_notes(&data, &body), ["E1", "E2"]);
+
+    let data = ["01  E1 PIC $$$.$$+.", "01  E2 PIC $$$.$$CR."];
+    let body = ["MOVE -2.3 TO E1 E2.", "DISPLAY \"[\" E1 \"][\" E2 \"]\"."];
+    let src = source(&data, &body);
+    let built =
+        cobol_neo::build(&src, "refused.cbl", Level::Warn).unwrap_or_else(|d| panic!("{:#?}", d));
+    let ran = cobol_neo::interp::run_limited(
+        &built.lowered,
+        &common::workdir("differs-refused-run"),
+        1000,
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&ran.stdout),
+        "[ $2.30-][ $2.30CR]\n"
+    );
+    let why = refused_by_gnucobol("differs-currency-refused", &data, &body);
+    assert!(
+        why.contains("GnuCOBOL refused the COBOL") && why.contains("trailing currency symbol"),
+        "GnuCOBOL refuses this as it did in 3.2: {}",
+        why
+    );
+    assert_eq!(gnucobol_notes(&data, &body), ["E1", "E2"]);
+}
+
+/// A comma or a B after the decimal point of an edited PICTURE whose
+/// digit positions are all Z, * or floating characters (ZZ.BZ, --.-,-).
+/// Of such an item that is not zero, suppression "stops at the leftmost
+/// character ... that is the decimal point", and what follows the point
+/// is written as it stands. GnuCOBOL 3.2 writes a 0 for the comma or the
+/// B while the digits before it are zeros: 0.4 comes out of ZZ.BZ as
+/// .04. Where the positions after the point are 9s, both write the same.
+/// Translated as written, with a note at each such item.
+#[test]
+fn a_comma_or_a_b_after_the_point_is_a_zero_to_gnucobol() {
+    let data = [
+        "01  E1 PIC ZZ.BZ.",
+        "01  E2 PIC --.-,-.",
+        "01  E3 PIC ZZ.9B9.",
+    ];
+    let body = [
+        "MOVE 0.4 TO E1 E3.",
+        "MOVE 0.04 TO E2.",
+        "DISPLAY \"[\" E1 \"][\" E2 \"][\" E3 \"]\".",
+        "MOVE 5.4 TO E1 E3.",
+        "MOVE 5.04 TO E2.",
+        "DISPLAY \"[\" E1 \"][\" E2 \"][\" E3 \"]\".",
+    ];
+    let (r, g) = both("differs-after-point", &data, &body);
+    assert_eq!(r, "[  . 4][  .0,4][  .4 0]\n[ 5. 4][ 5.0,4][ 5.4 0]\n");
+    assert_eq!(
+        g, "[  .04][  .004][  .4 0]\n[ 5. 4][ 5.0,4][ 5.4 0]\n",
+        "GnuCOBOL writes this as it did in 3.2"
+    );
+    assert_eq!(gnucobol_notes(&data, &body), ["E1", "E2"]);
+}
+
+/// A number moved into an edited item that has no place for all of it.
+/// The digits the item has no place for are dropped, on the left and on
+/// the right, and what is left is edited: 7004.26 in ++++.99 is 004.26,
+/// written "  +4.26", and 0.5 in ZZZZ+ is zero, written as spaces.
+/// GnuCOBOL 3.2 goes by the digits it dropped: a digit dropped on the
+/// left ends the suppression of zeros (+004.26), and an item whose own
+/// digits are all zero is not taken for zero when a dropped digit was
+/// not. The same with an item as the sending field. NEO1 reports every
+/// such MOVE, so this is translated as written, with no note of its own.
+#[test]
+fn gnucobol_edits_by_the_digits_a_move_dropped() {
+    let data = [
+        "01  E1 PIC ++++.99.",
+        "01  E2 PIC -Z999.",
+        "01  E3 PIC ZZZZ+.",
+        "01  E4 PIC ***-.",
+        "01  E5 PIC -Z999.",
+        "01  N PIC 9(5)V9 VALUE 90521.3.",
+    ];
+    let body = [
+        "MOVE 7004.26 TO E1.",
+        "MOVE 90521 TO E2.",
+        "MOVE 0.5 TO E3.",
+        "MOVE 0.9 TO E4.",
+        "MOVE N TO E5.",
+        "DISPLAY \"[\" E1 \"][\" E2 \"][\" E3 \"][\" E4 \"][\" E5 \"]\".",
+        "MOVE 4.26 TO E1.",
+        "MOVE 521 TO E2 E5.",
+        "MOVE 0 TO E3 E4.",
+        "DISPLAY \"[\" E1 \"][\" E2 \"][\" E3 \"][\" E4 \"][\" E5 \"]\".",
+    ];
+    let (r, g) = both("differs-dropped", &data, &body);
+    assert_eq!(
+        r,
+        "[  +4.26][  521][     ][****][  521]\n[  +4.26][  521][     ][****][  521]\n"
+    );
+    assert_eq!(
+        g, "[+004.26][ 0521][    +][*** ][ 0521]\n[  +4.26][  521][     ][****][  521]\n",
+        "GnuCOBOL writes this as it did in 3.2"
+    );
+    assert!(gnucobol_notes(&data, &body).is_empty());
+    // Each of the five is a store that NEO1 has reported.
+    let built = cobol_neo::build(&source(&data, &body), "dropped.cbl", Level::Warn)
+        .unwrap_or_else(|d| panic!("{:#?}", d));
+    for line in 13..=17u32 {
+        assert!(
+            built
+                .diags
+                .iter()
+                .any(|d| d.code == "NEO1" && d.line == line),
+            "line {}: {:#?}",
+            line,
+            built.diags
+        );
+    }
+    assert!(!built.diags.iter().any(|d| d.code == "NEO1" && d.line > 17));
+    // Written with TRUNCATED the digits are dropped on purpose, and NEO1
+    // has nothing to report: a note says what GnuCOBOL can make of it.
+    let body = [
+        "MOVE 90521 TO E2 TRUNCATED.",
+        "MOVE 0.5 TO E3 TRUNCATED.",
+        "MOVE 521 TO E5 TRUNCATED.",
+        "DISPLAY \"[\" E2 \"][\" E3 \"][\" E5 \"]\".",
+    ];
+    let (r, g) = both("differs-dropped-on-purpose", &data, &body);
+    assert_eq!(r, "[  521][     ][  521]\n");
+    assert_eq!(
+        g, "[ 0521][    +][  521]\n",
+        "GnuCOBOL writes this as it did in 3.2"
+    );
+    assert_eq!(gnucobol_notes(&data, &body), ["E2", "E3"]);
+    let built = cobol_neo::build(&source(&data, &body), "dropped.cbl", Level::Warn)
+        .unwrap_or_else(|d| panic!("{:#?}", d));
+    assert!(!built.diags.iter().any(|d| d.code == "NEO1"));
 }
