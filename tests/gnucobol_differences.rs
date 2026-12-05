@@ -365,3 +365,109 @@ fn a_range_from_such_a_literal_is_decided_backwards_too() {
         wrong
     );
 }
+
+/// DISPLAY has exception phrases of its own in GnuCOBOL (for a screen),
+/// and none in the IBM compiler. So a NOT ON EXCEPTION that follows a
+/// DISPLAY inside the ON EXCEPTION of a CALL belongs to the CALL as IBM
+/// reads it, and to the DISPLAY as GnuCOBOL reads it: there it is run
+/// when the DISPLAY went well, that is, when the CALL did not.
+///
+/// This one does not reach a translated program: COBOL Neo closes such a
+/// DISPLAY with END-DISPLAY, and GnuCOBOL then reads what was written.
+#[test]
+fn not_on_exception_after_a_display_is_taken_for_the_displays() {
+    let body = [
+        "CALL \"NOBODY\"",
+        "    ON EXCEPTION DISPLAY \"NOT CALLED\"",
+        "    NOT ON EXCEPTION DISPLAY \"CALLED\"",
+        "END-CALL.",
+    ];
+    let (reference, translated) = both("diff-call-display", &[], &body);
+    assert_eq!(reference, "NOT CALLED\n");
+    assert_eq!(translated, "NOT CALLED\n");
+    assert_eq!(
+        untranslated("diff-call-display", &[], &body),
+        "NOT CALLED\nCALLED\n",
+        "GnuCOBOL reads this as it did in 3.2"
+    );
+}
+
+/// ROUNDED MODE IS NEAREST-EVEN on an ADD or SUBTRACT of one operand (or
+/// of literals only) into a COMP-3 item: GnuCOBOL 3.2 rounds a half away
+/// from zero. A zoned or binary receiver, two operands of which one is an
+/// item, GIVING and COMPUTE all round to the even digit.
+///
+/// This one does not reach a translated program: COBOL Neo writes such a
+/// statement with GIVING, and GnuCOBOL then rounds as asked.
+#[test]
+fn a_half_is_not_rounded_to_even_adding_one_operand_to_comp_3() {
+    let data = [
+        "01  P PIC S9V9 COMP-3 VALUE 0.5.",
+        "01  N PIC S9V9 COMP-3 VALUE -0.5.",
+        "01  Z PIC S9V9 VALUE 0.5.",
+        "01  B PIC S9V9 BINARY VALUE 0.5.",
+        "01  G PIC S9V9 COMP-3 VALUE 0.5.",
+        "01  C PIC S9V9 COMP-3 VALUE 0.5.",
+        "01  U PIC S9V9 COMP-3 VALUE 0.5.",
+        "01  T1 PIC S9V9 COMP-3 VALUE 0.5.",
+        "01  T2 PIC S9V9 COMP-3 VALUE 0.5.",
+    ];
+    let body = [
+        "SUBTRACT 0.25 FROM P ROUNDED MODE IS NEAREST-EVEN",
+        "ADD 0.25 TO N ROUNDED MODE IS NEAREST-EVEN",
+        "SUBTRACT 0.25 FROM Z ROUNDED MODE IS NEAREST-EVEN",
+        "SUBTRACT 0.25 FROM B ROUNDED MODE IS NEAREST-EVEN",
+        "SUBTRACT 0.25 FROM G GIVING G",
+        "    ROUNDED MODE IS NEAREST-EVEN",
+        "COMPUTE C ROUNDED MODE IS NEAREST-EVEN = C - 0.25",
+        "ADD 0.25 TO U ROUNDED MODE IS NEAREST-EVEN",
+        "SUBTRACT 0.25 FROM T1 ROUNDED MODE IS NEAREST-EVEN",
+        "    T2 ROUNDED MODE IS NEAREST-EVEN",
+        "DISPLAY P \" \" N \" \" Z \" \" B \" \" G \" \" C \" \" U",
+        "DISPLAY T1 \" \" T2",
+    ];
+    assert_eq!(
+        untranslated("differs-round-even", &data, &body),
+        "+0.3 -0.3 +0.2 +0.2 +0.2 +0.2 +0.8\n+0.3 +0.3\n",
+        "GnuCOBOL 3.2: 0.25 and -0.25 go to 0.3 and -0.3 in the first two"
+    );
+    let (r, g) = both("differs-round-even", &data, &body);
+    assert_eq!(
+        r, "+0.2 -0.2 +0.2 +0.2 +0.2 +0.2 +0.8\n+0.2 +0.2\n",
+        "a half goes to the even digit: 0.25 to 0.2, 0.75 to 0.8"
+    );
+    // With one receiver the translation is right under GnuCOBOL; with two
+    // it is left as written, and noted.
+    assert_eq!(g, "+0.2 -0.2 +0.2 +0.2 +0.2 +0.2 +0.8\n+0.3 +0.3\n");
+    let built = cobol_neo::build(&source(&data, &body), "t.cbl", Level::Warn).unwrap();
+    let cobol = built.output.cobol;
+    for l in [
+        "SUBTRACT 0.25 FROM P GIVING P ROUNDED MODE IS NEAREST-EVEN",
+        "ADD 0.25 TO N GIVING N ROUNDED MODE IS NEAREST-EVEN",
+        "SUBTRACT 0.25 FROM Z ROUNDED MODE IS NEAREST-EVEN\n",
+        "SUBTRACT 0.25 FROM B ROUNDED MODE IS NEAREST-EVEN\n",
+    ] {
+        assert!(cobol.contains(l), "{:?} is not in:\n{}", l, cobol);
+    }
+    let notes: Vec<&cobol_neo::diag::Diag> = built
+        .diags
+        .iter()
+        .filter(|d| d.code == cobol_neo::diag::GNUCOBOL && d.msg.contains("NEAREST-EVEN"))
+        .collect();
+    assert_eq!(notes.len(), 4, "P, N, U, and T1 with T2: {:#?}", notes);
+    assert!(notes[0].msg.contains("COBOL Neo writes it with GIVING"));
+    assert!(notes[3].msg.contains("left as written"), "{}", notes[3].msg);
+    // Asked to keep what GnuCOBOL does, the translation does it.
+    let options = cobol_neo::diag::Options {
+        level: Level::Warn,
+        keep_gnucobol: true,
+    };
+    let kept = cobol_neo::build_with(&source(&data, &body), "t.cbl", &options).unwrap();
+    assert!(
+        kept.output
+            .cobol
+            .contains("SUBTRACT 0.25 FROM P ROUNDED MODE IS NEAREST-EVEN\n"),
+        "{}",
+        kept.output.cobol
+    );
+}

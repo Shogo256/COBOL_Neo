@@ -1,6 +1,6 @@
       * SPDX-License-Identifier: AGPL-3.0-only
-      * A program that calls ICSF, for the cryptography inventory. It is
-      * outside what COBOL Neo 1.0 translates (CALL), and is only read.
+      * A program that calls ICSF, for the cryptography inventory. The
+      * services themselves are not here to be called: it is only read.
        IDENTIFICATION DIVISION.
        PROGRAM-ID. KEYSVC.
        DATA DIVISION.

@@ -151,7 +151,37 @@ fn rounded(r: &mut Rng) -> String {
 
 /// One program: declarations, `count` statements each followed by a DISPLAY
 /// of what it stored, and at the end the bytes of every field.
-fn program(seed: u64, count: usize) -> String {
+/// A statement in area B, wrapped where a line would pass column 72.
+fn wrap(s: &mut String, t: &str) {
+    // Area B, wrapped where a line would pass column 72.
+    let mut cur = String::from("           ");
+    // Split at spaces, but not inside a literal.
+    let mut words: Vec<String> = vec![String::new()];
+    let mut quoted = false;
+    for c in t.chars() {
+        if c == '"' {
+            quoted = !quoted;
+        }
+        if c == ' ' && !quoted {
+            words.push(String::new());
+        } else {
+            words.last_mut().unwrap().push(c);
+        }
+    }
+    for w in &words {
+        if cur.len() + w.len() + 1 > 72 {
+            s.push_str(cur.trim_end());
+            s.push('\n');
+            cur = String::from("               ");
+        }
+        cur.push_str(w);
+        cur.push(' ');
+    }
+    s.push_str(cur.trim_end());
+    s.push('\n');
+}
+
+fn parts(seed: u64, count: usize) -> Parts {
     let mut r = Rng(seed.wrapping_mul(0x9E3779B97F4A7C15) | 1);
     for _ in 0..8 {
         r.next();
@@ -181,35 +211,6 @@ fn program(seed: u64, count: usize) -> String {
             binary: usage == 2,
         });
     }
-    let mut s = String::new();
-    let mut line = |t: &str| {
-        // Area B, wrapped where a line would pass column 72.
-        let mut cur = String::from("           ");
-        // Split at spaces, but not inside a literal.
-        let mut words: Vec<String> = vec![String::new()];
-        let mut quoted = false;
-        for c in t.chars() {
-            if c == '"' {
-                quoted = !quoted;
-            }
-            if c == ' ' && !quoted {
-                words.push(String::new());
-            } else {
-                words.last_mut().unwrap().push(c);
-            }
-        }
-        for w in &words {
-            if cur.len() + w.len() + 1 > 72 {
-                s.push_str(cur.trim_end());
-                s.push('\n');
-                cur = String::from("               ");
-            }
-            cur.push_str(w);
-            cur.push(' ');
-        }
-        s.push_str(cur.trim_end());
-        s.push('\n');
-    };
     let mut body: Vec<String> = Vec::new();
     for k in 0..count {
         let t = r.pick(&fs).clone();
@@ -290,30 +291,122 @@ fn program(seed: u64, count: usize) -> String {
         body.push(stmt);
         body.push(format!("DISPLAY \"{}: \" {}", k, shown.join(" \" \" ")));
     }
-    let mut out = String::new();
-    out.push_str("       IDENTIFICATION DIVISION.\n       PROGRAM-ID. GENERATED.\n       DATA DIVISION.\n       WORKING-STORAGE SECTION.\n       01  FIELDS.\n");
-    for f in &fs {
-        let v = value(&mut r, f);
-        out.push_str(&format!(
-            "           05  {} PIC {} VALUE {}.\n",
-            f.name,
-            f.pic(),
-            v
-        ));
-    }
-    out.push_str("       PROCEDURE DIVISION.\n       MAIN-PARA.\n");
-    for b in &body {
-        line(b);
-    }
+    let values: Vec<String> = fs.iter().map(|f| value(&mut r, f)).collect();
     // The sign a zero is stored with is not part of the comparison (GnuCOBOL
     // can leave a negative zero), so every zero is stored afresh first.
+    let mut tail: Vec<String> = Vec::new();
     for f in fs.iter().filter(|f| f.signed) {
-        line(&format!("IF {} = 0 MOVE 0 TO {} END-IF", f.name, f.name));
+        tail.push(format!("IF {} = 0 MOVE 0 TO {} END-IF", f.name, f.name));
     }
-    line("DISPLAY FIELDS");
-    line("STOP RUN.");
-    out.push_str(&s);
+    tail.push("DISPLAY FIELDS".into());
+    tail.push("STOP RUN.".into());
+    Parts {
+        fs,
+        values,
+        body,
+        tail,
+        r,
+    }
+}
+
+/// What a generated program is made of.
+struct Parts {
+    fs: Vec<Field>,
+    /// The VALUE of each field.
+    values: Vec<String>,
+    /// The statements, each followed by the DISPLAY of what it stored.
+    body: Vec<String>,
+    /// What every program ends with: the bytes of all fields.
+    tail: Vec<String>,
+    r: Rng,
+}
+
+impl Parts {
+    /// The fields as entries of a group, with their VALUE or without.
+    fn fields(&self, with_values: bool) -> String {
+        let mut out = String::from("       01  FIELDS.\n");
+        for (f, v) in self.fs.iter().zip(&self.values) {
+            out.push_str(&format!("           05  {} PIC {}", f.name, f.pic()));
+            if with_values {
+                out.push_str(&format!(" VALUE {}", v));
+            }
+            out.push_str(".\n");
+        }
+        out
+    }
+}
+
+fn program(seed: u64, count: usize) -> String {
+    let parts = parts(seed, count);
+    let mut out = String::new();
+    out.push_str("       IDENTIFICATION DIVISION.\n       PROGRAM-ID. GENERATED.\n       DATA DIVISION.\n       WORKING-STORAGE SECTION.\n");
+    out.push_str(&parts.fields(true));
+    out.push_str("       PROCEDURE DIVISION.\n       MAIN-PARA.\n");
+    for b in parts.body.iter().chain(&parts.tail) {
+        wrap(&mut out, b);
+    }
     out
+}
+
+/// The same program with its statements shared out between it and a
+/// program it calls: runs of statements stay, or go into a paragraph of
+/// the called program, which gets the fields BY REFERENCE and the number
+/// of the paragraph to perform. Statement for statement the two programs
+/// together do what the one does.
+fn split(seed: u64, count: usize) -> (String, String) {
+    let mut parts = parts(seed, count);
+    let mut main = String::new();
+    main.push_str("       IDENTIFICATION DIVISION.\n       PROGRAM-ID. GENERATED.\n       DATA DIVISION.\n       WORKING-STORAGE SECTION.\n");
+    main.push_str(&parts.fields(true));
+    main.push_str("       01  CHUNK-NO PIC 9(4) BINARY VALUE 0.\n");
+    main.push_str("       PROCEDURE DIVISION.\n       MAIN-PARA.\n");
+    let mut sub = String::new();
+    sub.push_str("       IDENTIFICATION DIVISION.\n       PROGRAM-ID. GENSUB.\n       DATA DIVISION.\n       LINKAGE SECTION.\n       01  WHICH PIC 9(4) BINARY.\n");
+    sub.push_str(&parts.fields(false));
+    sub.push_str("       PROCEDURE DIVISION USING WHICH FIELDS.\n       SUB-MAIN.\n");
+    let mut chunks = String::new();
+    let mut dispatch: Vec<String> = vec!["EVALUATE WHICH".into()];
+    // A statement and the DISPLAY after it stay together.
+    let pairs: Vec<&[String]> = parts.body.chunks(2).collect();
+    let mut k = 0;
+    let mut n = 0;
+    while k < pairs.len() {
+        let len = (1 + parts.r.below(5) as usize).min(pairs.len() - k);
+        let run = &pairs[k..k + len];
+        k += len;
+        if parts.r.chance(50) {
+            for b in run.iter().flat_map(|p| p.iter()) {
+                wrap(&mut main, b);
+            }
+        } else {
+            n += 1;
+            wrap(&mut main, &format!("MOVE {} TO CHUNK-NO", n));
+            let by = *parts.r.pick(&["", "BY CONTENT "]);
+            wrap(
+                &mut main,
+                &format!("CALL \"GENSUB\" USING {}CHUNK-NO BY REFERENCE FIELDS", by),
+            );
+            dispatch.push(format!("WHEN {} PERFORM CHUNK-{}", n, n));
+            chunks.push_str(&format!("       CHUNK-{}.\n", n));
+            for b in run.iter().flat_map(|p| p.iter()) {
+                wrap(&mut chunks, b);
+            }
+            wrap(&mut chunks, "CONTINUE.");
+        }
+    }
+    for b in &parts.tail {
+        wrap(&mut main, b);
+    }
+    if n == 0 {
+        dispatch.push("WHEN OTHER CONTINUE".into());
+    }
+    dispatch.push("END-EVALUATE".into());
+    for d in &dispatch {
+        wrap(&mut sub, d);
+    }
+    wrap(&mut sub, "GOBACK.");
+    sub.push_str(&chunks);
+    (main, sub)
 }
 
 /// COBNEO_GEN_SCALE multiplies the number of programs, for a longer hunt.
@@ -358,4 +451,41 @@ fn generated_arithmetic_seeds_424242() {
 #[test]
 fn generated_arithmetic_long_programs() {
     batch("gen-long", 99, 4, 150);
+}
+
+/// The generated programs again, each shared out between a program and
+/// one it calls. The two together must display what the one displays,
+/// bytes of the fields included, in the reference interpreter and,
+/// translated, under GnuCOBOL.
+#[test]
+fn generated_arithmetic_shared_out_over_a_call() {
+    let scale: u64 = std::env::var("COBNEO_GEN_SCALE")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1);
+    let mut calls = 0;
+    for k in 0..24 * scale {
+        let seed = 31_000 + k;
+        let whole = program(seed, 30);
+        let (main, sub) = split(seed, 30);
+        calls += main.matches("CALL \"GENSUB\"").count();
+        let what = format!("gen-call-{}", seed);
+        let one = common::differential(&format!("{}-whole", what), &whole, &[]);
+        // Translated only: as they stand, these programs have the
+        // statements GnuCOBOL rounds wrongly.
+        let two = common::differential_calls_how(&what, &main, &[&sub], &[], false);
+        assert!(
+            one.stdout == two.stdout && one.code == two.code,
+            "seed {}: the program and the two it was shared out between display differently\n---- whole ----\n{}\n---- calling ----\n{}\n---- called ----\n{}",
+            seed,
+            whole,
+            main,
+            sub
+        );
+    }
+    assert!(
+        calls > 24,
+        "the statements should be shared out: {} calls",
+        calls
+    );
 }

@@ -1,0 +1,34 @@
+      * SPDX-License-Identifier: AGPL-3.0-only
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. ROUNDEVEN.
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01  P PIC S9V9 COMP-3.
+       01  Z PIC S9V9.
+       01  X PIC S9V99 COMP-3 VALUE 0.25.
+       PROCEDURE DIVISION.
+           MOVE 0.5 TO P.
+           SUBTRACT 0.25 FROM P ROUNDED MODE IS NEAREST-EVEN.
+           DISPLAY "1: SUBTRACT 0.25 FROM P (COMP-3)   " P.
+           MOVE 0.5 TO Z.
+           SUBTRACT 0.25 FROM Z ROUNDED MODE IS NEAREST-EVEN.
+           DISPLAY "2: SUBTRACT 0.25 FROM Z (DISPLAY)  " Z.
+           MOVE 0.5 TO P.
+           SUBTRACT X FROM P ROUNDED MODE IS NEAREST-EVEN.
+           DISPLAY "3: SUBTRACT X FROM P               " P.
+           MOVE 0.5 TO P.
+           SUBTRACT X 0.00 FROM P ROUNDED MODE IS NEAREST-EVEN.
+           DISPLAY "4: SUBTRACT X 0.00 FROM P          " P.
+           MOVE 0.5 TO P.
+           SUBTRACT 0.25 FROM P GIVING P ROUNDED MODE IS NEAREST-EVEN.
+           DISPLAY "5: SUBTRACT 0.25 FROM P GIVING P   " P.
+           MOVE 0.5 TO P.
+           COMPUTE P ROUNDED MODE IS NEAREST-EVEN = P - 0.25.
+           DISPLAY "6: COMPUTE P = P - 0.25            " P.
+           MOVE 0.4 TO P.
+           ADD 0.05 TO P ROUNDED MODE IS NEAREST-EVEN.
+           DISPLAY "7: ADD 0.05 TO P (0.45)            " P.
+           MOVE 0.3 TO P.
+           ADD 0.05 TO P ROUNDED MODE IS NEAREST-EVEN.
+           DISPLAY "8: ADD 0.05 TO P (0.35)            " P.
+           STOP RUN.

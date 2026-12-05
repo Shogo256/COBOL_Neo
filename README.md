@@ -15,10 +15,11 @@ plain COBOL: the same names, laid out to be read, with nothing of COBOL
 Neo's needed to run it.
 
 This is version 1.0, the first release, with the first steps towards 1.1:
-COPY, sections and binary items are read. It covers a part of COBOL,
-named below, and that part is narrower than most COBOL in use: CALL is
-not read yet. Anything outside it is refused with its line, never
-passed through unread.
+COPY, sections, binary items, and CALL with the LINKAGE SECTION are
+read. It covers a part of COBOL, named below, and that part is still
+narrower than most COBOL in use: STRING, INSPECT, SEARCH, indexed files
+and embedded SQL, among others, are not read. Anything outside it is
+refused with its line, never passed through unread.
 It has been verified with GnuCOBOL 3.2 only. **It has not been run against
 IBM Enterprise COBOL, nor against the Fujitsu or Hitachi compilers.**
 
@@ -106,7 +107,10 @@ cargo build --release
 cobneo check FILE [--level LEVEL]      run the checks, write nothing
 cobneo build FILE [-o OUT.cob] [--map OUT.map.json] [--level LEVEL]
                                        translate to COBOL, with a source map
-cobneo run FILE [--level LEVEL]        run in the reference interpreter
+cobneo run FILE [CALLED...] [--level LEVEL]
+                                       run in the reference interpreter;
+                                       CALLED are the sources of the
+                                       programs FILE can CALL
 cobneo cbom FILE... [-o BOM.json]      list calls to ICSF cryptography
 
 -I DIR                                 (every command, may be repeated)
@@ -293,6 +297,13 @@ since the statement on it was cut.
   DISPLAY; STOP RUN; GOBACK; EXIT; CONTINUE; SET condition-name TO TRUE.
   `MOVE n TO RETURN-CODE`, with n a whole number from 0 to 4095, sets the
   exit status; RETURN-CODE is not read anywhere else.
+- **Calls.** `CALL` of a literal or of an item that holds the name,
+  `USING` items `BY REFERENCE` (the default) and `BY CONTENT`, and
+  alphanumeric literals BY CONTENT; `ON EXCEPTION` (or `ON OVERFLOW`),
+  `NOT ON EXCEPTION`, `END-CALL`; `CANCEL`. In a called program, the
+  LINKAGE SECTION and `PROCEDURE DIVISION USING` its level-01 and
+  level-77 items; GOBACK and EXIT PROGRAM. See "Called programs" below
+  for what the checks take a CALL to do.
 - **Conditions.** Relations in symbols or words, IS NUMERIC, IS POSITIVE /
   NEGATIVE / ZERO, condition names, AND, OR, NOT, parentheses, and
   abbreviated relations (`A = 1 OR 2`).
@@ -316,8 +327,11 @@ Each of these is an error naming the line; nothing is skipped silently.
 
 - REPLACE; LEADING and TRAILING in COPY ... REPLACING; a PICTURE whose
   character-string is in another file than its word PIC; EXEC SQL, EXEC
-  CICS; CALL and parameters (LINKAGE SECTION, PROCEDURE DIVISION USING);
-  nested or several programs; DECLARATIVES, and sections with a segment
+  CICS; of CALL: BY VALUE, RETURNING, OMITTED, ADDRESS OF and LENGTH
+  OF, and numeric literals and figurative constants as arguments; the
+  LOCAL-STORAGE SECTION; ENTRY; RECURSIVE, EXTERNAL and GLOBAL; reading
+  RETURN-CODE (so the return code of a called program cannot be
+  tested); nested programs, and several programs in one source; DECLARATIVES, and sections with a segment
   number (`SECTION 50.`); EXIT SECTION and EXIT PARAGRAPH.
 - USAGE COMP-1, COMP-2, COMP-5, INDEX, POINTER; IS NUMERIC of a binary
   item; an alphanumeric item in a group that is BINARY; the compiler
@@ -396,6 +410,52 @@ the word COPY in a comment paragraph of the IDENTIFICATION DIVISION
 (AUTHOR and the like) is taken for a COPY statement, where the compiler
 takes it for part of the comment.
 
+## Called programs
+
+COBOL Neo reads one program at a time, and a CALL names a program it
+does not have. So the checks do not follow a CALL; they take it to do
+this, and no more:
+
+- **An item passed BY REFERENCE has been given a value.** It may be
+  unset before the CALL (that is how a result comes back), and it counts
+  as set after it. If the called program in fact leaves it alone, a read
+  of it afterwards is a read of unset storage that NEO5 does not report.
+- **Nothing known of such an item is known afterwards**: not its value
+  or its range (a subscript gets its check again), not that VALIDATE
+  passed it (an UNTRUSTED record passed BY REFERENCE must be validated
+  again), not which view of a REDEFINES is live.
+- **An item passed BY CONTENT is read**, and is afterwards what it was.
+- **Passing an UNTRUSTED record is not a use of it.** The called program
+  may be the one that validates.
+- **Nothing else is touched.** Storage that is not passed is as before.
+
+In a called program, the LINKAGE SECTION is storage of the caller and
+is taken to be set. A parameter that should not be trusted is marked
+`UNTRUSTED` like any other record, and must then pass VALIDATE before it
+is used. Whether the caller passes what the LINKAGE SECTION describes
+(as many arguments, as long, of the same PICTURE) is not checked: it
+would take both programs.
+
+A name is the PROGRAM-ID letter for letter, as GnuCOBOL takes it. The
+IBM compiler, under its default PGMNAME(COMPAT), folds names to upper
+case, so `CALL "helper"` reaches HELPER there and nothing under
+GnuCOBOL; a literal with small letters gets a note, `NEO-GNUCOBOL`.
+
+**The reference interpreter** runs a CALL when it is given the called
+programs (`cobneo run MAIN.cbl SUB.cbl ...`). A called program keeps its
+storage and its open files from one CALL to the next, until CANCEL;
+RETURN-CODE is one for the whole run; STOP RUN in any program ends the
+run, and the end of a called program goes back. The arguments are
+copied in, and those passed BY REFERENCE copied back, which is the same
+as working on the caller's storage as long as no storage is passed
+twice. Where COBOL does not define what happens, the interpreter stops
+and says so: a different number of arguments than PROCEDURE DIVISION
+USING names; a parameter longer than its argument; the same storage
+passed twice BY REFERENCE; a program that calls itself, directly or
+through another; a CALL of a program that was not given, with no ON
+EXCEPTION. What a run is seen to do (the monitor of the stress tests)
+is recorded for the first program only.
+
 ## The COBOL it writes
 
 - Fixed format, statements one to a line, nesting shown by indentation,
@@ -405,25 +465,35 @@ takes it for part of the comment.
   with its section (`PERFORM STEP OF WORK`), wherever it is named; and a
   THRU that names a section is written THRU the last paragraph of that
   section, which is the same.
-- No CALL, no COPY, no library: the text of a copybook is written out
-  where its COPY stood, with what REPLACING changed; `VALIDATE` becomes IF ... IS NOT NUMERIC
+- No COPY, no library, and no CALL but those of the source: the text of
+  a copybook is written out where its COPY stood, with what REPLACING
+  changed; `VALIDATE` becomes IF ... IS NOT NUMERIC
   and range tests on an item named `NEO-VALID-FLAG`, added to
   WORKING-STORAGE; a subscript check becomes an IF with DISPLAY, MOVE 16
   TO RETURN-CODE and STOP RUN.
-- Two things are not written as they stand, because GnuCOBOL 3.2 gets
+- Three things are not written as they stand, because GnuCOBOL 3.2 gets
   them wrong (see below): ADD or SUBTRACT (without GIVING) into a COMP-3
   item with `ROUNDED` and no MODE gets `MODE IS NEAREST-AWAY-FROM-ZERO`,
-  which is what ROUNDED means, written out; and a zoned item compared
-  with a negative literal of more integer digits than the item has is
-  compared instead with the lowest value its digits allow, which says
-  the same (`U < -250` for a two-digit item becomes `U < -99`). So in
-  these two places the translation of an old program does what COBOL
-  says, where the original compiled by GnuCOBOL 3.2 does not. This is
-  never done silently: each such place gets a note, `NEO-GNUCOBOL`, at
-  its line. With `--keep-gnucobol-behaviour` both are written as they
+  which is what ROUNDED means, written out; the same statement with
+  `ROUNDED MODE IS NEAREST-EVEN` is written with GIVING
+  (`ADD a TO p` as `ADD a TO p GIVING p`), which says the same; and a
+  zoned item compared with a negative literal of more integer digits
+  than the item has is compared instead with the lowest value its
+  digits allow, which says the same (`U < -250` for a two-digit item
+  becomes `U < -99`). So in these three places the translation of an
+  old program does what COBOL says, where the original compiled by
+  GnuCOBOL 3.2 does not. This is never done silently: each such place
+  gets a note, `NEO-GNUCOBOL`, at its line. With
+  `--keep-gnucobol-behaviour` all three are written as they
   stand (and the note says what GnuCOBOL will then do), for a
   translation that does under GnuCOBOL 3.2 exactly what the original
   does.
+- A CALL is written as it stands, with one thing added. GnuCOBOL's
+  DISPLAY has exception phrases of its own, and the IBM compiler's has
+  none; so `ON EXCEPTION DISPLAY "..." NOT ON EXCEPTION ...` is read by
+  GnuCOBOL with the NOT ON EXCEPTION belonging to the DISPLAY (see the
+  seventh difference below). COBOL Neo reads it as IBM does and closes
+  such a DISPLAY with END-DISPLAY, so that GnuCOBOL reads the same.
 - Binary items are written as they stand. GnuCOBOL with `-std=default`
   gives a binary item of one or two digits one byte, where IBM (and
   COBOL Neo's interpreter) gives two: a translation that has such an
@@ -448,7 +518,7 @@ takes it for part of the comment.
 target). It writes a CycloneDX 1.6 cryptography bill of materials: a
 `cryptographic-asset` for each service, with the file and line of each
 occurrence. It reads tokens only, so it works on programs the translator
-refuses (CALL is not translated in 1.0). It carries out COPY first, and
+refuses. It carries out COPY first, and
 lists a name found in a copybook at the copybook and its line, once
 however many sources copy it. A copybook that is not found is an error
 here too: a list that leaves part of a program unread would look
@@ -492,23 +562,24 @@ expansion to ICSF and PKCS #11 are planned for 1.1.
 ## Verification
 
 Measured on 2026-12-05, Linux x86-64, rustc 1.99.1, `cobc (GnuCOBOL) 3.2.0`
-with `-std=default -fbinary-size=2-4-8`, cyclonedx-cli 0.30.0. `cargo test` runs 192 tests; all
+with `-std=default -fbinary-size=2-4-8`, cyclonedx-cli 0.30.0. `cargo test` runs 206 tests; all
 pass.
 
 | Suite | Tests | What it shows |
 |---|---|---|
 | `src` (unit) | 21 | decimal arithmetic against i128, rounding modes, the lexer, the numbering of lines through copybooks, the reserved words, the table of ICSF entry points |
 | `tests/binary.rs` | 7 | binary items: every spelling and size written to a file and compared byte for byte with what GnuCOBOL writes; stores cut to the PICTURE, and reported; group moves; VALIDATE of a binary item; a value past the PICTURE stopping the interpreter; seven things refused; the note for GnuCOBOL |
+| `tests/call.rs` | 10 | CALL and the LINKAGE SECTION: four sets of programs run three ways that agree (the translations in the reference interpreter and, in one executable, under GnuCOBOL; and the sources as they stand under GnuCOBOL), with BY REFERENCE and BY CONTENT, storage kept and cancelled, nested calls, STOP RUN and RETURN-CODE from a called program, a called program with a file; what the checks take a CALL to do; 19 things refused; seven things COBOL does not define, stopping the interpreter |
 | `tests/checks.rs` | 86 | each of the eight checks finds what it should and is quiet on sound code; the three levels; 35 unsupported constructs refused with their line |
 | `tests/copy.rs` | 13 | COPY and REPLACING: six programs with copybooks run three ways that agree (the translation in the reference interpreter and under GnuCOBOL, and the source as it stands under GnuCOBOL, which carries out the COPY itself); 12 REPLACING phrases against the text written out; findings, refusals, the source map and messages name the copybook and its line; 12 COPY statements that cannot be carried out, refused |
 | `tests/differential.rs` | 17 | 16 written programs and the README example: the reference interpreter and the generated COBOL under GnuCOBOL display the same, leave the same files, exit the same |
-| `tests/generated.rs` | 6 | 104 generated programs, 3,600 arithmetic statements, compared the same way |
-| `tests/gnucobol_differences.rs` | 7 | the six differences listed below, as they stand, and that the first and the sixth (in a comparison, and in a range of EVALUATE, of a level-88 name, of VALIDATE) do not reach a translated program |
+| `tests/generated.rs` | 7 | 104 generated programs, 3,600 arithmetic statements, compared the same way; and 24 more, each also shared out between a program and one it calls, which together must display what the one displays |
+| `tests/gnucobol_differences.rs` | 9 | the eight differences listed below, as they stand, and that the first, the sixth (in a comparison, and in a range of EVALUATE, of a level-88 name, of VALIDATE), the seventh and the eighth do not reach a translated program |
 | `tests/sections.rs` | 8 | sections: four programs run three ways that agree (as for COPY); names that two sections have, and the nine ways a name cannot be told apart, refused; what is written; NEO2 on a section and on a THRU; the checks following a performed section |
 | `tests/stress.rs` | 8 | fuzzing, soundness against a monitored run (arithmetic and tables, files, VALIDATE and discriminators), programs cut into copybooks, programs put into sections, scale, and a run that goes ever deeper, at the weak strength (see below) |
 | `tests/systems.rs` | 3 | three whole programs written in COBOL Neo (see below) |
 | `tests/legacy.rs` | 3 | three older-style programs that trip the checks: translated at `warn`, refused at `strict`, and under GnuCOBOL the translation does what the original does |
-| `tests/cli.rs` | 13 | the commands, exit statuses, the source map line by line, the CBOM and its validation against the CycloneDX 1.6 schema, the note and the option for rounding under GnuCOBOL, the first example above; copybooks found beside the source, with `-I` and in a library, a copybook not found stopping every command, and the CBOM reading copybooks |
+| `tests/cli.rs` | 14 | the commands, exit statuses, the source map line by line, the CBOM and its validation against the CycloneDX 1.6 schema, the note and the option for rounding under GnuCOBOL, the first example above; copybooks found beside the source, with `-I` and in a library, a copybook not found stopping every command, and the CBOM reading copybooks; `run` with the programs that are called |
 
 The **reference interpreter** ([src/interp.rs](src/interp.rs)) runs the
 lowered program with exact decimal arithmetic and keeps storage as bytes:
@@ -521,7 +592,9 @@ largest, one unit, a half), and run MOVE, COMPUTE and every form of the
 four arithmetic statements over them, with each rounding mode and with
 and without ON SIZE ERROR; every result is displayed and, at the end, the
 bytes of all items. With `COBNEO_GEN_SCALE=15`, 1,560 such programs
-(54,000 statements) were run and agreed, binary items among them.
+(54,000 statements) were run and agreed, binary items among them, and
+so did 360 more shared out over a CALL; that run is what found the
+eighth difference below.
 
 Without GnuCOBOL on the path, or without `cyclonedx` for the one test
 that validates the CBOM, the tests that need them fail; they do not skip.
@@ -556,7 +629,7 @@ default; `medium`; `strong`). All three were run on 2026-12-05 and pass.
   a line; none makes COBOL Neo panic, and no translation makes the
   reference interpreter panic. The damage includes COPY statements,
   with and without REPLACING, of copybooks that are sound, damaged,
-  missing, or copy themselves. At strong: 44,325 translated, 355,675
+  missing, or copy themselves. At strong: 44,766 translated, 355,234
   refused, 0 panics.
 - **Soundness.** The reference interpreter records what a run does:
   stores that drop digits, reads of storage never set, FILE STATUS left
@@ -606,10 +679,10 @@ default; `medium`; `strong`). All three were run on 2026-12-05 and pass.
   and the same run with the same events seen at the same lines; or be
   refused for the same reason at the same line. (The message of a
   generated subscript check names its line, and so differs: `44` whole,
-  `8 of CUT3` cut.) At strong, 20,000 programs were cut into 77,960
-  copybooks, 28,505 of them copied with REPLACING and 15,971 from inside
-  a copybook; 19,765 were translated alike, with 369,213 findings, and
-  235 refused alike. This shows that COPY changes nothing where the text
+  `8 of CUT3` cut.) At strong, 20,000 programs were cut into 77,934
+  copybooks, 28,422 of them copied with REPLACING and 15,944 from inside
+  a copybook; 19,771 were translated alike, with 366,505 findings, and
+  229 refused alike. This shows that COPY changes nothing where the text
   is the same. It says nothing of text that REPLACING makes differ in
   more than one word, which the 12 phrases of `tests/copy.rs` cover.
 - **Sections.** Section headers are put before paragraphs of a program
@@ -619,9 +692,9 @@ default; `medium`; `strong`). All three were run on 2026-12-05 and pass.
   sections and without, a program must have the same findings at the
   same lines and the same run with the same events; some are compiled
   by GnuCOBOL as well, which must take the sections the same way. At
-  strong, 20,000 programs were put into 38,108 sections and 14,895
-  PERFORM and GO TO statements turned; 19,330 came out alike, with
-  363,541 findings, 208 were refused alike, and 400 agreed with
+  strong, 20,000 programs were put into 38,246 sections and 14,891
+  PERFORM and GO TO statements turned; 19,351 came out alike, with
+  362,377 findings, 209 were refused alike, and 400 agreed with
   GnuCOBOL. This found one thing: a loop that performs a section did not
   see through the empty header to what the paragraph stores, and
   reported a read of a table the loop had filled.
@@ -680,7 +753,10 @@ line.
 The differential tests found these; `tests/gnucobol_differences.rs` shows
 each one. The first and the sixth do not reach a translated program
 unless asked to: COBOL Neo writes them so that GnuCOBOL does what COBOL
-says, notes each place, and the generated tests cover them. The other four are translated as they are written, and the generated
+says, notes each place, and the generated tests cover them; the same
+holds for the eighth. Nor does
+the seventh, which is not a fault of GnuCOBOL's but a statement it reads
+otherwise than the IBM compiler. The other four are translated as they are written, and the generated
 tests keep away from the second and third. The first is known to GnuCOBOL's maintainers (their
 bug #934, "BCD ADD/SUBTRACT does not apply default ROUNDED mode") and is
 put right in the development branch (r5289, July 2024), but not in 3.2,
@@ -726,6 +802,30 @@ branch. Neither has been answered yet.
    EVALUATE as EVALUATE TRUE over the comparisons, and such a name as the
    comparisons it stands for, and puts those right.
 
+7. `CALL ... ON EXCEPTION DISPLAY "A" NOT ON EXCEPTION DISPLAY "B"`:
+   GnuCOBOL's DISPLAY can have ON EXCEPTION and NOT ON EXCEPTION of its
+   own (for a screen), so GnuCOBOL gives the NOT ON EXCEPTION to the
+   DISPLAY, and runs it when the DISPLAY went well, that is, when the
+   CALL did not. The IBM compiler's DISPLAY has no such phrases, and
+   there the NOT ON EXCEPTION is the CALL's. This is GnuCOBOL's
+   extension at work, not a bug, and was not reported. A source compiled
+   by GnuCOBOL as it stands does one thing, and its translation the
+   other: the translation does what the IBM compiler's reading says.
+
+8. ADD or SUBTRACT of one operand (or of literals only) into a COMP-3
+   item with `ROUNDED MODE IS NEAREST-EVEN`: GnuCOBOL rounds an exact
+   half away from zero (0.25 becomes 0.3, 0.45 becomes 0.5) instead of
+   to the even digit. A zoned or binary receiver, a second operand that
+   is an item, GIVING and COMPUTE are rounded rightly, and so are the
+   other modes. These are the statements of the first difference, and
+   this may be the same fault in another place. COBOL Neo writes such a
+   statement with GIVING (`SUBTRACT a FROM p GIVING p ...`), which says
+   the same and is rounded as asked, and notes it; a statement with more
+   than one receiver cannot be written so, and is left and noted. It was
+   found on 2026-12-05 by the generated tests at fifteen times their
+   usual number, and has not been reported: the report as drafted is
+   under [gnucobol-reports/](gnucobol-reports/).
+
 Two things in the interpreter follow GnuCOBOL rather than any standard,
 and are part of what was compared: a quotient carries 38 more digits and
 is then cut off (so `1 / 3 * 3` is 0.999...), and a MOVE between packed
@@ -744,6 +844,14 @@ items carries a sign of F from an unsigned source into a signed receiver.
   that size fares. Speed has been measured on that program only.
 - GnuCOBOL versions other than 3.2.0, and `-std` settings other than
   `default`.
+- What the checks take a CALL to do (see "Called programs") against
+  what called programs do. The generated tests show that the
+  interpreter and GnuCOBOL agree on a CALL; no generated test runs a
+  caller with the monitor against a called program that, say, leaves
+  its result unset. The assumption is stated, not measured.
+- Dynamic calls as z/OS makes them (load modules, PGMNAME, a called
+  program in another language). Under GnuCOBOL the tests link every
+  program into one executable.
 - Binary items on a machine that keeps the low-order byte first: the
   bytes are those GnuCOBOL writes with its default `binary-byteorder`,
   big-endian, which is also IBM's. And binary items in the UNTRUSTED
@@ -771,9 +879,10 @@ items carries a sign of F from an unsigned source into a signed receiver.
   theorem about all programs (that the analysis is sound), which needs
   the semantics written out in it first; that is not started, and is not
   planned before the language stops moving.
-- **1.1.** First, what real programs cannot do without: COPY and
-  sections in the PROCEDURE DIVISION, USAGE COMP and BINARY (all three
-  done, see above), then CALL and the LINKAGE SECTION. Then: procedures with typed arguments and local variables;
+- **1.1.** First, what real programs cannot do without: COPY, sections
+  in the PROCEDURE DIVISION, USAGE COMP and BINARY, CALL and the LINKAGE
+  SECTION (all four done, see above), and then a look at real programs
+  for what they need next. Then: procedures with typed arguments and local variables;
   typed module imports in place of COPY; free-format source; a date type;
   a CRYPTO statement switched by policy, with a key-handle type, expanding
   to ICSF and PKCS #11; a unit-test facility.

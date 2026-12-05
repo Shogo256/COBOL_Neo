@@ -17,8 +17,9 @@ usage:
   cobneo build FILE [-o OUT.cob] [--map OUT.map.json] [--level LEVEL]
       Translate to plain COBOL, with a source map. By default the output is
       FILE with the extension .cob, and the map is the output plus .map.json.
-  cobneo run FILE [--level LEVEL]
-      Run the program in the reference interpreter.
+  cobneo run FILE [CALLED...] [--level LEVEL]
+      Run the program in the reference interpreter. CALLED are the sources
+      of the programs it can CALL, found by their PROGRAM-ID.
   cobneo cbom FILE... [-o BOM.json]
       List calls to ICSF cryptographic services as a CycloneDX 1.6 CBOM.
   cobneo --version | --help
@@ -36,12 +37,13 @@ LEVEL is one of:
   copybook that is not found is an error.
 
 --keep-gnucobol-behaviour (check, build, run)
-  GnuCOBOL 3.2 gets two things wrong that COBOL Neo knows of: it does not
-  round ADD or SUBTRACT into a COMP-3 item with ROUNDED and no MODE, and it
-  decides the wrong way when a zoned item is compared with a negative literal
-  of more integer digits than the item has. COBOL Neo writes both so that
-  GnuCOBOL does what COBOL says, and notes each place. With this option they
-  are written as they stand, for a translation that does under GnuCOBOL 3.2
+  GnuCOBOL 3.2 gets three things wrong that COBOL Neo knows of: it does not
+  round ADD or SUBTRACT into a COMP-3 item with ROUNDED and no MODE; in the
+  same statements it rounds a half away from zero where ROUNDED MODE IS
+  NEAREST-EVEN is written; and it decides the wrong way when a zoned item is
+  compared with a negative literal of more integer digits than the item has.
+  COBOL Neo writes all three so that GnuCOBOL does what COBOL says, and notes
+  each place. With this option they are written as they stand, for a translation that does under GnuCOBOL 3.2
   exactly what the original does.
 
 exit status: 0 done, 1 errors were reported, 2 the command could not be run
@@ -179,12 +181,27 @@ fn run(cmd: &str, a: &Args) -> Result<bool, String> {
             }
         }
         "run" => {
-            let file = one_file(a)?;
+            // The first file is the program that is run; the others are
+            // programs it can CALL.
+            let Some((file, called)) = a.files.split_first() else {
+                return Err("no source file given".into());
+            };
+            let mut subs = Vec::new();
+            for f in called {
+                match build_in(&read(f)?, f, &library(a, f), &a.options) {
+                    Ok(b) => {
+                        report(f, &b.diags);
+                        subs.push(b.lowered);
+                    }
+                    Err(diags) => return Ok(report(f, &diags)),
+                }
+            }
             match build_in(&read(file)?, file, &library(a, file), &a.options) {
                 Ok(b) => {
                     report(file, &b.diags);
                     let dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-                    let r = interp::run(&b.lowered, &dir);
+                    let subs: Vec<&cobol_neo::ast::Program> = subs.iter().collect();
+                    let r = interp::run_with(&b.lowered, &subs, &dir, interp::MAX_STEPS);
                     use std::io::Write;
                     std::io::stdout()
                         .write_all(&r.stdout)

@@ -42,6 +42,13 @@ pub fn quote(s: &str) -> String {
     format!("\"{}\"", s.replace('"', "\"\""))
 }
 
+fn call_target(t: &CallTarget) -> String {
+    match t {
+        CallTarget::Literal(name) => quote(name),
+        CallTarget::Item(r) => ref_text(r),
+    }
+}
+
 fn fig(f: &Fig) -> Vec<String> {
     match f {
         Fig::Zero => vec!["ZERO".into()],
@@ -362,10 +369,25 @@ pub fn emit(p: &Program, source_name: &str) -> Output {
                 e.item(r, 0);
             }
         }
+        if p.has_linkage {
+            if let Some(&l) = p.linkage.first() {
+                e.comments(p.items[l].line);
+            }
+            e.put(AREA_A, words("LINKAGE SECTION."), 0, "structure");
+            for &r in &p.linkage {
+                e.item(r, 0);
+            }
+        }
     }
 
     e.comments(p.proc_line);
-    e.put(AREA_A, words("PROCEDURE DIVISION."), p.proc_line, "source");
+    let mut header = words("PROCEDURE DIVISION");
+    if !p.using.is_empty() {
+        header.push("USING".into());
+        header.extend(p.using.iter().map(|&u| p.items[u].name.clone()));
+    }
+    header.last_mut().expect("words").push('.');
+    e.put(AREA_A, header, p.proc_line, "source");
     for para in &p.paras {
         if !para.name.is_empty() {
             e.comments(para.line);
@@ -836,6 +858,54 @@ impl<'a> E<'a> {
             S::Close(list) => {
                 t.push("CLOSE".into());
                 t.extend(list.iter().map(|f| self.p.files[*f].name.clone()));
+                self.put(col, t, line, kind);
+            }
+            S::Call {
+                target,
+                args,
+                on_exception,
+                not_exception,
+            } => {
+                t.push("CALL".into());
+                t.push(call_target(target));
+                let mut by = By::Reference;
+                for (k, (b, o)) in args.iter().enumerate() {
+                    if k == 0 {
+                        t.push("USING".into());
+                    }
+                    if *b != by {
+                        by = *b;
+                        t.extend(words(match by {
+                            By::Reference => "BY REFERENCE",
+                            By::Content => "BY CONTENT",
+                        }));
+                    }
+                    t.extend(operand(o));
+                }
+                self.put(col, t, line, kind);
+                if let Some(b) = on_exception {
+                    self.put(col + 4, words("ON EXCEPTION"), line, kind);
+                    self.block(b, col + 8);
+                    // GnuCOBOL's DISPLAY has exception phrases of its own,
+                    // and would take the NOT ON EXCEPTION that follows it
+                    // for its own; IBM's has none. The DISPLAY is closed.
+                    if let (Some(last), true) = (b.last(), not_exception.is_some()) {
+                        if matches!(last.kind, S::Display(..)) && !last.period {
+                            self.put(col + 8, vec!["END-DISPLAY".into()], last.line, kind);
+                        }
+                    }
+                }
+                if let Some(b) = not_exception {
+                    self.put(col + 4, words("NOT ON EXCEPTION"), line, kind);
+                    self.block(b, col + 8);
+                }
+                if on_exception.is_some() || not_exception.is_some() {
+                    self.put(col, vec!["END-CALL".into()], line, kind);
+                }
+            }
+            S::Cancel(list) => {
+                t.push("CANCEL".into());
+                t.extend(list.iter().map(call_target));
                 self.put(col, t, line, kind);
             }
             S::Display(ops, no_adv) => {

@@ -75,6 +75,25 @@ pub struct Cond88 {
 pub enum Section {
     File(usize),
     Working,
+    /// Storage of the program that calls this one.
+    Linkage,
+}
+
+/// How an argument of CALL is passed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum By {
+    /// The called program works on the caller's storage.
+    Reference,
+    /// The called program works on a copy.
+    Content,
+}
+
+/// The program a CALL or a CANCEL names.
+#[derive(Clone, Debug)]
+pub enum CallTarget {
+    Literal(String),
+    /// An item that holds the name when the statement runs.
+    Item(Ref),
 }
 
 #[derive(Clone, Debug)]
@@ -329,6 +348,14 @@ pub enum S {
         from: Option<Operand>,
     },
     Close(Vec<usize>),
+    Call {
+        target: CallTarget,
+        args: Vec<(By, Operand)>,
+        /// ON EXCEPTION (or ON OVERFLOW): the program could not be called.
+        on_exception: Option<Vec<Stmt>>,
+        not_exception: Option<Vec<Stmt>>,
+    },
+    Cancel(Vec<CallTarget>),
     /// The operands, and true for WITH NO ADVANCING.
     Display(Vec<Operand>, bool),
     StopRun,
@@ -410,6 +437,12 @@ pub struct Program {
     /// Level-01 and level-77 items of WORKING-STORAGE, in order.
     pub working: Vec<ItemId>,
     pub has_working: bool,
+    /// Level-01 and level-77 items of the LINKAGE SECTION, in order.
+    pub linkage: Vec<ItemId>,
+    pub has_linkage: bool,
+    /// PROCEDURE DIVISION USING: the items of the LINKAGE SECTION that
+    /// stand for the arguments of the CALL, in order.
+    pub using: Vec<ItemId>,
     pub paras: Vec<Para>,
     pub proc_line: Line,
     pub comments: Vec<(Line, String)>,
@@ -418,7 +451,8 @@ pub struct Program {
     /// Where each line was written, when COPY brought copybooks in: the
     /// lines of a program are then numbered through the text put together.
     pub sources: crate::copy::Sources,
-    /// Bytes of storage: file records, then WORKING-STORAGE.
+    /// Bytes of storage: file records, then WORKING-STORAGE, then the
+    /// LINKAGE SECTION (which stands for storage of the caller).
     pub storage: usize,
     pub next_stmt_id: usize,
 }

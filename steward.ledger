@@ -84,6 +84,7 @@ standard = binary items as in the Enterprise COBOL for z/OS 6.4 Language Referen
 verify = command -v cobc
 verify = cargo test --release --offline --test generated
 verify = cargo test --release --offline --test binary
+verify = cargo test --release --offline --test call
 verify = cargo test --release --offline --test differential
 verify = cargo test --release --offline --test gnucobol_differences
 recheck = 2027-06-04

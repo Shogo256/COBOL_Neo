@@ -228,6 +228,16 @@ impl<'a> L<'a> {
                             }
                         }
                     }
+                    // Nor does it round to even there: a half goes away
+                    // from zero. With GIVING it rounds as asked, and
+                    // `ADD a TO t` is `ADD a TO t GIVING t`.
+                    if !self.keep_rounding
+                        && a.targets.len() == 1
+                        && crate::check::rounds_to_even_wrongly(p, &a)
+                    {
+                        a.second = Some(Operand::Ref(a.targets[0].r.clone()));
+                        a.giving = true;
+                    }
                     a.on_error = self.opt(p, a.on_error);
                     a.not_error = self.opt(p, a.not_error);
                     S::Arith(a)
@@ -289,6 +299,17 @@ impl<'a> L<'a> {
                     into,
                     at_end: self.opt(p, at_end),
                     not_at_end: self.opt(p, not_at_end),
+                },
+                S::Call {
+                    target,
+                    args,
+                    on_exception,
+                    not_exception,
+                } => S::Call {
+                    target,
+                    args,
+                    on_exception: self.opt(p, on_exception),
+                    not_exception: self.opt(p, not_exception),
                 },
                 k => k,
             };

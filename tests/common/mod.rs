@@ -91,6 +91,18 @@ pub fn run_cobol_with(
     inputs: &[(&str, &[u8])],
     books: &[(&str, &str)],
 ) -> Ran {
+    run_cobol_all(cobol, &[], dir, inputs, books)
+}
+
+/// The same for a program that calls others: `called` is the COBOL of
+/// each, compiled into the one executable.
+pub fn run_cobol_all(
+    cobol: &str,
+    called: &[String],
+    dir: &Path,
+    inputs: &[(&str, &[u8])],
+    books: &[(&str, &str)],
+) -> Ran {
     let c = cobc();
     seed(dir, inputs);
     std::fs::write(dir.join("prog.cob"), cobol).expect("write the COBOL");
@@ -105,6 +117,11 @@ pub fn run_cobol_with(
         "prog",
         "prog.cob",
     ]);
+    for (n, text) in called.iter().enumerate() {
+        let name = format!("prog-called-{}.cob", n + 1);
+        std::fs::write(dir.join(&name), text).expect("write a called program");
+        cmd.arg(name);
+    }
     if !books.is_empty() {
         let lib = dir.join("prog-books");
         std::fs::create_dir_all(&lib).expect("create a directory for the copybooks");
@@ -336,6 +353,78 @@ pub fn differential_books(
     let original = run_cobol_with(src, &od, inputs, books);
     assert_same(
         &format!("{} (the source, with GnuCOBOL's own COPY)", name),
+        &reference,
+        &original,
+    );
+    reference
+}
+
+/// A program and the programs it calls, all in plain COBOL: each is
+/// translated, and the whole is run three ways that must agree. The
+/// translations run in the reference interpreter and, compiled into one
+/// executable, under GnuCOBOL; and the sources as they stand are compiled
+/// by GnuCOBOL.
+pub fn differential_calls(name: &str, src: &str, called: &[&str], inputs: &[(&str, &[u8])]) -> Ran {
+    differential_calls_how(name, src, called, inputs, true)
+}
+
+/// The same; with `as_they_stand` false the sources are not compiled as
+/// they stand, for programs with statements GnuCOBOL gets wrong unless
+/// they are translated.
+pub fn differential_calls_how(
+    name: &str,
+    src: &str,
+    called: &[&str],
+    inputs: &[(&str, &[u8])],
+    as_they_stand: bool,
+) -> Ran {
+    let translate = |text: &str, what: &str| match cobol_neo::build(text, what, Level::Warn) {
+        Ok(b) => b,
+        Err(d) => panic!(
+            "{}: not translated:\n{}",
+            what,
+            d.iter()
+                .map(|d| d.render(what))
+                .collect::<Vec<_>>()
+                .join("\n")
+        ),
+    };
+    let main = translate(src, name);
+    let subs: Vec<cobol_neo::Built> = called
+        .iter()
+        .enumerate()
+        .map(|(n, text)| translate(text, &format!("{}-called-{}", name, n + 1)))
+        .collect();
+    let dir = workdir(name);
+    let (rd, gd, od) = (
+        dir.join("reference"),
+        dir.join("gnucobol"),
+        dir.join("original"),
+    );
+    for d in [&rd, &gd, &od] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    seed(&rd, inputs);
+    let lowered: Vec<&cobol_neo::ast::Program> = subs.iter().map(|b| &b.lowered).collect();
+    let r = cobol_neo::interp::run_with(&main.lowered, &lowered, &rd, cobol_neo::interp::MAX_STEPS);
+    if let Some(e) = &r.error {
+        panic!("{}: the reference interpreter stopped: {}", name, e);
+    }
+    let reference = Ran {
+        stdout: r.stdout,
+        code: r.code,
+        files: files_in(&rd),
+    };
+    let texts: Vec<String> = subs.iter().map(|b| b.output.cobol.clone()).collect();
+    let gnu = run_cobol_all(&main.output.cobol, &texts, &gd, inputs, &[]);
+    assert_same(name, &reference, &gnu);
+    if !as_they_stand {
+        return reference;
+    }
+    let originals: Vec<String> = called.iter().map(|t| t.to_string()).collect();
+    let original = run_cobol_all(src, &originals, &od, inputs, &[]);
+    assert_same(
+        &format!("{} (the sources as they stand)", name),
         &reference,
         &original,
     );

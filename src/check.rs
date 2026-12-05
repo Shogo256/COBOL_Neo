@@ -345,6 +345,12 @@ pub fn check_with(p: &Program, options: &Options) -> Analysis {
         known: BTreeMap::new(),
         switches: BTreeMap::new(),
     };
+    // The LINKAGE SECTION is storage of the caller: what it holds is the
+    // caller's to have set.
+    for &id in &p.linkage {
+        init.assigned
+            .set_range(p.items[id].offset, p.items[id].total());
+    }
     for (id, it) in p.items.iter().enumerate() {
         if let Some(v) = &it.value {
             for (off, len) in c.cells(id) {
@@ -621,6 +627,75 @@ impl<'a> C<'a> {
         for s in stmts {
             for c in conds_of(&s.kind) {
                 self.miscompares(c, s.line);
+            }
+            if let S::Call {
+                target: CallTarget::Literal(name),
+                ..
+            } = &s.kind
+            {
+                if name.chars().any(|c| c.is_ascii_lowercase()) {
+                    let d = Diag {
+                        line: s.line,
+                        sev: Sev::Note,
+                        code: GNUCOBOL,
+                        msg: format!(
+                            "CALL \"{}\": GnuCOBOL looks for a program whose PROGRAM-ID is written exactly so, small letters and all; the IBM compiler, under its default PGMNAME(COMPAT), folds the name to upper case and calls {}",
+                            name,
+                            name.to_ascii_uppercase()
+                        ),
+                        fix: String::new(),
+                        file: None,
+                        copied_at: None,
+                    };
+                    if !self.diags.contains(&d) {
+                        self.diags.push(d);
+                    }
+                }
+            }
+            if let S::Arith(a) = &s.kind {
+                if rounds_to_even_wrongly(self.p, a) {
+                    let verb = if a.verb == Verb::Add {
+                        "ADD"
+                    } else {
+                        "SUBTRACT"
+                    };
+                    let what = format!(
+                        "GnuCOBOL 3.2 rounds a half away from zero in this {} into a COMP-3 item, where ROUNDED MODE IS NEAREST-EVEN asks for the even digit (0.25 becomes 0.3, not 0.2)",
+                        verb
+                    );
+                    let (msg, fix) = if self.keep_gnucobol {
+                        (
+                            format!(
+                                "{}. The statement is left as written (--keep-gnucobol-behaviour)",
+                                what
+                            ),
+                            "write it with GIVING, or as COMPUTE, to have it rounded to even"
+                                .to_string(),
+                        )
+                    } else if a.targets.len() == 1 {
+                        (
+                            format!("{}. COBOL Neo writes it with GIVING, which GnuCOBOL rounds as asked, so the translation rounds to even where the original compiled by GnuCOBOL 3.2 does not", what),
+                            "to have the statement written as it stands, use --keep-gnucobol-behaviour".to_string(),
+                        )
+                    } else {
+                        (
+                            format!("{}. With more than one receiver the statement cannot be written with GIVING, and is left as written", what),
+                            "write one statement for each receiver, or COMPUTE".to_string(),
+                        )
+                    };
+                    let d = Diag {
+                        line: s.line,
+                        sev: Sev::Note,
+                        code: GNUCOBOL,
+                        msg,
+                        fix,
+                        file: None,
+                        copied_at: None,
+                    };
+                    if !self.diags.contains(&d) {
+                        self.diags.push(d);
+                    }
+                }
             }
             if let S::Validate { target, .. } = &s.kind {
                 for f in self.p.validate_set(target.item) {
@@ -2315,6 +2390,9 @@ impl<'a> C<'a> {
                         }
                 }
                 S::SetTrue(l) => l.iter().any(|(_, r)| hits(r)),
+                S::Call { args, .. } => args
+                    .iter()
+                    .any(|(by, o)| matches!((by, o), (By::Reference, Operand::Ref(r)) if hits(r))),
                 S::PerformInline(_, PerfCtl::Varying { var, .. })
                 | S::PerformPara(_, _, PerfCtl::Varying { var, .. }) => hits(var),
                 S::GoTo(_) => leaving,
@@ -2839,6 +2917,55 @@ impl<'a> C<'a> {
                 }
                 st
             }
+            S::Call {
+                target,
+                args,
+                on_exception,
+                not_exception,
+            } => {
+                if let CallTarget::Item(r) = target {
+                    self.read(r, &st, sid, true, Use::Other);
+                }
+                for (by, o) in args {
+                    match (by, o) {
+                        // A copy is made: the item is read. The storage
+                        // itself is handed over unread: it may be there
+                        // for the called program to fill.
+                        (By::Reference, Operand::Ref(r)) => self.subscripts(r, &st, sid, true),
+                        (_, o) => self.read_operand(o, &st, sid, true, Use::Other),
+                    }
+                }
+                // What the called program does is not followed. An item
+                // passed BY REFERENCE is taken to have been given a value
+                // by it, and nothing that was known of the item is known
+                // any longer: not its range, not that VALIDATE passed it.
+                let mut called = st.clone();
+                for (by, o) in args {
+                    if let (By::Reference, Operand::Ref(r)) = (by, o) {
+                        self.store(r, &mut called, sid);
+                    }
+                }
+                let called = match not_exception {
+                    Some(b) => self.walk_block(b, called),
+                    None => called,
+                };
+                match on_exception {
+                    // The program could not be called: nothing was touched.
+                    Some(b) => {
+                        let failed = self.walk_block(b, st);
+                        join(&failed, &called)
+                    }
+                    None => called,
+                }
+            }
+            S::Cancel(list) => {
+                for t in list {
+                    if let CallTarget::Item(r) = t {
+                        self.read(r, &st, sid, true, Use::Other);
+                    }
+                }
+                st
+            }
             S::StopRun | S::Goback => {
                 self.program_end(&st, s.line);
                 st.dead = true;
@@ -3107,6 +3234,17 @@ pub fn rounding_mode_missing(p: &Program, t: &Target) -> bool {
         && !t.mode_written
 }
 
+/// ROUNDED MODE IS NEAREST-EVEN on a COMP-3 receiver of an ADD or SUBTRACT
+/// without GIVING: GnuCOBOL 3.2 rounds a half away from zero there.
+pub fn rounds_to_even_wrongly(p: &Program, a: &Arith) -> bool {
+    matches!(a.verb, Verb::Add | Verb::Subtract)
+        && !a.giving
+        && a.targets.iter().any(|t| {
+            p.items[t.r.item].usage == Usage::Comp3
+                && t.rounded == Some(crate::num::Round::NearestEven)
+        })
+}
+
 pub fn needs_rounding_mode(p: &Program, a: &Arith) -> bool {
     matches!(a.verb, Verb::Add | Verb::Subtract)
         && !a.giving
@@ -3298,6 +3436,14 @@ pub fn blocks(k: &S) -> Vec<&Vec<Stmt>> {
         } => {
             out.push(invalid);
             out.push(not_invalid);
+        }
+        S::Call {
+            on_exception,
+            not_exception,
+            ..
+        } => {
+            some(on_exception, &mut out);
+            some(not_exception, &mut out);
         }
         _ => {}
     }

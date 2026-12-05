@@ -102,7 +102,13 @@ impl Rng {
 
 fn corpus() -> Vec<String> {
     let mut out = Vec::new();
-    for dir in ["tests/programs", "tests/legacy", "tests/crypto", "examples"] {
+    for dir in [
+        "tests/programs",
+        "tests/legacy",
+        "tests/crypto",
+        "tests/refused",
+        "examples",
+    ] {
         let mut names: Vec<_> = std::fs::read_dir(dir)
             .unwrap()
             .map(|e| e.unwrap().path())
@@ -115,7 +121,13 @@ fn corpus() -> Vec<String> {
     out
 }
 
-const WORDS: [&str; 64] = [
+const WORDS: [&str; 70] = [
+    "CALL",
+    "CANCEL",
+    "USING",
+    "CONTENT",
+    "LINKAGE",
+    "GOBACK",
     "COPY",
     "REPLACING",
     "BY",

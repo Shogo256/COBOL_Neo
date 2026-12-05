@@ -13,16 +13,14 @@ use crate::reserved::is_reserved;
 
 type R<T> = Result<T, Diag>;
 
-const VERBS: [&str; 21] = [
+const VERBS: [&str; 23] = [
     "MOVE", "COMPUTE", "ADD", "SUBTRACT", "MULTIPLY", "DIVIDE", "IF", "EVALUATE", "PERFORM", "GO",
     "ALTER", "OPEN", "READ", "WRITE", "REWRITE", "CLOSE", "DISPLAY", "STOP", "GOBACK", "EXIT",
-    "CONTINUE",
+    "CONTINUE", "CALL", "CANCEL",
 ];
 const NEO_VERBS: [&str; 2] = ["SET", "VALIDATE"];
-const UNSUPPORTED_VERBS: [&str; 29] = [
+const UNSUPPORTED_VERBS: [&str; 27] = [
     "ACCEPT",
-    "CALL",
-    "CANCEL",
     "DELETE",
     "ENTRY",
     "EXEC",
@@ -292,8 +290,51 @@ impl P {
         self.prog.proc_line = self.line();
         self.i += 1;
         self.expect("DIVISION")?;
-        if self.is_any(&["USING", "RETURNING"]) {
-            return self.unsupported("PROCEDURE DIVISION USING / RETURNING (parameters)");
+        if self.eat("USING") {
+            while self.tok().kind == Tk::Word && !self.is("RETURNING") {
+                let line = self.line();
+                if self.is("BY") {
+                    if self.is_at(1, "VALUE") {
+                        return self.unsupported("PROCEDURE DIVISION USING BY VALUE");
+                    }
+                    self.i += 1;
+                    self.expect("REFERENCE")?;
+                    continue;
+                }
+                let r = self.item_ref()?;
+                let it = &self.prog.items[r.item];
+                if it.section != Section::Linkage || it.parent.is_some() || !r.subs.is_empty() {
+                    return Err(Diag::syntax(
+                        line,
+                        format!(
+                            "PROCEDURE DIVISION USING needs level-01 or level-77 items of the LINKAGE SECTION, and {} is not one",
+                            r.text
+                        ),
+                    ));
+                }
+                if it.redefines.is_some() {
+                    return Err(Diag::syntax(
+                        line,
+                        format!(
+                            "{} redefines another item and cannot be a parameter",
+                            r.text
+                        ),
+                    ));
+                }
+                if self.prog.using.contains(&r.item) {
+                    return Err(Diag::syntax(
+                        line,
+                        format!("{} is named twice in PROCEDURE DIVISION USING", r.text),
+                    ));
+                }
+                self.prog.using.push(r.item);
+            }
+            if self.prog.using.is_empty() {
+                return self.syntax("PROCEDURE DIVISION USING needs the name of a parameter");
+            }
+        }
+        if self.is("RETURNING") {
+            return self.unsupported("PROCEDURE DIVISION RETURNING");
         }
         self.expect_dot()?;
         self.procedure()?;
@@ -471,13 +512,13 @@ impl P {
                 self.expect_dot()?;
                 self.prog.has_working = true;
                 self.entries(Section::Working)?;
-            } else if self.is_any(&[
-                "LOCAL-STORAGE",
-                "LINKAGE",
-                "REPORT",
-                "SCREEN",
-                "COMMUNICATION",
-            ]) && self.is_at(1, "SECTION")
+            } else if self.is("LINKAGE") && self.is_at(1, "SECTION") {
+                self.i += 2;
+                self.expect_dot()?;
+                self.prog.has_linkage = true;
+                self.entries(Section::Linkage)?;
+            } else if self.is_any(&["LOCAL-STORAGE", "REPORT", "SCREEN", "COMMUNICATION"])
+                && self.is_at(1, "SECTION")
             {
                 return self.unsupported(format!("the {} SECTION", self.tok().up));
             } else {
@@ -946,6 +987,7 @@ impl P {
             } else {
                 match section {
                     Section::Working => self.prog.working.push(id),
+                    Section::Linkage => self.prog.linkage.push(id),
                     Section::File(f) => {
                         if level != 1 {
                             return Err(Diag::syntax(line, "a record of a file must be level 01"));
@@ -1018,6 +1060,15 @@ impl P {
                 ));
             }
             if let Some(v) = it.value.clone() {
+                if it.section == Section::Linkage {
+                    return Err(Diag::syntax(
+                        line,
+                        format!(
+                            "{} is in the LINKAGE SECTION, which is storage of the caller: it cannot have a VALUE",
+                            name
+                        ),
+                    ));
+                }
                 if it.section != Section::Working {
                     return Err(Diag::unsupported(line, "VALUE in the FILE SECTION"));
                 }
@@ -1115,7 +1166,9 @@ impl P {
             self.prog.files[f].rec_size = size;
             cursor += size;
         }
-        for &r in &self.prog.working.clone() {
+        let mut roots = self.prog.working.clone();
+        roots.extend(self.prog.linkage.iter().copied());
+        for &r in &roots {
             if let Some(t) = self.prog.items[r].redefines {
                 let off = self.prog.items[t].offset;
                 self.layout(r, off)?;
@@ -2176,6 +2229,41 @@ impl P {
         Ok(PerfCtl::Once)
     }
 
+    /// The program a CALL or CANCEL names: a literal, or an alphanumeric
+    /// item that holds the name.
+    fn call_target(&mut self, verb: &str) -> R<CallTarget> {
+        let line = self.line();
+        if self.tok().kind == Tk::Str {
+            let name = self.tok().text.trim().to_string();
+            self.i += 1;
+            if name.is_empty() {
+                return Err(Diag::syntax(
+                    line,
+                    format!("{} needs the name of a program", verb),
+                ));
+            }
+            return Ok(CallTarget::Literal(name));
+        }
+        if self.tok().kind != Tk::Word {
+            return self.syntax(format!(
+                "{} needs the name of a program: a literal, or an item that holds it; found {}",
+                verb,
+                self.shown()
+            ));
+        }
+        let r = self.item_ref()?;
+        if self.prog.items[r.item].kind != Kind::Alnum {
+            return Err(Diag::syntax(
+                line,
+                format!(
+                    "{} {}: the item that holds the name of the program must be alphanumeric",
+                    verb, r.text
+                ),
+            ));
+        }
+        Ok(CallTarget::Item(r))
+    }
+
     fn record_ref(&mut self, verb: &str) -> R<Ref> {
         let line = self.line();
         let r = self.item_ref()?;
@@ -2459,6 +2547,101 @@ impl P {
                     self.eat("END-REWRITE");
                     S::Rewrite { rec, from }
                 }
+            }
+            "CALL" => {
+                let target = self.call_target("CALL")?;
+                let mut args = Vec::new();
+                if self.eat("USING") {
+                    let mut by = By::Reference;
+                    loop {
+                        if self.is("BY") && self.is_at(1, "REFERENCE") {
+                            self.i += 2;
+                            by = By::Reference;
+                        } else if self.is("BY") && self.is_at(1, "CONTENT") {
+                            self.i += 2;
+                            by = By::Content;
+                        } else if self.is("REFERENCE") && !self.names.contains_key("REFERENCE") {
+                            self.i += 1;
+                            by = By::Reference;
+                        } else if self.is("CONTENT") && !self.names.contains_key("CONTENT") {
+                            self.i += 1;
+                            by = By::Content;
+                        } else if self.is("VALUE") || (self.is("BY") && self.is_at(1, "VALUE")) {
+                            return self.unsupported("CALL ... USING BY VALUE");
+                        }
+                        if self.is_any(&["OMITTED", "ADDRESS", "LENGTH"]) {
+                            return self
+                                .unsupported(format!("{} as an argument of CALL", self.tok().up));
+                        }
+                        let literal = matches!(self.tok().kind, Tk::Num | Tk::Str)
+                            || (self.tok().kind == Tk::Op && self.at(1).kind == Tk::Num);
+                        let named = self.tok().kind == Tk::Word
+                            && (self.names.contains_key(&self.tok().up)
+                                || self.file_names.contains_key(&self.tok().up));
+                        if !literal && !named {
+                            break;
+                        }
+                        let at = self.line();
+                        let o = self.operand()?;
+                        if by == By::Reference && !matches!(o, Operand::Ref(_)) {
+                            return Err(Diag::syntax(
+                                at,
+                                "a literal is passed BY CONTENT; BY REFERENCE needs a data item",
+                            ));
+                        }
+                        if matches!(o, Operand::Fig(_) | Operand::Num(_)) {
+                            // How such a literal is laid out for the
+                            // called program is the compiler's choice.
+                            return Err(Diag::unsupported(
+                                at,
+                                "a numeric literal or a figurative constant as an argument of CALL (move it to an item and pass that)",
+                            ));
+                        }
+                        args.push((by, o));
+                    }
+                    if args.is_empty() {
+                        return self.syntax(format!(
+                            "CALL ... USING needs an argument, found {}",
+                            self.shown()
+                        ));
+                    }
+                }
+                if self.is_any(&["RETURNING", "GIVING"]) {
+                    return self.unsupported(format!("CALL ... {}", self.tok().up));
+                }
+                let mut on_exception = None;
+                let mut not_exception = None;
+                let is_on = |p: &P, k: usize| p.is_at(k, "EXCEPTION") || p.is_at(k, "OVERFLOW");
+                if is_on(self, 0) || (self.is("ON") && is_on(self, 1)) {
+                    self.eat("ON");
+                    self.i += 1;
+                    on_exception = Some(self.block()?);
+                }
+                if self.is("NOT")
+                    && (self.is_at(1, "EXCEPTION")
+                        || (self.is_at(1, "ON") && self.is_at(2, "EXCEPTION")))
+                {
+                    self.i += 1;
+                    self.eat("ON");
+                    self.i += 1;
+                    not_exception = Some(self.block()?);
+                }
+                self.eat("END-CALL");
+                S::Call {
+                    target,
+                    args,
+                    on_exception,
+                    not_exception,
+                }
+            }
+            "CANCEL" => {
+                let mut list = vec![self.call_target("CANCEL")?];
+                while self.tok().kind == Tk::Str
+                    || (self.tok().kind == Tk::Word && self.names.contains_key(&self.tok().up))
+                {
+                    list.push(self.call_target("CANCEL")?);
+                }
+                S::Cancel(list)
             }
             "CLOSE" => {
                 let mut list = Vec::new();

@@ -439,16 +439,21 @@ fn levels_decide_the_exit_status() {
 #[test]
 fn what_is_not_supported_is_an_error_with_its_line() {
     let dir = common::workdir("cli-unsupported");
-    let crypto = repo("tests/crypto/keysvc.cbl");
-    let o = cobneo(&dir, &["build", &crypto, "-o", "keysvc.cob"]);
+    std::fs::write(
+        dir.join("asks.cbl"),
+        "       IDENTIFICATION DIVISION.\n       PROGRAM-ID. ASKS.\n       DATA DIVISION.\n       WORKING-STORAGE SECTION.\n       01  A PIC X(4).\n       PROCEDURE DIVISION.\n       MAIN-PARA.\n           ACCEPT A.\n           STOP RUN.\n",
+    )
+    .unwrap();
+    let o = cobneo(&dir, &["build", "asks.cbl", "-o", "asks.cob"]);
     assert_eq!(o.status.code(), Some(1));
     assert!(
-        err(&o)
-            .contains("keysvc.cbl:18: error[NEO-UNSUPPORTED]: unsupported in COBOL Neo 1.0: the CALL statement"),
+        err(&o).contains(
+            "asks.cbl:8: error[NEO-UNSUPPORTED]: unsupported in COBOL Neo 1.0: the ACCEPT statement"
+        ),
         "{}",
         err(&o)
     );
-    assert!(!dir.join("keysvc.cob").exists());
+    assert!(!dir.join("asks.cob").exists());
 }
 
 #[test]
@@ -991,4 +996,50 @@ fn cbom_reads_the_copybooks_too() {
         "bom.json".to_string()
     });
     assert!(ok, "{}", said);
+}
+
+// ---- CALL ----
+
+#[test]
+fn run_takes_the_programs_that_are_called() {
+    let dir = common::workdir("cli-call");
+    std::fs::write(
+        dir.join("main.cbl"),
+        "       IDENTIFICATION DIVISION.\n       PROGRAM-ID. MAINP.\n       DATA DIVISION.\n       WORKING-STORAGE SECTION.\n       01  N PIC 9(3) VALUE 4.\n       PROCEDURE DIVISION.\n       MAIN-PARA.\n           CALL \"TWICE\" USING N.\n           CALL \"TWICE\" USING N.\n           DISPLAY N.\n           MOVE 3 TO RETURN-CODE.\n           STOP RUN.\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("twice.cbl"),
+        "       IDENTIFICATION DIVISION.\n       PROGRAM-ID. TWICE.\n       DATA DIVISION.\n       LINKAGE SECTION.\n       01  N PIC 9(3).\n       PROCEDURE DIVISION USING N.\n           MULTIPLY 2 BY N.\n           GOBACK.\n",
+    )
+    .unwrap();
+    let o = cobneo(&dir, &["run", "main.cbl", "twice.cbl"]);
+    assert_eq!(out(&o), "016\n");
+    assert_eq!(o.status.code(), Some(3));
+    // What the checks say of the called program is reported under its name.
+    assert!(
+        err(&o).contains("twice.cbl:7: warning[NEO1]: "),
+        "{}",
+        err(&o)
+    );
+    // Without the called program the CALL cannot be made, and the run
+    // says so.
+    let o = cobneo(&dir, &["run", "main.cbl"]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(
+        err(&o).contains(
+            "main.cbl: stopped: line 8: CALL of TWICE: no program of that name was given"
+        ),
+        "{}",
+        err(&o)
+    );
+    // A called program that is refused stops the run before it starts.
+    std::fs::write(dir.join("bad.cbl"), "       IDENTIFICATION DIVISION.\n       PROGRAM-ID. BAD.\n       PROCEDURE DIVISION.\n           ACCEPT X.\n").unwrap();
+    let o = cobneo(&dir, &["run", "main.cbl", "bad.cbl"]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(err(&o).contains("bad.cbl:4: error["), "{}", err(&o));
+    assert_eq!(out(&o), "");
+    // The other commands take one source.
+    let o = cobneo(&dir, &["check", "main.cbl", "twice.cbl"]);
+    assert_eq!(o.status.code(), Some(2));
 }

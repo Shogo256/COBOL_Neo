@@ -52,7 +52,11 @@ pub struct Trace {
 enum Flow {
     Next,
     Goto(usize),
+    /// STOP RUN: the run is over, whichever program said so.
     Stop,
+    /// GOBACK, or the end of the program: back to the caller, and for
+    /// the program that was run first the end of the run.
+    Back,
 }
 
 type R<T> = Result<T, String>;
@@ -79,6 +83,14 @@ enum Mode {
 
 struct I<'a> {
     p: &'a Program,
+    /// The programs a CALL can reach, by their PROGRAM-ID.
+    lib: &'a [&'a Program],
+    /// The called programs that have been entered and not cancelled, with
+    /// their storage as they left it. While a program runs it is not
+    /// here, and neither is any program that waits for it to come back.
+    loaded: HashMap<String, I<'a>>,
+    /// The programs that wait for this one to come back, and this one.
+    active: Vec<String>,
     mem: Vec<u8>,
     out: Vec<u8>,
     files: Vec<Mode>,
@@ -88,6 +100,8 @@ struct I<'a> {
     depth: usize,
     /// Statements being run, one inside the other.
     nest: usize,
+    /// The program the last CALL ran ended the run with STOP RUN.
+    flow_after_call: bool,
     cur_para: usize,
     dir: PathBuf,
     max_steps: u64,
@@ -120,7 +134,7 @@ struct I<'a> {
     open: Vec<bool>,
 }
 
-const MAX_STEPS: u64 = 50_000_000;
+pub const MAX_STEPS: u64 = 50_000_000;
 
 pub fn run(p: &Program, dir: &Path) -> RunResult {
     run_limited(p, dir, MAX_STEPS)
@@ -137,24 +151,37 @@ const STACK: usize = 512 * 1024 * 1024;
 
 /// The same, stopping with an error after `max_steps` statements.
 pub fn run_limited(p: &Program, dir: &Path, max_steps: u64) -> RunResult {
+    run_with(p, &[], dir, max_steps)
+}
+
+/// Run a program that may CALL others: `called` are the programs it and
+/// they can reach, found by PROGRAM-ID. A CALL of any other program is an
+/// exception (ON EXCEPTION is taken, or the run stops). The trace is of
+/// the first program only: what the called programs do is run, not
+/// watched.
+pub fn run_with(p: &Program, called: &[&Program], dir: &Path, max_steps: u64) -> RunResult {
     std::thread::scope(|s| {
         match std::thread::Builder::new()
             .stack_size(STACK)
-            .spawn_scoped(s, || run_here(p, dir, max_steps))
+            .spawn_scoped(s, || run_here(p, called, dir, max_steps))
         {
             Ok(h) => match h.join() {
                 Ok(r) => r,
                 Err(panic) => std::panic::resume_unwind(panic),
             },
             // No room for such a stack: on the caller's, then.
-            Err(_) => run_here(p, dir, max_steps),
+            Err(_) => run_here(p, called, dir, max_steps),
         }
     })
 }
 
-fn run_here(p: &Program, dir: &Path, max_steps: u64) -> RunResult {
+/// A program ready to run: its storage as its VALUE clauses leave it.
+fn load<'a>(p: &'a Program, lib: &'a [&'a Program], dir: &Path, max_steps: u64) -> R<I<'a>> {
     let mut i = I {
         p,
+        lib,
+        loaded: HashMap::new(),
+        active: vec![p.name.clone()],
         mem: vec![b' '; p.storage],
         out: Vec::new(),
         files: p.files.iter().map(|_| Mode::Closed).collect(),
@@ -163,6 +190,7 @@ fn run_here(p: &Program, dir: &Path, max_steps: u64) -> RunResult {
         steps: 0,
         depth: 0,
         nest: 0,
+        flow_after_call: false,
         cur_para: 0,
         dir: dir.to_path_buf(),
         max_steps,
@@ -187,17 +215,37 @@ fn run_here(p: &Program, dir: &Path, max_steps: u64) -> RunResult {
             i.untrusted[off..off + len].fill(true);
         }
     }
-    let error = i
-        .init()
-        .and_then(|_| {
-            if p.paras.is_empty() {
-                Ok(Flow::Stop)
-            } else {
-                i.run_range(0, usize::MAX)
+    // The LINKAGE SECTION is the caller's storage, and the caller's to
+    // have set.
+    for &l in &p.linkage {
+        let (off, len) = p.span(l);
+        i.written[off..off + len].fill(true);
+    }
+    i.init()?;
+    Ok(i)
+}
+
+fn run_here(p: &Program, lib: &[&Program], dir: &Path, max_steps: u64) -> RunResult {
+    let mut i = match load(p, lib, dir, max_steps) {
+        Ok(i) => i,
+        Err(e) => {
+            return RunResult {
+                trace: Trace::default(),
+                stdout: Vec::new(),
+                code: 1,
+                error: Some(in_file(p, e)),
             }
-        })
-        .err();
-    let flush = i.close_all();
+        }
+    };
+    let error = i.enter().err();
+    let mut flush = i.close_all();
+    // The files of the called programs are closed with the run.
+    let mut names: Vec<String> = i.loaded.keys().cloned().collect();
+    names.sort();
+    for n in names {
+        let closed = i.loaded.get_mut(&n).expect("loaded").close_all();
+        flush = flush.and(closed);
+    }
     if error.is_none() {
         let mut left: Vec<Line> = i.pending.values().copied().collect();
         left.sort();
@@ -1151,7 +1199,7 @@ impl<'a> I<'a> {
         let p = self.p;
         let flow = loop {
             if pc >= p.paras.len() {
-                break Flow::Stop;
+                break Flow::Back;
             }
             self.cur_para = pc;
             match self.block(&p.paras[pc].stmts)? {
@@ -1163,6 +1211,7 @@ impl<'a> I<'a> {
                 }
                 Flow::Goto(t) => pc = t,
                 Flow::Stop => break Flow::Stop,
+                Flow::Back => break Flow::Back,
             }
         };
         self.cur_para = saved;
@@ -1178,6 +1227,150 @@ impl<'a> I<'a> {
             }
         }
         Ok(Flow::Next)
+    }
+
+    /// Run the program from its first statement.
+    fn enter(&mut self) -> R<Flow> {
+        if self.p.paras.is_empty() {
+            Ok(Flow::Back)
+        } else {
+            self.run_range(0, usize::MAX)
+        }
+    }
+
+    /// The name a CALL or CANCEL means. It is the PROGRAM-ID letter for
+    /// letter, as GnuCOBOL takes it. (IBM, under its default
+    /// PGMNAME(COMPAT), folds names to upper case.)
+    fn program_name(&mut self, t: &CallTarget) -> R<String> {
+        Ok(match t {
+            CallTarget::Literal(n) => n.clone(),
+            CallTarget::Item(r) => {
+                let b = self.bytes_of(r)?;
+                String::from_utf8_lossy(&b).trim_end().to_string()
+            }
+        })
+    }
+
+    /// Where an argument is, and how long.
+    fn arg_span(&mut self, r: &Ref) -> R<(usize, usize)> {
+        let off = self.addr(r)?;
+        let it = &self.p.items[r.item];
+        Ok((
+            off,
+            if r.subs.is_empty() {
+                it.total()
+            } else {
+                it.size
+            },
+        ))
+    }
+
+    /// CALL a program. False: no program of that name was given. True:
+    /// it was run, and `flow_after_call` says whether it ended the run
+    /// with STOP RUN.
+    fn call(&mut self, name: &str, args: &[(By, Operand)], line: Line) -> R<bool> {
+        if self.active.iter().any(|a| a == name) {
+            return Err(format!(
+                "line {}: CALL of {}, which is still running: COBOL does not define a program that calls itself",
+                line, name
+            ));
+        }
+        let mut sub = match self.loaded.remove(name) {
+            Some(sub) => sub,
+            None => {
+                let lib = self.lib;
+                match lib.iter().find(|q| q.name == name) {
+                    Some(q) => load(q, lib, &self.dir, self.max_steps)
+                        .map_err(|e| format!("in {}, {}", name, in_file(q, e)))?,
+                    None => return Ok(false),
+                }
+            }
+        };
+        let params = sub.p.using.clone();
+        if params.len() != args.len() {
+            return Err(format!(
+                "line {}: CALL of {} with {} argument{}, and its PROCEDURE DIVISION USING names {}: what it then works on is not defined",
+                line,
+                name,
+                args.len(),
+                if args.len() == 1 { "" } else { "s" },
+                params.len()
+            ));
+        }
+        // The arguments are copied in, and those passed BY REFERENCE
+        // copied back: the same as working on the caller's storage, as
+        // long as no storage is passed twice.
+        let mut back: Vec<(usize, usize, usize)> = Vec::new();
+        for ((by, o), &param) in args.iter().zip(&params) {
+            let (poff, plen) = sub.p.span(param);
+            let bytes = match o {
+                Operand::Ref(r) => {
+                    let (off, len) = self.arg_span(r)?;
+                    if *by == By::Reference {
+                        if back
+                            .iter()
+                            .any(|&(o2, l2, _)| o2 < off + len && off < o2 + l2)
+                        {
+                            return Err(format!(
+                                "line {}: CALL of {}: {} is passed BY REFERENCE in storage that another argument has too; that is not followed here",
+                                line, name, r.text
+                            ));
+                        }
+                        back.push((off, len.min(plen), poff));
+                    } else {
+                        self.view(r.item);
+                        self.rd(off, len);
+                    }
+                    self.mem[off..off + len].to_vec()
+                }
+                Operand::Str(s) => s.as_bytes().to_vec(),
+                _ => {
+                    return Err(format!(
+                    "line {}: an argument of CALL that is not an item or an alphanumeric literal",
+                    line
+                ))
+                }
+            };
+            if bytes.len() < plen {
+                return Err(format!(
+                    "line {}: CALL of {}: {} there is {} bytes, and the argument {}: what lies past the argument is not defined",
+                    line,
+                    name,
+                    sub.p.items[param].name,
+                    plen,
+                    bytes.len()
+                ));
+            }
+            sub.mem[poff..poff + plen].copy_from_slice(&bytes[..plen]);
+        }
+        sub.out = std::mem::take(&mut self.out);
+        sub.steps = self.steps;
+        sub.nest = self.nest;
+        sub.depth = 0;
+        sub.rc = self.rc;
+        sub.loaded = std::mem::take(&mut self.loaded);
+        sub.active = self.active.clone();
+        sub.active.push(name.to_string());
+        let flow = sub.enter();
+        self.out = std::mem::take(&mut sub.out);
+        self.steps = sub.steps;
+        self.rc = sub.rc;
+        self.loaded = std::mem::take(&mut sub.loaded);
+        let flow = flow.map_err(|e| {
+            if e.starts_with("in ") {
+                e
+            } else {
+                format!("in {}, {}", name, in_file(sub.p, e))
+            }
+        });
+        for (off, len, poff) in back {
+            let bytes = sub.mem[poff..poff + len].to_vec();
+            self.mem[off..off + len].copy_from_slice(&bytes);
+            self.wr(off, len);
+        }
+        self.loaded.insert(name.to_string(), sub);
+        self.flow_after_call = matches!(flow?, Flow::Stop);
+        Ok(true)
     }
 
     fn opt(&mut self, b: &Option<Vec<Stmt>>) -> R<Flow> {
@@ -1584,7 +1777,44 @@ impl<'a> I<'a> {
                     self.out.push(b'\n');
                 }
             }
-            S::StopRun | S::Goback => return Ok(Flow::Stop),
+            S::StopRun => return Ok(Flow::Stop),
+            S::Goback => return Ok(Flow::Back),
+            S::Call {
+                target,
+                args,
+                on_exception,
+                not_exception,
+            } => {
+                let name = self.program_name(target)?;
+                return if self.call(&name, args, line)? {
+                    match self.flow_after_call {
+                        true => Ok(Flow::Stop),
+                        false => self.opt(not_exception),
+                    }
+                } else {
+                    match on_exception {
+                        Some(b) => self.block(b),
+                        None => Err(format!(
+                            "line {}: CALL of {}: no program of that name was given, and there is no ON EXCEPTION",
+                            line, name
+                        )),
+                    }
+                };
+            }
+            S::Cancel(list) => {
+                for t in list {
+                    let name = self.program_name(t)?;
+                    if self.active.contains(&name) {
+                        return Err(format!(
+                            "line {}: CANCEL of {}, which is still running",
+                            line, name
+                        ));
+                    }
+                    if let Some(mut gone) = self.loaded.remove(&name) {
+                        gone.close_all()?;
+                    }
+                }
+            }
             S::Exit | S::Continue => {}
             S::SetTrue(list) => {
                 for (cid, r) in list {
