@@ -14,8 +14,9 @@ the places where COBOL lets a mistake through without a word, and writes
 plain COBOL: the same names, laid out to be read, with nothing of COBOL
 Neo's needed to run it.
 
-This is version 1.0, the first release. It covers a part of COBOL, named
-below, and that part is narrower than most COBOL in use: COPY, sections,
+This is version 1.0.1: the first release, 1.0.0, with one error in the
+COBOL it writes put right (see "The COBOL it writes"). It covers a part
+of COBOL, named below, and that part is narrower than most COBOL in use: COPY, sections,
 COMP and BINARY items and CALL are not read yet. Anything outside it is
 refused with its line, never passed through unread.
 It has been verified with GnuCOBOL 3.2 only. **It has not been run against
