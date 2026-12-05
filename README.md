@@ -715,12 +715,15 @@ monitor of the stress tests) is recorded for the first program only.
   **Version 1.0.0 did not close it**: of
   `ADD 5 TO A ON SIZE ERROR ADD 1 TO B END-ADD NOT ON SIZE ERROR
   DISPLAY "..." END-ADD` it wrote the inner ADD without END-ADD, and
-  the translation displayed the line whenever the inner ADD went well,
-  which the source never does. So with COMPUTE, SUBTRACT, MULTIPLY and
-  DIVIDE. Found on 2026-12-06 and measured on the 1.0.0 that was
-  released; a translation made with 1.0.0 of a program that closes a
-  statement just before a NOT phrase is wrong there. A differential
-  test now holds each kind of statement to this
+  the NOT ON SIZE ERROR became the inner ADD's. The translation then
+  displayed the line when the outer ADD overflowed and the inner one
+  did not, and did not display it when the outer ADD went well: the
+  wrong way round both times. So with COMPUTE, SUBTRACT, MULTIPLY,
+  DIVIDE and READ. Found on 2026-12-06 and measured on the 1.0.0 that
+  was released; a translation made with 1.0.0 of a program that closes
+  a statement just before a NOT phrase is wrong there, and should be
+  made again. Version 1.0.1 is 1.0.0 with this put right. A
+  differential test now holds each kind of statement to this
   ([tests/programs/nested.cbl](tests/programs/nested.cbl)).
 - GnuCOBOL's DISPLAY and ACCEPT have exception phrases of their own,
   and the IBM compiler's have none; so `ON EXCEPTION DISPLAY "..." NOT
