@@ -107,10 +107,13 @@ cargo build --release
 cobneo check FILE [--level LEVEL]      run the checks, write nothing
 cobneo build FILE [-o OUT.cob] [--map OUT.map.json] [--level LEVEL]
                                        translate to COBOL, with a source map
-cobneo run FILE [CALLED...] [--level LEVEL]
+cobneo run FILE [CALLED...] [--level LEVEL] [--now "YYYY-MM-DD HH:MM:SS"]
                                        run in the reference interpreter;
                                        CALLED are the sources of the
-                                       programs FILE can CALL
+                                       programs FILE can CALL; ACCEPT
+                                       reads the standard input, and
+                                       finds the date and time of --now
+                                       (or the clock, in UTC)
 cobneo cbom FILE... [-o BOM.json]      list calls to ICSF cryptography
 
 -I DIR                                 (every command, may be repeated)
@@ -304,6 +307,20 @@ since the statement on it was cut.
   paragraph of the section, or of paragraphs that stop short of its end,
   does not: control runs on into what follows the section. GnuCOBOL does
   the same. NEO2 reports an EXIT SECTION that leaves such a PERFORM.
+- **ACCEPT.** `ACCEPT item FROM DATE`, `DATE YYYYMMDD`, `DAY`, `DAY
+  YYYYDDD`, `DAY-OF-WEEK` and `TIME` give a number of 6, 8, 5, 7, 1 and 8
+  digits (the day of the week 1 for Monday, the time with hundredths of
+  a second), moved to the item as MOVE moves such a number: NEO1 reports
+  an item that holds fewer digits. `ACCEPT item` (or `FROM SYSIN`) takes
+  a line of the system input and moves it as characters; the item must
+  not be numeric, since the IBM compiler puts the characters into such
+  an item as they are and GnuCOBOL makes a number of them. A line is
+  what GnuCOBOL reads: up to the line feed, cut or filled out with
+  spaces, and past the end of the input the item gets spaces. The
+  Language Reference has it otherwise for z/OS (records are read until
+  the item is full, and at the end of the input the item is left as it
+  was); that is not followed. What ACCEPT puts into an UNTRUSTED record
+  must pass VALIDATE like anything else in it.
 - **INITIALIZE** of items, with no other phrase: every elementary item
   that has a name gets zero if it is numeric (in its own usage) and
   spaces if it is not. FILLER is left as it is, and so is what REDEFINES
@@ -379,7 +396,8 @@ Each of these is an error naming the line; nothing is skipped silently.
   VALUE on a group; hexadecimal and national literals.
 - Indexed and relative files, variable-length records, SORT and MERGE,
   WRITE ... ADVANCING, records of different lengths under one FD.
-- ACCEPT, STRING, UNSTRING, INSPECT, SEARCH, SET for indexes,
+- ACCEPT from the console or any other name, and of a numeric item from
+  the system input; STRING, UNSTRING, INSPECT, SEARCH, SET for indexes,
   MOVE CORRESPONDING, NEXT SENTENCE, GO TO ... DEPENDING ON, EVALUATE ...
   ALSO, exponentiation, intrinsic functions, class tests other than
   NUMERIC, SPECIAL-NAMES; INITIALIZE with REPLACING or any other phrase;
@@ -599,12 +617,13 @@ expansion to ICSF and PKCS #11 are planned for 1.1.
 ## Verification
 
 Measured on 2026-12-05, Linux x86-64, rustc 1.99.1, `cobc (GnuCOBOL) 3.2.0`
-with `-std=default -fbinary-size=2-4-8`, cyclonedx-cli 0.30.0. `cargo test` runs 220 tests; all
+with `-std=default -fbinary-size=2-4-8`, cyclonedx-cli 0.30.0. `cargo test` runs 226 tests; all
 pass.
 
 | Suite | Tests | What it shows |
 |---|---|---|
 | `src` (unit) | 21 | decimal arithmetic against i128, rounding modes, the lexer, the numbering of lines through copybooks, the reserved words, the table of ICSF entry points |
+| `tests/accept.rs` | 5 | ACCEPT: the date and the time at five instants (a leap day, the last second of a year, the first day of a century) and four inputs (lines cut and filled out, an empty one, none), each run three ways that agree, GnuCOBOL being given the same date and input; digits dropped, and reported; an UNTRUSTED record accepted into; six things refused |
 | `tests/binary.rs` | 7 | binary items: every spelling and size written to a file and compared byte for byte with what GnuCOBOL writes; stores cut to the PICTURE, and reported; group moves; VALIDATE of a binary item; a value past the PICTURE stopping the interpreter; seven things refused; the note for GnuCOBOL |
 | `tests/call.rs` | 12 | CALL and the LINKAGE SECTION: five sets of programs run three ways that agree (the translations in the reference interpreter and, in one executable, under GnuCOBOL; and the sources as they stand under GnuCOBOL), with BY REFERENCE and BY CONTENT, storage kept and cancelled, nested calls, STOP RUN and RETURN-CODE from a called program, RETURN-CODE read after a CALL, a called program with a file; what the checks take a CALL to do; 19 things refused; seven things COBOL does not define, stopping the interpreter |
 | `tests/checks.rs` | 86 | each of the eight checks finds what it should and is quiet on sound code; the three levels; 35 unsupported constructs refused with their line |
@@ -618,7 +637,7 @@ pass.
 | `tests/stress.rs` | 8 | fuzzing, soundness against a monitored run (arithmetic and tables, files, VALIDATE and discriminators), programs cut into copybooks, programs put into sections, scale, and a run that goes ever deeper, at the weak strength (see below) |
 | `tests/systems.rs` | 3 | three whole programs written in COBOL Neo (see below) |
 | `tests/legacy.rs` | 3 | three older-style programs that trip the checks: translated at `warn`, refused at `strict`, and under GnuCOBOL the translation does what the original does |
-| `tests/cli.rs` | 14 | the commands, exit statuses, the source map line by line, the CBOM and its validation against the CycloneDX 1.6 schema, the note and the option for rounding under GnuCOBOL, the first example above; copybooks found beside the source, with `-I` and in a library, a copybook not found stopping every command, and the CBOM reading copybooks; `run` with the programs that are called |
+| `tests/cli.rs` | 15 | the commands, exit statuses, the source map line by line, the CBOM and its validation against the CycloneDX 1.6 schema, the note and the option for rounding under GnuCOBOL, the first example above; copybooks found beside the source, with `-I` and in a library, a copybook not found stopping every command, and the CBOM reading copybooks; `run` with the programs that are called, with the standard input and with `--now` |
 
 The **reference interpreter** ([src/interp.rs](src/interp.rs)) runs the
 lowered program with exact decimal arithmetic and keeps storage as bytes:
@@ -668,16 +687,16 @@ default; `medium`; `strong`). All three were run on 2026-12-05 and pass.
   a line; none makes COBOL Neo panic, and no translation makes the
   reference interpreter panic. The damage includes COPY statements,
   with and without REPLACING, of copybooks that are sound, damaged,
-  missing, or copy themselves. At strong: 44,766 translated, 355,234
+  missing, or copy themselves. At strong: 44,962 translated, 355,038
   refused, 0 panics.
 - **Soundness.** The reference interpreter records what a run does:
   stores that drop digits, reads of storage never set, FILE STATUS left
   unread. For each generated program, every such event must have been
   reported by NEO1 or NEO5 on that line; no subscript may leave its table
   without a generated check stopping the run; and GnuCOBOL must display
-  what the interpreter displays. At strong, 25,838 lossy stores and
-  76,980 reads of unset storage were seen in 20,000 programs, and every
-  one had been reported; 10,022 runs were stopped by a generated check,
+  what the interpreter displays. At strong, 25,256 lossy stores and
+  76,588 reads of unset storage were seen in 20,000 programs, and every
+  one had been reported; 9,933 runs were stopped by a generated check,
   none ran outside a table. This shows the checks did not miss what
   these runs did. It does not show they miss nothing: a run covers the
   paths it takes.
@@ -718,22 +737,25 @@ default; `medium`; `strong`). All three were run on 2026-12-05 and pass.
   and the same run with the same events seen at the same lines; or be
   refused for the same reason at the same line. (The message of a
   generated subscript check names its line, and so differs: `44` whole,
-  `8 of CUT3` cut.) At strong, 20,000 programs were cut into 77,934
-  copybooks, 28,422 of them copied with REPLACING and 15,944 from inside
-  a copybook; 19,771 were translated alike, with 366,505 findings, and
+  `8 of CUT3` cut.) At strong, 20,000 programs were cut into 77,983
+  copybooks, 28,538 of them copied with REPLACING and 15,955 from inside
+  a copybook; 19,771 were translated alike, with 366,016 findings, and
   229 refused alike. This shows that COPY changes nothing where the text
   is the same. It says nothing of text that REPLACING makes differ in
   more than one word, which the 12 phrases of `tests/copy.rs` cover.
 - **Sections.** Section headers are put before paragraphs of a program
   at random (a header has no statements, so nothing changes), and where
   a section came to hold one paragraph, PERFORM and GO TO of that
-  paragraph are turned to name the section, which is the same. With
+  paragraph are turned to name the section, which is the same; and
+  where such a paragraph is then performed only as its section, its
+  EXIT PARAGRAPH statements are turned into EXIT SECTION, which there is
+  the same too. With
   sections and without, a program must have the same findings at the
   same lines and the same run with the same events; some are compiled
   by GnuCOBOL as well, which must take the sections the same way. At
-  strong, 20,000 programs were put into 38,246 sections and 14,891
+  strong, 20,000 programs were put into 38,246 sections and 15,420
   PERFORM and GO TO statements turned; 19,351 came out alike, with
-  362,377 findings, 209 were refused alike, and 400 agreed with
+  362,580 findings, 209 were refused alike, and 400 agreed with
   GnuCOBOL. This found one thing: a loop that performs a section did not
   see through the empty header to what the paragraph stores, and
   reported a read of a table the loop had filled.
@@ -900,6 +922,10 @@ items carries a sign of F from an unsigned source into a signed receiver.
 - Dynamic calls as z/OS makes them (load modules, PGMNAME, a called
   program in another language). Under GnuCOBOL the tests link every
   program into one executable.
+- ACCEPT on z/OS: the system input as records, and what a program
+  finds at its end. The clock of the reference interpreter is UTC (the
+  Rust standard library does not know the time zone); GnuCOBOL's is
+  local time. With a date given to both, they agree.
 - Binary items on a machine that keeps the low-order byte first: the
   bytes are those GnuCOBOL writes with its default `binary-byteorder`,
   big-endian, which is also IBM's. And binary items in the UNTRUSTED

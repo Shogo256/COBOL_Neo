@@ -1,6 +1,6 @@
       * SPDX-License-Identifier: AGPL-3.0-only
-      * A program outside what COBOL Neo reads (ACCEPT, INSPECT): for
-      * the tests that need a source that is refused.
+      * A program outside what COBOL Neo reads (INSPECT): for the tests
+      * that need a source that is refused.
        IDENTIFICATION DIVISION.
        PROGRAM-ID. ASKS.
        DATA DIVISION.

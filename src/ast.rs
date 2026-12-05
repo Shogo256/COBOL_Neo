@@ -88,6 +88,53 @@ pub enum By {
     Content,
 }
 
+/// Where ACCEPT takes what it gives its item from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AcceptFrom {
+    /// The system input: a line of it. True when FROM SYSIN is written.
+    Sysin(bool),
+    /// YYMMDD.
+    Date,
+    /// YYYYMMDD.
+    Date8,
+    /// YYDDD: the year and the day of the year.
+    Day,
+    /// YYYYDDD.
+    Day7,
+    /// 1 for Monday to 7 for Sunday.
+    DayOfWeek,
+    /// HHMMSSss: hours, minutes, seconds, hundredths of a second.
+    Time,
+}
+
+impl AcceptFrom {
+    /// The digits the date and time forms have.
+    pub fn digits(self) -> u32 {
+        match self {
+            AcceptFrom::Sysin(_) => 0,
+            AcceptFrom::Date => 6,
+            AcceptFrom::Date8 | AcceptFrom::Time => 8,
+            AcceptFrom::Day => 5,
+            AcceptFrom::Day7 => 7,
+            AcceptFrom::DayOfWeek => 1,
+        }
+    }
+
+    /// As written after ACCEPT item.
+    pub fn words(self) -> &'static str {
+        match self {
+            AcceptFrom::Sysin(false) => "",
+            AcceptFrom::Sysin(true) => "FROM SYSIN",
+            AcceptFrom::Date => "FROM DATE",
+            AcceptFrom::Date8 => "FROM DATE YYYYMMDD",
+            AcceptFrom::Day => "FROM DAY",
+            AcceptFrom::Day7 => "FROM DAY YYYYDDD",
+            AcceptFrom::DayOfWeek => "FROM DAY-OF-WEEK",
+            AcceptFrom::Time => "FROM TIME",
+        }
+    }
+}
+
 /// The program a CALL or a CANCEL names.
 #[derive(Clone, Debug)]
 pub enum CallTarget {
@@ -366,6 +413,9 @@ pub enum S {
         not_exception: Option<Vec<Stmt>>,
     },
     Cancel(Vec<CallTarget>),
+    /// ACCEPT: a line of the system input, or the date or the time, into
+    /// an item.
+    Accept(Ref, AcceptFrom),
     /// INITIALIZE: every elementary item of each operand gets zero if it
     /// is numeric and spaces if it is not; FILLER and what REDEFINES
     /// other storage are left as they are.

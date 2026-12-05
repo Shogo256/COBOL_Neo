@@ -13,7 +13,8 @@ use crate::reserved::is_reserved;
 
 type R<T> = Result<T, Diag>;
 
-const VERBS: [&str; 24] = [
+const VERBS: [&str; 25] = [
+    "ACCEPT",
     "MOVE",
     "COMPUTE",
     "ADD",
@@ -40,8 +41,7 @@ const VERBS: [&str; 24] = [
     "INITIALIZE",
 ];
 const NEO_VERBS: [&str; 2] = ["SET", "VALIDATE"];
-const UNSUPPORTED_VERBS: [&str; 26] = [
-    "ACCEPT",
+const UNSUPPORTED_VERBS: [&str; 25] = [
     "DELETE",
     "ENTRY",
     "EXEC",
@@ -2908,6 +2908,52 @@ impl P {
                     on_exception,
                     not_exception,
                 }
+            }
+            "ACCEPT" => {
+                let target = self.item_ref()?;
+                let from = if self.eat("FROM") {
+                    let word = self.tok().up.clone();
+                    self.i += 1;
+                    match word.as_str() {
+                        "DATE" if self.eat("YYYYMMDD") => AcceptFrom::Date8,
+                        "DATE" => AcceptFrom::Date,
+                        "DAY" if self.eat("YYYYDDD") => AcceptFrom::Day7,
+                        "DAY" => AcceptFrom::Day,
+                        "DAY-OF-WEEK" => AcceptFrom::DayOfWeek,
+                        "TIME" => AcceptFrom::Time,
+                        "SYSIN" | "SYSIPT" => AcceptFrom::Sysin(true),
+                        other => {
+                            return Err(Diag::unsupported(
+                                line,
+                                format!(
+                                "ACCEPT ... FROM {} (only DATE, DAY, DAY-OF-WEEK, TIME and SYSIN)",
+                                other
+                            ),
+                            ))
+                        }
+                    }
+                } else {
+                    AcceptFrom::Sysin(false)
+                };
+                if self.is_any(&["ON", "EXCEPTION", "END-ACCEPT"])
+                    || (self.is("NOT") && (self.is_at(1, "ON") || self.is_at(1, "EXCEPTION")))
+                {
+                    return self.unsupported(format!("ACCEPT ... {}", self.tok().up));
+                }
+                let it = &self.prog.items[target.item];
+                if Some(target.item) == self.prog.return_code {
+                    return Err(Diag::unsupported(line, "ACCEPT of RETURN-CODE"));
+                }
+                if matches!(from, AcceptFrom::Sysin(_)) && it.is_num() {
+                    return Err(Diag::unsupported(
+                        line,
+                        format!(
+                            "ACCEPT of the numeric item {} from the system input: the IBM compiler puts the characters into it as they are, and GnuCOBOL makes a number of them (accept an alphanumeric item, and move it once it is known to be numeric)",
+                            target.text
+                        ),
+                    ));
+                }
+                S::Accept(target, from)
             }
             "INITIALIZE" => {
                 let mut list = vec![self.item_ref()?];

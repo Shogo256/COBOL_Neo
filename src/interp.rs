@@ -15,6 +15,104 @@ use std::path::{Path, PathBuf};
 use crate::ast::*;
 use crate::num::{BigInt, Dec, Round};
 
+/// A date and a time, as ACCEPT ... FROM DATE, DAY, DAY-OF-WEEK and TIME
+/// give them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Now {
+    pub year: u32,
+    pub month: u32,
+    pub day: u32,
+    pub hour: u32,
+    pub minute: u32,
+    pub second: u32,
+    pub hundredths: u32,
+}
+
+/// Days from 1970-01-01 to a date of the Gregorian calendar.
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
+}
+
+impl Now {
+    /// The clock of the machine, in UTC: the standard library does not
+    /// know the time zone.
+    pub fn utc() -> Now {
+        let since = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
+        let secs = since.as_secs() as i64;
+        let (days, rem) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
+        // The date of a day number (the inverse of `days_from_civil`).
+        let z = days + 719_468;
+        let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+        let doe = z - era * 146_097;
+        let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let day = doy - (153 * mp + 2) / 5 + 1;
+        let month = if mp < 10 { mp + 3 } else { mp - 9 };
+        let year = yoe + era * 400 + if month <= 2 { 1 } else { 0 };
+        Now {
+            year: year as u32,
+            month: month as u32,
+            day: day as u32,
+            hour: (rem / 3600) as u32,
+            minute: (rem % 3600 / 60) as u32,
+            second: (rem % 60) as u32,
+            hundredths: since.subsec_millis() / 10,
+        }
+    }
+
+    /// The day of the year, 1 for the first of January.
+    pub fn day_of_year(&self) -> u32 {
+        let (y, m, d) = (self.year as i64, self.month as i64, self.day as i64);
+        (days_from_civil(y, m, d) - days_from_civil(y, 1, 1) + 1) as u32
+    }
+
+    /// 1 for Monday to 7 for Sunday.
+    pub fn day_of_week(&self) -> u32 {
+        let days = days_from_civil(self.year as i64, self.month as i64, self.day as i64);
+        // 1970-01-01 was a Thursday.
+        ((days + 3).rem_euclid(7) + 1) as u32
+    }
+
+    /// The digits ACCEPT gives for each of its forms.
+    pub fn digits(&self, from: AcceptFrom) -> String {
+        match from {
+            AcceptFrom::Sysin(_) => String::new(),
+            AcceptFrom::Date => {
+                format!("{:02}{:02}{:02}", self.year % 100, self.month, self.day)
+            }
+            AcceptFrom::Date8 => format!("{:04}{:02}{:02}", self.year, self.month, self.day),
+            AcceptFrom::Day => format!("{:02}{:03}", self.year % 100, self.day_of_year()),
+            AcceptFrom::Day7 => format!("{:04}{:03}", self.year, self.day_of_year()),
+            AcceptFrom::DayOfWeek => self.day_of_week().to_string(),
+            AcceptFrom::Time => format!(
+                "{:02}{:02}{:02}{:02}",
+                self.hour, self.minute, self.second, self.hundredths
+            ),
+        }
+    }
+}
+
+/// What a run finds outside itself.
+#[derive(Clone, Debug, Default)]
+pub struct World {
+    /// The date and the time. None: the clock of the machine, in UTC.
+    pub now: Option<Now>,
+    /// What ACCEPT reads, a line at a time. None: there is nothing to
+    /// read, and every ACCEPT finds the end of the input.
+    pub input: Option<Vec<u8>>,
+    /// Read the standard input of the process instead, a line when an
+    /// ACCEPT asks for one.
+    pub stdin: bool,
+}
+
 pub struct RunResult {
     pub stdout: Vec<u8>,
     pub code: i32,
@@ -104,6 +202,12 @@ struct I<'a> {
     cur_para: usize,
     dir: PathBuf,
     max_steps: u64,
+    /// The date and the time, if they were given.
+    now: Option<Now>,
+    /// What is left of the input ACCEPT reads, and whether the standard
+    /// input of the process is read when that is used up.
+    input: Vec<u8>,
+    stdin: bool,
     trace: Trace,
     /// Storage that has been stored into, or has a VALUE.
     written: Vec<bool>,
@@ -159,17 +263,29 @@ pub fn run_limited(p: &Program, dir: &Path, max_steps: u64) -> RunResult {
 /// the first program only: what the called programs do is run, not
 /// watched.
 pub fn run_with(p: &Program, called: &[&Program], dir: &Path, max_steps: u64) -> RunResult {
+    run_in(p, called, dir, max_steps, &World::default())
+}
+
+/// The same, in a world that is given: the date and the time ACCEPT
+/// finds, and the input it reads.
+pub fn run_in(
+    p: &Program,
+    called: &[&Program],
+    dir: &Path,
+    max_steps: u64,
+    world: &World,
+) -> RunResult {
     std::thread::scope(|s| {
         match std::thread::Builder::new()
             .stack_size(STACK)
-            .spawn_scoped(s, || run_here(p, called, dir, max_steps))
+            .spawn_scoped(s, || run_here(p, called, dir, max_steps, world))
         {
             Ok(h) => match h.join() {
                 Ok(r) => r,
                 Err(panic) => std::panic::resume_unwind(panic),
             },
             // No room for such a stack: on the caller's, then.
-            Err(_) => run_here(p, called, dir, max_steps),
+            Err(_) => run_here(p, called, dir, max_steps, world),
         }
     })
 }
@@ -192,6 +308,9 @@ fn load<'a>(p: &'a Program, lib: &'a [&'a Program], dir: &Path, max_steps: u64) 
         cur_para: 0,
         dir: dir.to_path_buf(),
         max_steps,
+        now: None,
+        input: Vec::new(),
+        stdin: false,
         trace: Trace::default(),
         written: vec![false; p.storage],
         cur_line: 0,
@@ -227,7 +346,7 @@ fn load<'a>(p: &'a Program, lib: &'a [&'a Program], dir: &Path, max_steps: u64) 
     Ok(i)
 }
 
-fn run_here(p: &Program, lib: &[&Program], dir: &Path, max_steps: u64) -> RunResult {
+fn run_here(p: &Program, lib: &[&Program], dir: &Path, max_steps: u64, world: &World) -> RunResult {
     let mut i = match load(p, lib, dir, max_steps) {
         Ok(i) => i,
         Err(e) => {
@@ -239,6 +358,9 @@ fn run_here(p: &Program, lib: &[&Program], dir: &Path, max_steps: u64) -> RunRes
             }
         }
     };
+    i.now = world.now;
+    i.input = world.input.clone().unwrap_or_default();
+    i.stdin = world.stdin;
     let error = i.enter().err();
     let mut flush = i.close_all();
     // The files of the called programs are closed with the run.
@@ -1232,6 +1354,26 @@ impl<'a> I<'a> {
         Ok(Flow::Next)
     }
 
+    /// The next line of what ACCEPT reads, without its end of line. At
+    /// the end of the input, nothing.
+    fn input_line(&mut self) -> Vec<u8> {
+        if self.input.is_empty() && self.stdin {
+            let mut line = String::new();
+            let _ = std::io::stdin().read_line(&mut line);
+            self.input = line.into_bytes();
+        }
+        let end = self
+            .input
+            .iter()
+            .position(|&b| b == b'\n')
+            .unwrap_or(self.input.len());
+        // A line ends at its line feed, and at nothing else: a carriage
+        // return before it is a character of the line, as to GnuCOBOL.
+        let line: Vec<u8> = self.input[..end].to_vec();
+        self.input.drain(..(end + 1).min(self.input.len()));
+        line
+    }
+
     /// RETURN-CODE as it stands. It is one for the whole run: a called
     /// program finds what its caller had, and leaves its own.
     fn rc(&self) -> i32 {
@@ -1369,6 +1511,9 @@ impl<'a> I<'a> {
         }
         sub.out = std::mem::take(&mut self.out);
         sub.steps = self.steps;
+        sub.now = self.now;
+        sub.input = std::mem::take(&mut self.input);
+        sub.stdin = self.stdin;
         sub.nest = self.nest;
         sub.depth = 0;
         let rc = self.rc();
@@ -1379,6 +1524,7 @@ impl<'a> I<'a> {
         let flow = sub.enter();
         self.out = std::mem::take(&mut sub.out);
         self.steps = sub.steps;
+        self.input = std::mem::take(&mut sub.input);
         self.set_rc(sub.rc());
         self.loaded = std::mem::take(&mut sub.loaded);
         let flow = flow.map_err(|e| {
@@ -1827,6 +1973,27 @@ impl<'a> I<'a> {
                         )),
                     }
                 };
+            }
+            S::Accept(target, from) => {
+                if let AcceptFrom::Sysin(_) = from {
+                    // A line of the input, moved as characters. At the
+                    // end of the input the item gets spaces, as under
+                    // GnuCOBOL.
+                    let text = self.input_line();
+                    self.put_bytes(target, &Val::Bytes(text))?;
+                } else {
+                    let digits = self.now.unwrap_or_else(Now::utc).digits(*from);
+                    if self.p.items[target.item].is_num() {
+                        // As MOVE moves a number of so many digits.
+                        let v = Dec {
+                            v: BigInt::parse(&digits).expect("digits"),
+                            scale: 0,
+                        };
+                        self.store(&v, target, None, false)?;
+                    } else {
+                        self.put_bytes(target, &Val::Bytes(digits.into_bytes()))?;
+                    }
+                }
             }
             S::Initialize(list) => {
                 for r in list {

@@ -2449,6 +2449,7 @@ impl<'a> C<'a> {
                     .iter()
                     .any(|(by, o)| matches!((by, o), (By::Reference, Operand::Ref(r)) if hits(r))),
                 S::Initialize(l) => l.iter().any(hits),
+                S::Accept(r, _) => hits(r),
                 S::PerformInline(_, PerfCtl::Varying { var, .. })
                 | S::PerformPara(_, _, PerfCtl::Varying { var, .. }) => hits(var),
                 S::GoTo(_) | S::ExitTo(..) => leaving,
@@ -3035,6 +3036,33 @@ impl<'a> C<'a> {
                 for t in list {
                     if let CallTarget::Item(r) = t {
                         self.read(r, &st, sid, true, Use::Other);
+                    }
+                }
+                st
+            }
+            S::Accept(target, from) => {
+                self.store(target, &mut st, sid);
+                // The date and the time are numbers of so many digits,
+                // moved as MOVE moves them: into fewer, the high-order
+                // digits are dropped.
+                if let Kind::Num { digits, scale, .. } = self.p.items[target.item].kind {
+                    let (has, holds) = (from.digits(), digits - scale);
+                    if has > holds {
+                        let (tn, tp) = (target.text.clone(), self.pic(target.item));
+                        self.report(
+                            1,
+                            s.line,
+                            format!(
+                                "ACCEPT ... {} gives {} digits, but {} ({}) holds {} integer digit{}: the high-order digits are dropped without notice",
+                                from.words(),
+                                has,
+                                tn,
+                                tp,
+                                holds,
+                                if holds == 1 { "" } else { "s" }
+                            ),
+                            format!("widen {}, or accept an item of {} digits and take from it what is wanted", tn, has),
+                        );
                     }
                 }
                 st

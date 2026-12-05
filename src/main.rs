@@ -17,9 +17,11 @@ usage:
   cobneo build FILE [-o OUT.cob] [--map OUT.map.json] [--level LEVEL]
       Translate to plain COBOL, with a source map. By default the output is
       FILE with the extension .cob, and the map is the output plus .map.json.
-  cobneo run FILE [CALLED...] [--level LEVEL]
+  cobneo run FILE [CALLED...] [--level LEVEL] [--now \"YYYY-MM-DD HH:MM:SS\"]
       Run the program in the reference interpreter. CALLED are the sources
-      of the programs it can CALL, found by their PROGRAM-ID.
+      of the programs it can CALL, found by their PROGRAM-ID. ACCEPT reads
+      the standard input; the date and the time it finds are those of --now,
+      or else of the clock, in UTC.
   cobneo cbom FILE... [-o BOM.json]
       List calls to ICSF cryptographic services as a CycloneDX 1.6 CBOM.
   cobneo --version | --help
@@ -54,7 +56,38 @@ struct Args {
     out: Option<String>,
     map: Option<String>,
     copy_dirs: Vec<PathBuf>,
+    now: Option<interp::Now>,
     options: Options,
+}
+
+/// A date and a time as --now takes them: YYYY-MM-DD HH:MM:SS, or the
+/// same fourteen digits with nothing between them.
+fn parse_now(text: &str) -> Option<interp::Now> {
+    let digits: String = text.chars().filter(|c| c.is_ascii_digit()).collect();
+    let shaped = text
+        .chars()
+        .all(|c| c.is_ascii_digit() || matches!(c, '-' | '/' | ':' | ' ' | 'T'));
+    if digits.len() != 14 || !shaped {
+        return None;
+    }
+    let n = |a: usize, b: usize| digits[a..b].parse::<u32>().ok();
+    let now = interp::Now {
+        year: n(0, 4)?,
+        month: n(4, 6)?,
+        day: n(6, 8)?,
+        hour: n(8, 10)?,
+        minute: n(10, 12)?,
+        second: n(12, 14)?,
+        hundredths: 0,
+    };
+    let days = [31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    let ok = (1..=12).contains(&now.month)
+        && now.day >= 1
+        && now.day <= days[now.month as usize - 1]
+        && now.hour < 24
+        && now.minute < 60
+        && now.second < 60;
+    ok.then_some(now)
 }
 
 /// Where the copybooks of a source are looked for.
@@ -73,6 +106,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
         out: None,
         map: None,
         copy_dirs: Vec::new(),
+        now: None,
         options: Options::new(Level::Warn),
     };
     let mut it = args.iter();
@@ -85,6 +119,15 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
         match arg.as_str() {
             "-o" | "--output" => a.out = Some(value("-o")?),
             "--map" => a.map = Some(value("--map")?),
+            "--now" => {
+                let v = value("--now")?;
+                a.now = Some(parse_now(&v).ok_or_else(|| {
+                    format!(
+                        "--now {}: write a date and a time as YYYY-MM-DD HH:MM:SS",
+                        v
+                    )
+                })?);
+            }
             "-I" | "--copy-dir" => a.copy_dirs.push(PathBuf::from(value("-I")?)),
             s if s.starts_with("-I") && s.len() > 2 => a.copy_dirs.push(PathBuf::from(&s[2..])),
             "--level" => {
@@ -201,7 +244,14 @@ fn run(cmd: &str, a: &Args) -> Result<bool, String> {
                     report(file, &b.diags);
                     let dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
                     let subs: Vec<&cobol_neo::ast::Program> = subs.iter().collect();
-                    let r = interp::run_with(&b.lowered, &subs, &dir, interp::MAX_STEPS);
+                    // ACCEPT reads the standard input, and finds the date
+                    // and the time of --now, or else the clock in UTC.
+                    let world = interp::World {
+                        now: a.now,
+                        input: None,
+                        stdin: true,
+                    };
+                    let r = interp::run_in(&b.lowered, &subs, &dir, interp::MAX_STEPS, &world);
                     use std::io::Write;
                     std::io::stdout()
                         .write_all(&r.stdout)

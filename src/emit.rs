@@ -909,6 +909,12 @@ impl<'a> E<'a> {
                     self.put(col, vec!["END-CALL".into()], line, kind);
                 }
             }
+            S::Accept(target, from) => {
+                t.push("ACCEPT".into());
+                t.push(ref_text(target));
+                t.extend(words(from.words()));
+                self.put(col, t, line, kind);
+            }
             S::Initialize(list) => {
                 t.push("INITIALIZE".into());
                 t.extend(list.iter().map(ref_text));

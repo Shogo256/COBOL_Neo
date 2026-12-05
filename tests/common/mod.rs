@@ -103,6 +103,38 @@ pub fn run_cobol_all(
     inputs: &[(&str, &[u8])],
     books: &[(&str, &str)],
 ) -> Ran {
+    run_cobol_outside(cobol, called, dir, inputs, books, &Outside::default())
+}
+
+/// What a program finds outside itself: the date and the time, and what
+/// ACCEPT reads. With no date given, the clock; with no input, the end of
+/// the input at once.
+#[derive(Default)]
+pub struct Outside {
+    pub now: Option<cobol_neo::interp::Now>,
+    pub input: Vec<u8>,
+}
+
+impl Outside {
+    pub fn world(&self) -> cobol_neo::interp::World {
+        cobol_neo::interp::World {
+            now: self.now,
+            input: Some(self.input.clone()),
+            stdin: false,
+        }
+    }
+}
+
+/// The same, in a world that is given. GnuCOBOL takes the date and the
+/// time from COB_CURRENT_DATE, and the input from its standard input.
+pub fn run_cobol_outside(
+    cobol: &str,
+    called: &[String],
+    dir: &Path,
+    inputs: &[(&str, &[u8])],
+    books: &[(&str, &str)],
+    outside: &Outside,
+) -> Ran {
     let c = cobc();
     seed(dir, inputs);
     std::fs::write(dir.join("prog.cob"), cobol).expect("write the COBOL");
@@ -144,12 +176,27 @@ pub fn run_cobol_all(
     // its output goes to a file, and it gets a minute.
     let out_path = dir.join("prog.out");
     let out_file = std::fs::File::create(&out_path).expect("create a file for the output");
-    let mut child = Command::new(dir.join("prog"))
-        .current_dir(dir)
+    let in_path = dir.join("prog.in");
+    std::fs::write(&in_path, &outside.input).expect("write the input");
+    let in_file = std::fs::File::open(&in_path).expect("open the input");
+    let mut run = Command::new(dir.join("prog"));
+    run.current_dir(dir)
+        .stdin(in_file)
         .stdout(out_file)
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .expect("run the compiled program");
+        .stderr(std::process::Stdio::null());
+    if let Some(n) = &outside.now {
+        // Hundredths are written as .00: GnuCOBOL 3.2 takes any other
+        // for .00 too, and without them takes those of the clock.
+        assert_eq!(n.hundredths, 0, "GnuCOBOL cannot be given hundredths");
+        run.env(
+            "COB_CURRENT_DATE",
+            format!(
+                "{:04}/{:02}/{:02} {:02}:{:02}:{:02}.00",
+                n.year, n.month, n.day, n.hour, n.minute, n.second
+            ),
+        );
+    }
+    let mut child = run.spawn().expect("run the compiled program");
     let started = std::time::Instant::now();
     let status = loop {
         if let Some(st) = child.try_wait().expect("wait for the compiled program") {
@@ -173,6 +220,7 @@ pub fn run_cobol_all(
     };
     let stdout = std::fs::read(&out_path).expect("read the output");
     std::fs::remove_file(&out_path).expect("remove the output file");
+    std::fs::remove_file(&in_path).expect("remove the input file");
     struct Done {
         stdout: Vec<u8>,
         status: std::process::ExitStatus,
@@ -425,6 +473,55 @@ pub fn differential_calls_how(
     let original = run_cobol_all(src, &originals, &od, inputs, &[]);
     assert_same(
         &format!("{} (the sources as they stand)", name),
+        &reference,
+        &original,
+    );
+    reference
+}
+
+/// A source in plain COBOL that reads the date, the time or the input:
+/// translated, then run three ways in the same world, which must agree.
+pub fn differential_outside(name: &str, src: &str, outside: &Outside) -> Ran {
+    let built = match cobol_neo::build(src, name, Level::Warn) {
+        Ok(b) => b,
+        Err(d) => panic!(
+            "{}: not translated:\n{}",
+            name,
+            d.iter()
+                .map(|d| d.render(name))
+                .collect::<Vec<_>>()
+                .join("\n")
+        ),
+    };
+    let dir = workdir(name);
+    let (rd, gd, od) = (
+        dir.join("reference"),
+        dir.join("gnucobol"),
+        dir.join("original"),
+    );
+    for d in [&rd, &gd, &od] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let r = cobol_neo::interp::run_in(
+        &built.lowered,
+        &[],
+        &rd,
+        cobol_neo::interp::MAX_STEPS,
+        &outside.world(),
+    );
+    if let Some(e) = &r.error {
+        panic!("{}: the reference interpreter stopped: {}", name, e);
+    }
+    let reference = Ran {
+        stdout: r.stdout,
+        code: r.code,
+        files: files_in(&rd),
+    };
+    let gnu = run_cobol_outside(&built.output.cobol, &[], &gd, &[], &[], outside);
+    assert_same(name, &reference, &gnu);
+    let original = run_cobol_outside(src, &[], &od, &[], &[], outside);
+    assert_same(
+        &format!("{} (the source as it stands)", name),
         &reference,
         &original,
     );

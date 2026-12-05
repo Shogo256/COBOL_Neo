@@ -121,7 +121,11 @@ fn corpus() -> Vec<String> {
     out
 }
 
-const WORDS: [&str; 70] = [
+const WORDS: [&str; 74] = [
+    "ACCEPT",
+    "INITIALIZE",
+    "EXIT",
+    "(1:2)",
     "CALL",
     "CANCEL",
     "USING",
@@ -2471,21 +2475,25 @@ fn into_sections(src: &str, r: &mut Rng) -> Option<Sectioned> {
             })
         })
     };
-    let mut in_para: Option<String> = None;
+    // All the exits of a paragraph are turned, or none: with some going
+    // to one landing and some to the other, the analysis joins them at
+    // two places where it joined at one, and what it gives up as still
+    // moving (it gives up at the third join in one place) can differ.
+    let mut in_para: Option<(String, bool)> = None;
     for k in 0..out.lines.len() {
         if out.lines[k].0 as usize > start {
             if let Some(name) = paragraph_header(&out.lines[k].1) {
-                in_para = Some(name.to_string());
+                let turn = alone.iter().any(|(p, _)| p == name)
+                    && !named(&out.lines, name)
+                    && r.chance(70);
+                in_para = Some((name.to_string(), turn));
             }
         }
-        let Some(para) = &in_para else { continue };
-        if out.lines[k].1.trim() == "EXIT PARAGRAPH"
-            && alone.iter().any(|(p, _)| p == para)
-            && !named(&out.lines, para)
-            && r.chance(70)
-        {
-            out.lines[k].1 = out.lines[k].1.replace("EXIT PARAGRAPH", "EXIT SECTION");
-            out.turned += 1;
+        if let Some((_, true)) = &in_para {
+            if out.lines[k].1.trim() == "EXIT PARAGRAPH" {
+                out.lines[k].1 = out.lines[k].1.replace("EXIT PARAGRAPH", "EXIT SECTION");
+                out.turned += 1;
+            }
         }
     }
     Some(out)

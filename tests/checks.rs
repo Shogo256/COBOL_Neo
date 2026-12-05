@@ -1344,7 +1344,7 @@ fn unsupported_constructs_are_errors_with_their_line() {
     }
     let stmts: [(&str, &str); 17] = [
         ("CALL \"SUB\" USING BY VALUE A", "BY VALUE"),
-        ("ACCEPT A", "ACCEPT"),
+        ("ACCEPT B FROM CONSOLE", "ACCEPT"),
         ("INITIALIZE A REPLACING NUMERIC DATA BY 1", "INITIALIZE"),
         ("STRING A DELIMITED BY SIZE INTO B", "STRING"),
         ("INSPECT B TALLYING A FOR ALL \"X\"", "INSPECT"),

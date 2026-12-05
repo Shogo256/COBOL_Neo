@@ -441,14 +441,14 @@ fn what_is_not_supported_is_an_error_with_its_line() {
     let dir = common::workdir("cli-unsupported");
     std::fs::write(
         dir.join("asks.cbl"),
-        "       IDENTIFICATION DIVISION.\n       PROGRAM-ID. ASKS.\n       DATA DIVISION.\n       WORKING-STORAGE SECTION.\n       01  A PIC X(4).\n       PROCEDURE DIVISION.\n       MAIN-PARA.\n           ACCEPT A.\n           STOP RUN.\n",
+        "       IDENTIFICATION DIVISION.\n       PROGRAM-ID. ASKS.\n       DATA DIVISION.\n       WORKING-STORAGE SECTION.\n       01  A PIC X(4).\n       PROCEDURE DIVISION.\n       MAIN-PARA.\n           INSPECT A REPLACING ALL \"A\" BY \"B\".\n           STOP RUN.\n",
     )
     .unwrap();
     let o = cobneo(&dir, &["build", "asks.cbl", "-o", "asks.cob"]);
     assert_eq!(o.status.code(), Some(1));
     assert!(
         err(&o).contains(
-            "asks.cbl:8: error[NEO-UNSUPPORTED]: unsupported in COBOL Neo 1.0: the ACCEPT statement"
+            "asks.cbl:8: error[NEO-UNSUPPORTED]: unsupported in COBOL Neo 1.0: the INSPECT statement"
         ),
         "{}",
         err(&o)
@@ -1042,4 +1042,53 @@ fn run_takes_the_programs_that_are_called() {
     // The other commands take one source.
     let o = cobneo(&dir, &["check", "main.cbl", "twice.cbl"]);
     assert_eq!(o.status.code(), Some(2));
+}
+
+// ---- ACCEPT ----
+
+#[test]
+fn run_reads_the_standard_input_and_takes_the_date_of_now() {
+    use std::io::Write;
+    let dir = common::workdir("cli-accept");
+    std::fs::write(
+        dir.join("asks.cbl"),
+        "       IDENTIFICATION DIVISION.\n       PROGRAM-ID. ASKS.\n       DATA DIVISION.\n       WORKING-STORAGE SECTION.\n       01  NAME PIC X(8).\n       01  TODAY PIC 9(8).\n       01  NOW-IS PIC 9(8).\n       PROCEDURE DIVISION.\n       MAIN-PARA.\n           ACCEPT NAME.\n           ACCEPT TODAY FROM DATE YYYYMMDD.\n           ACCEPT NOW-IS FROM TIME.\n           DISPLAY NAME \"|\" TODAY \"|\" NOW-IS \"|\".\n           ACCEPT NAME.\n           DISPLAY NAME \"|\".\n           STOP RUN.\n",
+    )
+    .unwrap();
+    let run = |args: &[&str], input: &str| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_cobneo"))
+            .current_dir(&dir)
+            .args(args)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("run cobneo");
+        child
+            .stdin
+            .take()
+            .expect("a pipe")
+            .write_all(input.as_bytes())
+            .expect("write the input");
+        child.wait_with_output().expect("wait for cobneo")
+    };
+    let o = run(
+        &["run", "asks.cbl", "--now", "2026-12-05 13:37:42"],
+        "Shogo\nmore than eight\n",
+    );
+    assert!(o.status.success(), "{}", err(&o));
+    assert_eq!(out(&o), "Shogo   |20261205|13374200|\nmore tha|\n");
+    // The fourteen digits alone will do; and past the end of the input an
+    // item gets spaces.
+    let o = run(&["run", "asks.cbl", "--now", "20240229000007"], "");
+    assert_eq!(out(&o), "        |20240229|00000700|\n        |\n");
+    // Without --now the clock is read: some date of this century.
+    let o = run(&["run", "asks.cbl"], "x\n");
+    let shown = out(&o);
+    assert!(shown.starts_with("x       |20"), "{}", shown);
+    for bad in ["2026-13-01 00:00:00", "yesterday", "2026-12-05"] {
+        let o = run(&["run", "asks.cbl", "--now", bad], "");
+        assert_eq!(o.status.code(), Some(2), "{}", bad);
+        assert!(err(&o).contains("write a date and a time as YYYY-MM-DD HH:MM:SS"));
+    }
 }
