@@ -1,5 +1,7 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-only -->
-# Not filed. Drafted on 2026-12-05.
+# Filed on 2026-12-05 as https://sourceforge.net/p/gnucobol/bugs/1312/ (milestone: GC 3.2)
+
+The text as filed.
 
 ## Title
 

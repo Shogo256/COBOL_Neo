@@ -823,8 +823,15 @@ branch. Neither has been answered yet.
    the same and is rounded as asked, and notes it; a statement with more
    than one receiver cannot be written so, and is left and noted. It was
    found on 2026-12-05 by the generated tests at fifteen times their
-   usual number, and has not been reported: the report as drafted is
-   under [gnucobol-reports/](gnucobol-reports/).
+   usual number, and reported the same day as GnuCOBOL bug
+   [#1312](https://sourceforge.net/p/gnucobol/bugs/1312/); the report is
+   under [gnucobol-reports/](gnucobol-reports/). The cause is in
+   `cob_add_bcd` in libcob/numeric.c: the list of rounding modes that
+   need to know whether the dropped digits are exactly a half leaves
+   NEAREST-EVEN out. That code reads the same in the 3.2 release, the
+   3.x branch and trunk (r5794), so the change made for #934 does not
+   cover it; this too is from reading the source, not from building the
+   development branch. It has not been answered yet.
 
 Two things in the interpreter follow GnuCOBOL rather than any standard,
 and are part of what was compared: a quotient carries 38 more digits and
