@@ -63,7 +63,9 @@ recheck = 2027-06-04
 [checks]
 files = src/check.rs
 standard = the eight checks and the three levels (README.md)
+standard = CEE3ABD and CEE3AB2 end the run: "There is no return from this service", z/OS 3.1 Language Environment Programming Reference, as published at ibm.com/docs (last updated 2025-01-29), read 2026-12-05
 verify = cargo test --release --offline --test checks
+verify = cargo test --release --offline --test switches
 verify = command -v cobc
 verify = cargo test --release --offline --test stress
 recheck = 2027-06-04

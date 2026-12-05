@@ -620,3 +620,42 @@ fn a_key_below_the_last_is_written_after_open_extend_under_gnucobol() {
         "GnuCOBOL does this as it did in 3.2"
     );
 }
+
+/// CALL 'CEE3ABD', the service of IBM Language Environment that ends the
+/// run with an abend. GnuCOBOL has no such service. Without ON EXCEPTION
+/// the run ends there either way; with it, GnuCOBOL takes the exception
+/// and goes on, where under IBM there is none to take. Translated as
+/// written, with a note.
+#[test]
+fn cee3abd_is_an_exception_to_gnucobol_and_the_end_of_the_run_to_ibm() {
+    let src = source(
+        &[
+            "01  ABCODE PIC S9(9) BINARY VALUE 999.",
+            "01  TIMING PIC S9(9) BINARY VALUE 0.",
+        ],
+        &[
+            "DISPLAY \"BEFORE\".",
+            "CALL 'CEE3ABD' USING ABCODE, TIMING",
+            "    ON EXCEPTION DISPLAY \"NO SERVICE\"",
+            "END-CALL.",
+            "DISPLAY \"AFTER\".",
+        ],
+    );
+    let built =
+        cobol_neo::build(&src, "differs-abend", Level::Warn).unwrap_or_else(|d| panic!("{:#?}", d));
+    assert!(built
+        .diags
+        .iter()
+        .any(|d| d.code == cobol_neo::diag::GNUCOBOL && d.msg.contains("CEE3ABD")));
+    let dir = common::workdir("differs-abend");
+    let run = cobol_neo::interp::run(&built.lowered, &dir);
+    assert_eq!(String::from_utf8_lossy(&run.stdout), "BEFORE\n");
+    assert!(run.error.is_some_and(|e| e.contains("abend, code 999")));
+    let g = common::run_cobol(&built.output.cobol, &dir, &[]);
+    assert_eq!(
+        String::from_utf8_lossy(&g.stdout),
+        "BEFORE\nNO SERVICE\nAFTER\n",
+        "GnuCOBOL does this as it did in 3.2"
+    );
+    assert_eq!(g.code, 0);
+}

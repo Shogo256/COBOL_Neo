@@ -187,11 +187,18 @@ Each finding gives its line, the reason, and a way to put it right.
    where the program has made sure: under NOT AT END, or where the FILE
    STATUS is known to be "00" (tested directly, by a condition name, by
    EVALUATE, or because every other value has stopped the run); or where
-   a switch of the program's own says so: an item that the AT END of the
-   READ sets to a literal, tested since and found not to hold it, with
-   nothing stored into it in between, no other READ of the file, and no
-   error the FILE STATUS could tell of. VALIDATE reads the numeric items
-   it tests.
+   a switch of the program's own says so. A switch is an elementary
+   item, outside any table, that is given literals (by MOVE, or SET of a
+   condition name; ZERO and SPACE count as literals) and tested against
+   them (by = and NOT =, a condition name of one value, or EVALUATE). Where two ways through the program come together, one on
+   which the switch was given a value and the other not, the checks keep
+   what was set on that way as true whenever the switch holds that value.
+   So a switch that the AT END of the READ sets is followed, and one set
+   under a test of the FILE STATUS, and one set from another switch,
+   through the paragraphs that are performed. What a switch said is over
+   once anything is stored into it, and of a record once the file is read
+   again; a switch set in AT END alone says nothing while the FILE STATUS
+   could tell of an error. VALIDATE reads the numeric items it tests.
 6. **NEO6, unchecked FILE STATUS.** After OPEN, READ, WRITE, REWRITE or
    CLOSE, the status item not looked at before the next such statement
    sets it again or the program ends. A file with no FILE STATUS at all is
@@ -225,11 +232,16 @@ What they do not do, in 1.0:
   sound. A loop that may run no times is not taken to have assigned
   anything.
 - NEO5 knows a READ found a record through NOT AT END, the FILE STATUS, or
-  an end-of-file switch set to a literal in AT END. A switch kept some
-  other way (a counter, a value computed, an item of a table) is not
-  followed, and the record is reported where it is used, though the
-  program may be sound; so is one whose file has a FILE STATUS that it
-  never tests for an error.
+  a switch (see the fifth check). A switch kept some other way is not
+  followed: a counter, a value computed, an item of a table, a value
+  tested by < or >, a condition name of several values, two switches
+  that tell only together. The record is then reported where it is used,
+  though the program may be sound; so is one whose file has a FILE STATUS
+  that it never tests for an error. What VALUE gave a switch counts only
+  in a program that always ends the run: one that has GOBACK, or can run
+  off its end, goes back to a caller and is entered again with its
+  storage as it left it, so there a switch is known only from where a
+  statement sets or tests it.
 - NEO1 does not look at the item named by REMAINDER, and does not report
   alphanumeric data cut on the right.
 - NEO4 asks only that the discriminator is tested, not which value
@@ -542,6 +554,19 @@ is used. Whether the caller passes what the LINKAGE SECTION describes
 (as many arguments, as long, of the same PICTURE) is not checked: it
 would take both programs.
 
+**Two programs are known by name**: `CEE3ABD` and `CEE3AB2`, the
+services of IBM Language Environment that end the run with an abend. Of
+each the z/OS Language Environment Programming Reference says "There is
+no return from this service" (z/OS 3.1, read on 2026-12-05). So the
+checks take the run to end at such a CALL, as at STOP RUN, and what the
+service is given to be read; a program that answers an error this way
+is not reported for what could only happen if the CALL came back. The
+name must be a literal in capital letters. GnuCOBOL has no such service:
+there the translation stops at the CALL with "module 'CEE3ABD' not
+found", which ends the run too, and the CALL gets a note. With ON
+EXCEPTION the two part (see the twelfth difference below), and the
+checks follow the statements of ON EXCEPTION as well.
+
 A name is the PROGRAM-ID letter for letter, as GnuCOBOL takes it. The
 IBM compiler, under its default PGMNAME(COMPAT), folds names to upper
 case, so `CALL "helper"` reaches HELPER there and nothing under
@@ -559,8 +584,10 @@ and says so: a different number of arguments than PROCEDURE DIVISION
 USING names; a parameter longer than its argument; the same storage
 passed twice BY REFERENCE; a program that calls itself, directly or
 through another; a CALL of a program that was not given, with no ON
-EXCEPTION. What a run is seen to do (the monitor of the stress tests)
-is recorded for the first program only.
+EXCEPTION. A CALL of CEE3ABD or CEE3AB2 ends the run and says so, with
+the abend code; if a program of that name is given, that one is run
+instead, and has to end the run itself. What a run is seen to do (the
+monitor of the stress tests) is recorded for the first program only.
 
 ## The COBOL it writes
 
@@ -668,7 +695,7 @@ expansion to ICSF and PKCS #11 are planned for 1.1.
 ## Verification
 
 Measured on 2026-12-05, Linux x86-64, rustc 1.99.1, `cobc (GnuCOBOL) 3.2.0`
-with `-std=default -fbinary-size=2-4-8`, cyclonedx-cli 0.30.0. `cargo test` runs 236 tests; all
+with `-std=default -fbinary-size=2-4-8`, cyclonedx-cli 0.30.0. `cargo test` runs 246 tests; all
 pass.
 
 | Suite | Tests | What it shows |
@@ -681,12 +708,13 @@ pass.
 | `tests/copy.rs` | 13 | COPY and REPLACING: six programs with copybooks run three ways that agree (the translation in the reference interpreter and under GnuCOBOL, and the source as it stands under GnuCOBOL, which carries out the COPY itself); 12 REPLACING phrases against the text written out; findings, refusals, the source map and messages name the copybook and its line; 12 COPY statements that cannot be carried out, refused |
 | `tests/differential.rs` | 17 | 16 written programs and the README example: the reference interpreter and the generated COBOL under GnuCOBOL display the same, leave the same files, exit the same |
 | `tests/generated.rs` | 7 | 104 generated programs, 3,600 arithmetic statements, compared the same way; and 24 more, each also shared out between a program and one it calls, which together must display what the one displays |
-| `tests/gnucobol_differences.rs` | 12 | the eleven differences listed below, as they stand, and that the first, the sixth (in a comparison, and in a range of EVALUATE, of a level-88 name, of VALIDATE), the seventh and the eighth do not reach a translated program |
+| `tests/gnucobol_differences.rs` | 13 | the twelve differences listed below, as they stand, and that the first, the sixth (in a comparison, and in a range of EVALUATE, of a level-88 name, of VALIDATE), the seventh and the eighth do not reach a translated program |
 | `tests/indexed.rs` | 6 | indexed files: one file read and written one after the other and by key, in every state it can be in, with the status each statement should leave (47 lines of statuses and records, the same under GnuCOBOL); the file as the interpreter keeps it, and what is not such a file refused with 39; what is written; a record there only when the READ found it; 17 things refused |
 | `tests/initialize.rs` | 4 | INITIALIZE: a record with FILLER, a redefinition, a table and three usages, against GnuCOBOL; what it sets counted as set and no more; a validated record no longer validated; five phrases refused |
 | `tests/refmod.rs` | 4 | reference modification: read, stored into, compared, after subscripts and qualifiers, run three ways that agree; which characters have a value; characters of an UNTRUSTED record; 12 things refused |
 | `tests/sections.rs` | 12 | sections: four programs run three ways that agree (as for COPY); names that two sections have, and the nine ways a name cannot be told apart, refused; what is written; NEO2 on a section and on a THRU; the checks following a performed section; EXIT PARAGRAPH and EXIT SECTION three ways, an EXIT SECTION that leaves a PERFORM, and the checks following an EXIT |
 | `tests/stress.rs` | 9 | fuzzing, soundness against a monitored run (arithmetic and tables, files, indexed files, VALIDATE and discriminators), programs cut into copybooks, programs put into sections, scale, and a run that goes ever deeper, at the weak strength (see below) |
+| `tests/switches.rs` | 9 | switches: a program that turns the FILE STATUS into a result and the result into its end-of-file switch, written four ways, with nothing reported and run three ways that agree; an error left unanswered, a record used outside the test, a switch stored into, a file read again, each reported, and three of them seen to happen in a run; a switch of three values; ZERO and SPACE as values; VALUE counting only in a program that ends the run; CEE3ABD and CEE3AB2 |
 | `tests/systems.rs` | 3 | three whole programs written in COBOL Neo (see below) |
 | `tests/legacy.rs` | 3 | three older-style programs that trip the checks: translated at `warn`, refused at `strict`, and under GnuCOBOL the translation does what the original does |
 | `tests/cli.rs` | 15 | the commands, exit statuses, the source map line by line, the CBOM and its validation against the CycloneDX 1.6 schema, the note and the option for rounding under GnuCOBOL, the first example above; copybooks found beside the source, with `-I` and in a library, a copybook not found stopping every command, and the CBOM reading copybooks; `run` with the programs that are called, with the standard input and with `--now` |
@@ -755,16 +783,28 @@ default; `medium`; `strong`). All three were run on 2026-12-05 and pass.
   these runs did. It does not show they miss nothing: a run covers the
   paths it takes.
 - **Soundness with files.** The second kind of generated program writes
-  none to three records and reads them back in one of ten ways (a
+  none to three records and reads them back in one of twelve ways (a
   loop on the status, AT END, READ INTO, GO TO, EVALUATE of the status,
   reads with no test at all, and loops and tests on a switch of the
   program's own, some of them made wrong on purpose: the switch put
   back, another READ in between, no look for an error), then uses the
-  record. Every read of a
+  record. In two of the twelve the READ is in a paragraph of its own
+  that makes a result of the status and sets the switch from the result,
+  each step written with care or not: an error taken for a record, the
+  result set at the end of the file only, an error answered by STOP RUN,
+  by CEE3ABD, or not at all, the record used outside the test. Every
+  read of a
   record that no READ filled, and every FILE STATUS left unread, must
-  have been reported by NEO5 or NEO6. At strong, 7,577 such reads and
-  31,773 statuses left unread were seen in 10,000 programs, and every
-  one had been reported.
+  have been reported by NEO5 or NEO6. At strong, 7,542 such reads and
+  30,570 statuses left unread were seen in 10,000 programs, and every
+  one had been reported; of the 1,621 programs that go by a switch set
+  from a result, 520 had nothing for NEO5 to report. Four changes that
+  make the checks wrong here (what both ways have set taken from one
+  way only; a store into the switch, or another READ, not ending what
+  the switch said; VALUE believed in a program that goes back) were
+  tried, and each was caught: the first three by this test and by
+  `tests/switches.rs`, the last by `tests/switches.rs` alone, since
+  these programs all end the run.
 - **Soundness with indexed files.** The programs of a third kind make
   an indexed file of none to three records (in order, or seldom not) and
   then read it by key, write, rewrite or delete in it, or read it
@@ -804,9 +844,9 @@ default; `medium`; `strong`). All three were run on 2026-12-05 and pass.
   and the same run with the same events seen at the same lines; or be
   refused for the same reason at the same line. (The message of a
   generated subscript check names its line, and so differs: `44` whole,
-  `8 of CUT3` cut.) At strong, 20,000 programs were cut into 77,983
-  copybooks, 28,538 of them copied with REPLACING and 15,955 from inside
-  a copybook; 19,771 were translated alike, with 366,016 findings, and
+  `8 of CUT3` cut.) At strong, 20,000 programs were cut into 78,119
+  copybooks, 28,727 of them copied with REPLACING and 15,993 from inside
+  a copybook; 19,771 were translated alike, with 364,375 findings, and
   229 refused alike. This shows that COPY changes nothing where the text
   is the same. It says nothing of text that REPLACING makes differ in
   more than one word, which the 12 phrases of `tests/copy.rs` cover.
@@ -820,9 +860,9 @@ default; `medium`; `strong`). All three were run on 2026-12-05 and pass.
   sections and without, a program must have the same findings at the
   same lines and the same run with the same events; some are compiled
   by GnuCOBOL as well, which must take the sections the same way. At
-  strong, 20,000 programs were put into 38,246 sections and 15,420
+  strong, 20,000 programs were put into 38,620 sections and 15,759
   PERFORM and GO TO statements turned; 19,351 came out alike, with
-  362,580 findings, 209 were refused alike, and 400 agreed with
+  361,881 findings, 209 were refused alike, and 400 agreed with
   GnuCOBOL. This found one thing: a loop that performs a section did not
   see through the empty header to what the paragraph stores, and
   reported a read of a table the loop had filled.
@@ -870,16 +910,26 @@ test in this repository: the programs are not copied here.
   ALTERNATE RECORD KEY and a data description COBOL Neo does not read.
   Each is the first thing that stops the program, not all that would.
 
-On the five, the checks report 17 things. Some are what the checks are
-for: a READ by key whose FILE STATUS is never looked at, only INVALID
-KEY (NEO6); characters accepted from the input moved to a number
-unchecked (NEO8); a binary item of four digits moved to one of three
-(NEO1). Eight are NEO5 on a record used after a READ, in programs that
-keep "was a record read" in one switch set from another: the checks
-follow a switch set by the READ's own AT END or status, and not one set
-from that at one remove, so there they report a record that was in fact
-read. That is a limit of NEO5 on programs of this style, and the next
-thing to put right.
+On the five, the checks report 15 things, and note four CALLs of
+CEE3ABD. Some are what the checks are for: a READ by key whose FILE
+STATUS is never looked at, only INVALID KEY (NEO6, two READs);
+characters accepted from the input moved to a number unchecked (NEO8); a
+binary item of four digits moved to one of three (NEO1, in four
+programs). Four are NEO5, all in CBTRN01C, and each is a way the program
+can go. Its loop reads the daily file and, once the READ has met the
+end, goes on to use the record outside the test of its end-of-file
+switch (three places): the last record a second time, and with an empty
+file a record that was never read. And a READ by key that fails other
+than by "no such key" leaves the program's own switch at zero, so that
+the account number is taken from a record that was not read (one place;
+the NEO6 on that READ says why).
+
+These programs keep "was a record read" in a switch set from a switch
+(the FILE STATUS makes a result, the result sets the end-of-file
+switch), and answer an error with a CALL of CEE3ABD. Before NEO5
+followed both, it reported four places more, where the record had in
+fact been read; those are gone. (This section used to call all eight
+NEO5 reports wrong. Four were.)
 
 Before these programs were looked at, none was read: what they needed
 beyond COPY, sections, binary items and CALL was found by counting what
@@ -1017,9 +1067,16 @@ branch. Neither has been answered yet.
     not a sentence of the Reference. GnuCOBOL writes the record where
     its key puts it.
 
-The last three are translated as they are written, so there a
+12. `CALL 'CEE3ABD'` or `CALL 'CEE3AB2'` (see "Called programs"). Under
+    IBM Language Environment the run ends there with an abend, and so
+    it does in the interpreter. GnuCOBOL has no such service: it stops
+    with "module 'CEE3ABD' not found", which ends the run as well, but
+    where the CALL has ON EXCEPTION it runs those statements and goes
+    on. This is no fault of GnuCOBOL's: the service is IBM's.
+
+The last four are translated as they are written, so there a
 translation under GnuCOBOL does what GnuCOBOL does, and the generated
-tests keep away from them. None has been reported.
+tests keep away from the ninth to the eleventh. None has been reported.
 
 Two things in the interpreter follow GnuCOBOL rather than any standard,
 and are part of what was compared: a quotient carries 38 more digits and
@@ -1082,9 +1139,8 @@ items carries a sign of F from an unsigned source into a signed receiver.
   in the PROCEDURE DIVISION, USAGE COMP and BINARY, CALL and the LINKAGE
   SECTION, and what a look at real programs showed next: indexed files,
   ACCEPT, INITIALIZE, reference modification (all done, see above).
-  What that look shows is still missing: a switch set from a switch in
-  NEO5, intrinsic functions, STRING, edited pictures, COMP-5, ACCESS
-  MODE DYNAMIC with START. Then: procedures with typed arguments and local variables;
+  What that look shows is still missing: intrinsic functions, STRING,
+  edited pictures, COMP-5, ACCESS MODE DYNAMIC with START. Then: procedures with typed arguments and local variables;
   typed module imports in place of COPY; free-format source; a date type;
   a CRYPTO statement switched by policy, with a key-handle type, expanding
   to ICSF and PKCS #11; a unit-test facility.

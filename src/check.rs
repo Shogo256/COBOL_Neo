@@ -75,7 +75,70 @@ impl Bits {
             *a &= *b;
         }
     }
+    fn or(&mut self, o: &Bits) {
+        for (a, b) in self.0.iter_mut().zip(&o.0) {
+            *a |= *b;
+        }
+    }
+    /// Every bit set here is set in `o`.
+    fn within(&self, o: &Bits) -> bool {
+        self.0.iter().zip(&o.0).all(|(a, b)| a & !b == 0)
+    }
 }
+
+/// What an item is known to hold: one of these values, or none of them.
+/// A value is a key as `value_key` makes it.
+#[derive(Clone, PartialEq, Debug)]
+enum Known {
+    OneOf(BTreeSet<String>),
+    NoneOf(BTreeSet<String>),
+}
+
+/// More values than this for one item are not kept apart.
+const KNOWN_MAX: usize = 8;
+/// More conditional facts than this are not kept in one state.
+const GIVEN_MAX: usize = 24;
+
+impl Known {
+    fn is(v: String) -> Known {
+        Known::OneOf(BTreeSet::from([v]))
+    }
+    /// The one value the item surely holds.
+    fn holds(&self) -> Option<&String> {
+        match self {
+            Known::OneOf(s) if s.len() == 1 => s.iter().next(),
+            _ => None,
+        }
+    }
+    /// The item surely does not hold `v`.
+    fn excludes(&self, v: &str) -> bool {
+        match self {
+            Known::OneOf(s) => !s.contains(v),
+            Known::NoneOf(s) => s.contains(v),
+        }
+    }
+    /// What is known where control comes together from two ways.
+    fn join(&self, o: &Known) -> Option<Known> {
+        match (self, o) {
+            (Known::OneOf(a), Known::OneOf(b)) => {
+                let u: BTreeSet<String> = a.union(b).cloned().collect();
+                (u.len() <= KNOWN_MAX).then_some(Known::OneOf(u))
+            }
+            (Known::NoneOf(a), Known::NoneOf(b)) => {
+                let i: BTreeSet<String> = a.intersection(b).cloned().collect();
+                (!i.is_empty()).then_some(Known::NoneOf(i))
+            }
+            (Known::OneOf(a), Known::NoneOf(b)) | (Known::NoneOf(b), Known::OneOf(a)) => {
+                let d: BTreeSet<String> = b.difference(a).cloned().collect();
+                (!d.is_empty()).then_some(Known::NoneOf(d))
+            }
+        }
+    }
+}
+
+/// An item, whether it holds (true) or does not hold (false) a value, and
+/// the value.
+type When = (ItemId, bool, String);
 
 /// What is known at a point of the program.
 #[derive(Clone, PartialEq, Debug)]
@@ -103,13 +166,58 @@ struct State {
     /// The READ such an item's value speaks for: the file, and the item of
     /// INTO. Once the status is known to be "00", the record was read.
     reads: BTreeMap<ItemId, (usize, Option<ItemId>)>,
-    /// Items a literal was moved to, or that a test compared with one: the
-    /// item holds that value (true) or does not hold it (false).
-    known: BTreeMap<ItemId, (bool, String)>,
+    /// Items a literal was moved to, or that a test compared with one:
+    /// what the item holds, or does not hold.
+    known: BTreeMap<ItemId, Known>,
+    /// What an item's value tells of the rest: whenever the item holds
+    /// (or does not hold) the value, these storage bytes hold a value,
+    /// besides those of `assigned`. This is how a switch is followed: at
+    /// the place where two ways come together, one on which the switch was
+    /// set and the record read, the other on which it was set otherwise,
+    /// the value of the switch still tells which way it was.
+    given: BTreeMap<When, Bits>,
     /// A switch that a READ sets AT END: while the item does not hold the
     /// value, and the file's status (if it has one) tells of no error,
     /// the READ of that file found a record (and filled the item of INTO).
     switches: BTreeMap<ItemId, (String, usize, Option<ItemId>)>,
+}
+
+impl State {
+    /// These bytes no longer hold a value that can be counted on.
+    fn unassign(&mut self, off: usize, len: usize) {
+        self.assigned.clear_range(off, len);
+        for b in self.given.values_mut() {
+            b.clear_range(off, len);
+        }
+    }
+
+    /// The bytes that hold a value here if, besides, the item holds the
+    /// value (or does not hold it). None: that cannot be so here.
+    fn assigned_if(&self, (x, eq, v): &When) -> Option<Bits> {
+        match (self.known.get(x), eq) {
+            (Some(k), true) if k.excludes(v) => return None,
+            (Some(k), false) if k.holds() == Some(v) => return None,
+            _ => {}
+        }
+        let mut b = self.assigned.clone();
+        for ((_, e, w), g) in self
+            .given
+            .range((*x, false, String::new())..)
+            .take_while(|((y, _, _), _)| y == x)
+        {
+            // Holding `v`, it holds no other value; not holding `v` says
+            // only that.
+            let applies = if *eq {
+                (*e && w == v) || (!*e && w != v)
+            } else {
+                !*e && w == v
+            };
+            if applies {
+                b.or(g);
+            }
+        }
+        Some(b)
+    }
 }
 
 const OK: u8 = 1;
@@ -167,19 +275,42 @@ fn join(a: &State, b: &State) -> State {
     s.known = a
         .known
         .iter()
-        .filter_map(|(k, x)| {
-            let y = b.known.get(k)?;
-            match (x, y) {
-                _ if x == y => Some((*k, x.clone())),
-                // It holds one value here and is known not to hold another
-                // there: either way it does not hold the other.
-                ((true, v), (false, w)) | ((false, w), (true, v)) if v != w => {
-                    Some((*k, (false, w.clone())))
-                }
-                _ => None,
-            }
-        })
+        .filter_map(|(k, x)| Some((*k, x.join(b.known.get(k)?)?)))
         .collect();
+    s.given = BTreeMap::new();
+    if !(a.given.is_empty() && b.given.is_empty() && a.known == b.known) {
+        // A value one way has and the other has not is what can tell the
+        // two apart afterwards.
+        let mut keys: BTreeSet<When> = a.given.keys().chain(b.given.keys()).cloned().collect();
+        for (one, other) in [(a, b), (b, a)] {
+            for (x, k) in &one.known {
+                if other.known.get(x) == Some(k) {
+                    continue;
+                }
+                if let Known::OneOf(set) = k {
+                    for v in set {
+                        keys.insert((*x, true, v.clone()));
+                    }
+                    if let Some(v) = k.holds() {
+                        keys.insert((*x, false, v.clone()));
+                    }
+                }
+            }
+        }
+        for key in keys {
+            let bits = match (a.assigned_if(&key), b.assigned_if(&key)) {
+                (Some(mut p), Some(q)) => {
+                    p.and(&q);
+                    p
+                }
+                (Some(p), None) | (None, Some(p)) => p,
+                (None, None) => continue,
+            };
+            if !bits.within(&s.assigned) && s.given.len() < GIVEN_MAX {
+                s.given.insert(key, bits);
+            }
+        }
+    }
     s.switches = a
         .switches
         .iter()
@@ -244,6 +375,8 @@ struct C<'a> {
     /// Statements the walk has reached, by id.
     reached: Vec<bool>,
     stack: Vec<usize>,
+    /// Control can run off the end of the program.
+    ran_off: bool,
 }
 
 #[derive(Default)]
@@ -317,79 +450,32 @@ pub fn view_discs(p: &Program) -> (Vec<Option<ItemId>>, Vec<bool>) {
     (view_disc, is_disc)
 }
 
-pub fn check_with(p: &Program, options: &Options) -> Analysis {
-    let level = options.level;
-    let n = p.items.len();
-    let (view_disc, is_disc) = view_discs(p);
-    let mut c = C {
-        p,
-        sev: level.finding(p.neo),
-        keep_gnucobol: options.keep_gnucobol,
-        diags: Vec::new(),
-        guards: HashMap::new(),
-        view_disc,
-        is_disc,
-        jumps: Jumps::default(),
-        frames: Vec::new(),
-        altered: HashMap::new(),
-        cur_para: 0,
-        reached: vec![false; p.next_stmt_id],
-        stack: Vec::new(),
-    };
-    c.syntactic();
+/// The services of IBM Language Environment that end the run with an
+/// abend. Of each, the z/OS Language Environment Programming Reference
+/// says: "There is no return from this service".
+pub const ABEND_SERVICES: [&str; 2] = ["CEE3ABD", "CEE3AB2"];
 
-    let mut init = State {
-        dead: false,
-        assigned: Bits::new(p.storage, false),
-        validated: Bits::new(n, false),
-        disc: Bits::new(n, false),
-        unchecked: BTreeMap::new(),
-        ranges: BTreeMap::new(),
-        elems: BTreeSet::new(),
-        status: BTreeMap::new(),
-        reads: BTreeMap::new(),
-        known: BTreeMap::new(),
-        switches: BTreeMap::new(),
-    };
-    // RETURN-CODE is zero when a run starts, and in a called program
-    // whatever the run has left in it: set, and not known.
-    if let Some(rc) = p.return_code {
-        init.assigned
-            .set_range(p.items[rc].offset, p.items[rc].total());
-    }
-    // The LINKAGE SECTION is storage of the caller: what it holds is the
-    // caller's to have set.
-    for &id in &p.linkage {
-        init.assigned
-            .set_range(p.items[id].offset, p.items[id].total());
-    }
-    for (id, it) in p.items.iter().enumerate() {
-        if let Some(v) = &it.value {
-            for (off, len) in c.cells(id) {
-                init.assigned.set_range(off, len);
-            }
-            if let Some(key) = c.lit_key(id, v) {
-                init.known.insert(id, (true, key));
-            }
-        }
-    }
-    if !p.paras.is_empty() {
-        c.run_from(0, init.clone());
-        while let Some(t) = c.jumps.work.pop() {
-            let st = c.jumps.entry[&t].clone();
-            c.run_from(t, st);
-        }
-        // Statements the walk never reached are walked on their own, with
-        // nothing known of the numbers and nothing taken to be missing, so
-        // that every subscript is either decided or given its check.
-        let mut top = init.clone();
-        top.assigned = Bits::new(p.storage, true);
-        top.validated = Bits::new(n, true);
-        top.disc = Bits::new(n, true);
-        for q in 0..p.paras.len() {
-            c.cur_para = q;
-            c.sweep(&p.paras[q].stmts, &top);
-        }
+/// True for a CALL that does not come back: one of those services, named
+/// by a literal as IBM names it.
+pub fn ends_the_run(target: &CallTarget) -> bool {
+    matches!(target, CallTarget::Literal(n) if ABEND_SERVICES.contains(&n.as_str()))
+}
+
+/// True when a statement here is GOBACK (or EXIT PROGRAM).
+fn goes_back(stmts: &[Stmt]) -> bool {
+    stmts
+        .iter()
+        .any(|s| matches!(s.kind, S::Goback) || blocks(&s.kind).into_iter().any(|b| goes_back(b)))
+}
+
+pub fn check_with(p: &Program, options: &Options) -> Analysis {
+    // A program that can go back to its caller, by GOBACK or by running
+    // off its end, can be entered again with its storage as it was left.
+    // Only one that always ends the run starts with what VALUE gave.
+    let fresh = !p.paras.iter().any(|q| goes_back(&q.stmts));
+    let mut c = walk_program(p, options, fresh);
+    if fresh && c.ran_off {
+        c = walk_program(p, options, false);
     }
     let mut diags = c.diags;
     for &line in &p.cut {
@@ -424,6 +510,91 @@ pub fn check_with(p: &Program, options: &Options) -> Analysis {
         diags,
         guards: c.guards,
     }
+}
+
+/// One walk over the program. `fresh`: it starts with what VALUE gave.
+fn walk_program<'a>(p: &'a Program, options: &Options, fresh: bool) -> C<'a> {
+    let level = options.level;
+    let n = p.items.len();
+    let (view_disc, is_disc) = view_discs(p);
+    let mut c = C {
+        p,
+        sev: level.finding(p.neo),
+        keep_gnucobol: options.keep_gnucobol,
+        diags: Vec::new(),
+        guards: HashMap::new(),
+        view_disc,
+        is_disc,
+        jumps: Jumps::default(),
+        frames: Vec::new(),
+        altered: HashMap::new(),
+        cur_para: 0,
+        reached: vec![false; p.next_stmt_id],
+        stack: Vec::new(),
+        ran_off: false,
+    };
+    c.syntactic();
+
+    let mut init = State {
+        dead: false,
+        assigned: Bits::new(p.storage, false),
+        validated: Bits::new(n, false),
+        disc: Bits::new(n, false),
+        unchecked: BTreeMap::new(),
+        ranges: BTreeMap::new(),
+        elems: BTreeSet::new(),
+        status: BTreeMap::new(),
+        reads: BTreeMap::new(),
+        known: BTreeMap::new(),
+        given: BTreeMap::new(),
+        switches: BTreeMap::new(),
+    };
+    // RETURN-CODE is zero when a run starts, and in a called program
+    // whatever the run has left in it: set, and not known.
+    if let Some(rc) = p.return_code {
+        init.assigned
+            .set_range(p.items[rc].offset, p.items[rc].total());
+    }
+    // The LINKAGE SECTION is storage of the caller: what it holds is the
+    // caller's to have set.
+    for &id in &p.linkage {
+        init.assigned
+            .set_range(p.items[id].offset, p.items[id].total());
+    }
+    for (id, it) in p.items.iter().enumerate() {
+        if let Some(v) = &it.value {
+            for (off, len) in c.cells(id) {
+                init.assigned.set_range(off, len);
+            }
+            // What VALUE gave an item it holds when the program is first
+            // entered. A program that goes back to its caller is entered
+            // again with its storage as it left it, and there VALUE says
+            // nothing of what an item holds.
+            if let (true, Some(key)) = (fresh, c.lit_key(id, v)) {
+                init.known.insert(id, Known::is(key));
+            }
+        }
+    }
+    if !p.paras.is_empty() {
+        c.run_from(0, init.clone());
+        while let Some(t) = c.jumps.work.pop() {
+            let st = c.jumps.entry[&t].clone();
+            c.run_from(t, st);
+        }
+        // Statements the walk never reached are walked on their own, with
+        // nothing known of the numbers and nothing taken to be missing, so
+        // that every subscript is either decided or given its check.
+        let mut top = init.clone();
+        top.known.clear();
+        top.assigned = Bits::new(p.storage, true);
+        top.validated = Bits::new(n, true);
+        top.disc = Bits::new(n, true);
+        for q in 0..p.paras.len() {
+            c.cur_para = q;
+            c.sweep(&p.paras[q].stmts, &top);
+        }
+    }
+    c
 }
 
 fn overlap(a: (usize, usize), b: (usize, usize)) -> bool {
@@ -692,6 +863,29 @@ impl<'a> C<'a> {
                             "CALL \"{}\": GnuCOBOL looks for a program whose PROGRAM-ID is written exactly so, small letters and all; the IBM compiler, under its default PGMNAME(COMPAT), folds the name to upper case and calls {}",
                             name,
                             name.to_ascii_uppercase()
+                        ),
+                        fix: String::new(),
+                        file: None,
+                        copied_at: None,
+                    };
+                    if !self.diags.contains(&d) {
+                        self.diags.push(d);
+                    }
+                }
+            }
+            if let S::Call {
+                target: target @ CallTarget::Literal(name),
+                ..
+            } = &s.kind
+            {
+                if ends_the_run(target) {
+                    let d = Diag {
+                        line: s.line,
+                        sev: Sev::Note,
+                        code: GNUCOBOL,
+                        msg: format!(
+                            "CALL '{}': a service of IBM Language Environment, which ends the run with an abend and does not come back; the checks take it so. GnuCOBOL has no {}: the translation stops there with \"module '{}' not found\", unless a program of that name is supplied, and one that is supplied must not come back either",
+                            name, name, name
                         ),
                         fix: String::new(),
                         file: None,
@@ -977,6 +1171,10 @@ impl<'a> C<'a> {
                 let t = n.text.trim_start_matches('0');
                 (t.len() as u32 <= digits - scale).then(|| format!("N{}", t))
             }
+            // ZERO in a number and SPACE in characters are the literals 0
+            // and " ".
+            (Kind::Num { .. }, Operand::Fig(Fig::Zero)) => Some("N".to_string()),
+            (Kind::Alnum, Operand::Fig(Fig::Space)) => Some("S".to_string()),
             _ => None,
         }
     }
@@ -996,11 +1194,83 @@ impl<'a> C<'a> {
         }
     }
 
-    fn know(st: &mut State, id: ItemId, key: String, equal: bool) {
-        if equal {
-            st.known.insert(id, (true, key));
-        } else if !matches!(st.known.get(&id), Some((true, _))) {
-            st.known.insert(id, (false, key));
+    /// A test has shown that the item holds the value, or does not. Where
+    /// that goes against what was known, the test is what is followed.
+    fn know(&self, st: &mut State, id: ItemId, key: String, equal: bool) {
+        let next = match (st.known.get(&id), equal) {
+            (_, true) => Known::is(key),
+            (Some(Known::OneOf(s)), false) => {
+                let mut s = s.clone();
+                s.remove(&key);
+                if s.is_empty() {
+                    Known::NoneOf(BTreeSet::from([key]))
+                } else {
+                    Known::OneOf(s)
+                }
+            }
+            (Some(Known::NoneOf(s)), false) => {
+                let mut s = s.clone();
+                if s.len() < KNOWN_MAX {
+                    s.insert(key);
+                }
+                Known::NoneOf(s)
+            }
+            (None, false) => Known::NoneOf(BTreeSet::from([key])),
+        };
+        st.known.insert(id, next);
+        self.apply_given(st, id);
+    }
+
+    /// The item is known to hold one of these values.
+    fn know_among(&self, st: &mut State, id: ItemId, keys: BTreeSet<String>) {
+        let next = match st.known.get(&id) {
+            Some(Known::OneOf(s)) => {
+                let both: BTreeSet<String> = s.intersection(&keys).cloned().collect();
+                if both.is_empty() {
+                    keys
+                } else {
+                    both
+                }
+            }
+            Some(Known::NoneOf(s)) => {
+                let left: BTreeSet<String> = keys.difference(s).cloned().collect();
+                if left.is_empty() {
+                    keys
+                } else {
+                    left
+                }
+            }
+            None => keys,
+        };
+        if next.len() <= KNOWN_MAX {
+            st.known.insert(id, Known::OneOf(next));
+            self.apply_given(st, id);
+        }
+    }
+
+    /// What the value of the item, as far as it is now known, tells of
+    /// the rest.
+    fn apply_given(&self, st: &mut State, id: ItemId) {
+        let Some(k) = st.known.get(&id) else {
+            return;
+        };
+        let mut more: Vec<Bits> = Vec::new();
+        for ((_, eq, v), bits) in st
+            .given
+            .range((id, false, String::new())..)
+            .take_while(|((x, _, _), _)| *x == id)
+        {
+            let so = if *eq {
+                k.holds() == Some(v)
+            } else {
+                k.excludes(v)
+            };
+            if so {
+                more.push(bits.clone());
+            }
+        }
+        for b in more {
+            st.assigned.or(&b);
         }
     }
 
@@ -1025,12 +1295,12 @@ impl<'a> C<'a> {
                     _ => None,
                 };
                 if let Some((id, key)) = pair(l, r).or_else(|| pair(r, l)) {
-                    Self::know(st, id, key, (*op == RelOp::Eq) == truth);
+                    self.know(st, id, key, (*op == RelOp::Eq) == truth);
                 }
             }
             Cond::Name(cid, r) => {
                 if let Some(key) = self.name_key(*cid, r) {
-                    Self::know(st, r.item, key, truth);
+                    self.know(st, r.item, key, truth);
                 }
             }
             _ => {}
@@ -1044,11 +1314,7 @@ impl<'a> C<'a> {
             .switches
             .iter()
             .filter(|(x, (v, f, _))| {
-                let differs = match st.known.get(x) {
-                    Some((true, a)) => a != v,
-                    Some((false, a)) => a == v,
-                    None => false,
-                };
+                let differs = st.known.get(x).is_some_and(|k| k.excludes(v));
                 let no_error = match &self.p.files[*f].status {
                     Some(s) => st.status.get(&s.item).is_some_and(|m| m & ERR == 0),
                     None => true,
@@ -1559,6 +1825,7 @@ impl<'a> C<'a> {
         st.status.retain(|k, _| !overlap(p.span(*k), span));
         st.reads.retain(|k, _| !overlap(p.span(*k), span));
         st.known.retain(|k, _| !overlap(p.span(*k), span));
+        st.given.retain(|(k, _, _), _| !overlap(p.span(*k), span));
         st.switches.retain(|k, _| !overlap(p.span(*k), span));
         st.elems.retain(|(_, subs)| {
             !subs
@@ -2060,6 +2327,7 @@ impl<'a> C<'a> {
             }
         }
         // Control ran off the end of the program.
+        self.ran_off = true;
         let line = self
             .p
             .paras
@@ -2597,7 +2865,7 @@ impl<'a> C<'a> {
                 if let [(d, _)] = dst.as_slice() {
                     if d.subs.is_empty() {
                         if let Some(key) = self.value_key(d.item, src) {
-                            st.known.insert(d.item, (true, key));
+                            st.known.insert(d.item, Known::is(key));
                         }
                     }
                 }
@@ -2813,10 +3081,39 @@ impl<'a> C<'a> {
                     },
                     _ => None,
                 };
+                // EVALUATE of an item against literals: under a WHEN the
+                // item holds one of its values, under WHEN OTHER none of
+                // those any WHEN names.
+                let plain_subject = match subject {
+                    EvalSubject::Expr(e) => match strip_expr(e) {
+                        Expr::Op(Operand::Ref(r)) if r.subs.is_empty() => Some(r.item),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                let values: Vec<Option<BTreeSet<String>>> = whens
+                    .iter()
+                    .map(|(items, _)| {
+                        let x = plain_subject?;
+                        items
+                            .iter()
+                            .map(|it| match it {
+                                WhenItem::Value(false, lo, None) => match strip_expr(lo) {
+                                    Expr::Op(o) => self.value_key(x, o),
+                                    _ => None,
+                                },
+                                _ => None,
+                            })
+                            .collect()
+                    })
+                    .collect();
                 let mut named = 0u8;
                 let mut out: Option<State> = None;
-                for (items, body) in whens {
+                for ((items, body), keys) in whens.iter().zip(&values) {
                     let mut b = inner.clone();
+                    if let (Some(x), Some(keys)) = (plain_subject, keys) {
+                        self.know_among(&mut b, x, keys.clone());
+                    }
                     if let Some(si) = status_subject {
                         let mut allowed = 0u8;
                         for it in items {
@@ -2854,6 +3151,21 @@ impl<'a> C<'a> {
                 let mut rest = inner.clone();
                 if let Some(si) = status_subject {
                     self.status_is(&mut rest, si, (OK | END | ERR) & !named);
+                }
+                for ((items, _), keys) in whens.iter().zip(&values) {
+                    if let (Some(x), Some(keys)) = (plain_subject, keys) {
+                        for k in keys {
+                            self.know(&mut rest, x, k.clone(), false);
+                        }
+                    }
+                    // EVALUATE TRUE (or FALSE): none of the conditions held.
+                    if !matches!(subject, EvalSubject::Expr(_)) {
+                        for it in items {
+                            if let WhenItem::Cond(c) = it {
+                                self.refine(&mut rest, c, !matches!(subject, EvalSubject::True));
+                            }
+                        }
+                    }
                 }
                 let o = match other {
                     Some(b) => self.walk_block(b, rest),
@@ -2955,7 +3267,7 @@ impl<'a> C<'a> {
                 for r in self.p.files[*file].records.clone() {
                     self.forget(r, &mut st);
                     let it = &self.p.items[r];
-                    st.assigned.clear_range(it.offset, it.total());
+                    st.unassign(it.offset, it.total());
                 }
                 if let Some((off, len, true)) = kept {
                     st.assigned.set_range(off, len);
@@ -3017,9 +3329,11 @@ impl<'a> C<'a> {
                         && whole_into.is_none_or(whole)
                 };
                 if at_end.is_some() && !ended.dead && !out.dead && (found.dead || filled(&found)) {
-                    for (x, (is, v)) in &ended.known {
-                        if *is && st.known.get(x) != Some(&(true, v.clone())) {
-                            out.switches.insert(*x, (v.clone(), *file, whole_into));
+                    for (x, k) in &ended.known {
+                        if let Some(v) = k.holds() {
+                            if st.known.get(x).and_then(|k| k.holds()) != Some(v) {
+                                out.switches.insert(*x, (v.clone(), *file, whole_into));
+                            }
                         }
                     }
                 }
@@ -3088,6 +3402,21 @@ impl<'a> C<'a> {
             } => {
                 if let CallTarget::Item(r) = target {
                     self.read(r, &st, sid, true, Use::Other);
+                }
+                if ends_the_run(target) {
+                    // It takes what it is given and does not come back:
+                    // the run ends here as it does at STOP RUN.
+                    for (_, o) in args {
+                        self.read_operand(o, &st, sid, true, Use::Other);
+                    }
+                    self.program_end(&st, s.line);
+                    return match on_exception {
+                        Some(b) => self.walk_block(b, st),
+                        None => {
+                            st.dead = true;
+                            st
+                        }
+                    };
                 }
                 for (by, o) in args {
                     match (by, o) {
@@ -3196,7 +3525,7 @@ impl<'a> C<'a> {
                     let first = self.p.conds[*cid].values.first().map(|(v, _)| v.clone());
                     if let Some(key) = first.and_then(|v| self.lit_key(r.item, &v)) {
                         if r.subs.is_empty() {
-                            st.known.insert(r.item, (true, key));
+                            st.known.insert(r.item, Known::is(key));
                         }
                     }
                 }

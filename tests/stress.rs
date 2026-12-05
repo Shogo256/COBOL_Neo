@@ -1105,10 +1105,11 @@ fn file_program(seed: u64) -> String {
     let mut l: Vec<String> = Vec::new();
     let a = |l: &mut Vec<String>, t: &str| l.push(format!("       {}", t));
     let b = |l: &mut Vec<String>, t: &str| l.push(format!("           {}", t));
-    // The way the file is read; the last three end on a switch of the
-    // program's own, and some of those have no FILE STATUS to go by.
-    let pattern = r.below(10);
-    let plain = pattern >= 7 && r.chance(40);
+    // The way the file is read. Three end on a switch of the program's
+    // own, and some of those have no FILE STATUS to go by; the last two
+    // set that switch from a result, and the result from the status.
+    let pattern = r.below(12);
+    let plain = (7..=9).contains(&pattern) && r.chance(40);
     for t in [
         "IDENTIFICATION DIVISION.",
         "PROGRAM-ID. FILED.",
@@ -1187,6 +1188,18 @@ fn file_program(seed: u64) -> String {
         ]),
     );
     a(&mut l, "    88  SW-END VALUE \"Y\".");
+    a(
+        &mut l,
+        if r.chance(30) {
+            "01  RES PIC S9(4) COMP VALUE 0."
+        } else {
+            "01  RES PIC S9(4) COMP."
+        },
+    );
+    a(&mut l, "    88  RES-OK VALUE 0.");
+    a(&mut l, "    88  RES-END VALUE 16.");
+    a(&mut l, "01  ABC PIC S9(9) BINARY VALUE 999.");
+    a(&mut l, "01  TIM PIC S9(9) BINARY VALUE 0.");
     a(&mut l, "01  SHAPE.");
     a(&mut l, "    05  S-N PIC 9(4) VALUE 1234.");
     a(&mut l, "    05  S-X REDEFINES S-N PIC X(4).");
@@ -1360,6 +1373,152 @@ fn file_program(seed: u64) -> String {
             b(&mut l, "END-PERFORM");
             b(&mut l, "CONTINUE.");
         }
+        10 | 11 => {
+            // The READ in a paragraph of its own, which makes a result of
+            // the status and sets the switch from the result; the loop
+            // goes by the switch. Each step is written with care or not.
+            let into = r.chance(30);
+            if r.chance(80) {
+                b(&mut l, "MOVE \"N\" TO SW");
+            }
+            let until = *r.pick(&["SW = \"Y\"", "SW-END", "NOT SW = \"N\""]);
+            b(&mut l, &format!("PERFORM UNTIL {} OR CNT > 9", until));
+            b(&mut l, "    ADD 1 TO CNT ON SIZE ERROR CONTINUE END-ADD");
+            let guarded = r.chance(80);
+            let d = if guarded { "        " } else { "    " };
+            if guarded {
+                b(&mut l, "    IF SW = \"N\"");
+            }
+            b(&mut l, &format!("{}PERFORM P-GET", d));
+            let record = |r: &mut Rng, depth: &str| -> Vec<String> {
+                if into {
+                    vec![format!("{}DISPLAY \"W \" WR-N \" \" WR-X", depth)]
+                } else {
+                    uses(r, depth)
+                }
+            };
+            let test = *r.pick(&[
+                "IF SW = \"N\"",
+                "IF SW = \"N\"",
+                "IF NOT SW-END",
+                "IF SW NOT = \"Y\"",
+                "IF RES-OK",
+                "IF RES = 0",
+                "IF RES NOT = 16",
+                "",
+            ]);
+            if test.is_empty() {
+                for u in record(&mut r, d) {
+                    b(&mut l, &u);
+                }
+            } else {
+                b(&mut l, &format!("{}{}", d, test));
+                for u in record(&mut r, &format!("{}    ", d)) {
+                    b(&mut l, &u);
+                }
+                b(&mut l, &format!("{}END-IF", d));
+                // As some programs have it: on past the test.
+                if r.chance(15) {
+                    for u in record(&mut r, d) {
+                        b(&mut l, &u);
+                    }
+                }
+            }
+            if guarded {
+                b(&mut l, "    END-IF");
+            }
+            b(&mut l, "END-PERFORM");
+            b(&mut l, "GO TO P-DONE.");
+            a(&mut l, "P-GET.");
+            b(
+                &mut l,
+                if into {
+                    "READ IN-F INTO W-REC"
+                } else {
+                    "READ IN-F"
+                },
+            );
+            match r.below(8) {
+                0..=2 => {
+                    b(&mut l, "IF FS2 = \"00\"");
+                    b(&mut l, "    MOVE 0 TO RES");
+                    b(&mut l, "ELSE");
+                    b(&mut l, "    IF FS2 = \"10\"");
+                    b(&mut l, "        MOVE 16 TO RES");
+                    b(&mut l, "    ELSE");
+                    b(&mut l, "        MOVE 12 TO RES");
+                    b(&mut l, "    END-IF");
+                    b(&mut l, "END-IF");
+                }
+                3 | 4 => {
+                    b(&mut l, "EVALUATE FS2");
+                    b(&mut l, "    WHEN \"00\" MOVE 0 TO RES");
+                    b(&mut l, "    WHEN \"10\" MOVE 16 TO RES");
+                    b(&mut l, "    WHEN OTHER MOVE 12 TO RES");
+                    b(&mut l, "END-EVALUATE");
+                }
+                5 => {
+                    // An error is taken for the end.
+                    b(&mut l, "IF IN-OK MOVE 0 TO RES ELSE MOVE 16 TO RES END-IF");
+                }
+                6 => {
+                    // An error is taken for a record.
+                    b(&mut l, "IF IN-END MOVE 16 TO RES ELSE MOVE 0 TO RES END-IF");
+                }
+                _ => {
+                    // The result is set at the end of the file only.
+                    b(&mut l, "IF FS2 = \"10\" MOVE 16 TO RES END-IF");
+                }
+            }
+            let error = *r.pick(&[
+                "STOP RUN",
+                "STOP RUN",
+                "CALL \"CEE3ABD\" USING ABC TIM",
+                "CALL \"CEE3ABD\" USING ABC TIM",
+                "MOVE \"Y\" TO SW",
+                "DISPLAY \"ERR \" FS2",
+                "CALL \"NOSUCH\" ON EXCEPTION CONTINUE END-CALL",
+            ]);
+            match r.below(6) {
+                0 | 1 => {
+                    b(&mut l, "IF RES-OK");
+                    b(&mut l, "    CONTINUE");
+                    b(&mut l, "ELSE");
+                    b(&mut l, "    IF RES-END");
+                    b(&mut l, &format!("        {}", r.pick(&sets)));
+                    b(&mut l, "    ELSE");
+                    b(&mut l, &format!("        {}", error));
+                    b(&mut l, "    END-IF");
+                    b(&mut l, "END-IF");
+                }
+                2 => {
+                    b(&mut l, "EVALUATE RES");
+                    b(&mut l, "    WHEN 0 CONTINUE");
+                    b(&mut l, &format!("    WHEN 16 {}", r.pick(&sets)));
+                    b(&mut l, &format!("    WHEN OTHER {}", error));
+                    b(&mut l, "END-EVALUATE");
+                }
+                3 => {
+                    b(&mut l, "EVALUATE TRUE");
+                    b(&mut l, "    WHEN RES-OK CONTINUE");
+                    b(&mut l, &format!("    WHEN RES-END {}", r.pick(&sets)));
+                    b(&mut l, &format!("    WHEN OTHER {}", error));
+                    b(&mut l, "END-EVALUATE");
+                }
+                4 => {
+                    b(&mut l, "IF RES NOT = 0");
+                    b(&mut l, &format!("    {}", r.pick(&sets)));
+                    b(&mut l, "END-IF");
+                }
+                _ => {
+                    // Only the end sets the switch; an error goes by.
+                    b(&mut l, "IF RES = 16");
+                    b(&mut l, &format!("    {}", r.pick(&sets)));
+                    b(&mut l, "END-IF");
+                }
+            }
+            b(&mut l, "CONTINUE.");
+        }
         0 => {
             // The careful loop, with or without the look for errors.
             b(&mut l, "PERFORM P-ONE");
@@ -1497,6 +1656,9 @@ fn what_a_run_does_with_files_the_checks_have_reported() {
         .ok()
         .and_then(|v| v.parse().ok());
     let (mut unset, mut unread, mut compiled, mut clean) = (0u64, 0u64, 0u64, 0u64);
+    // Programs that go by a switch set from a result set from the status,
+    // and those of them in which NEO5 found nothing to report.
+    let (mut chained, mut followed) = (0u64, 0u64);
     let start = Instant::now();
     let programs = s.programs / 2;
     for k in 0..programs {
@@ -1512,12 +1674,18 @@ fn what_a_run_does_with_files_the_checks_have_reported() {
             Ok(b) => b,
             Err(d) => fail(format!("not translated: {:#?}", d)),
         };
+        if src.contains("\n       P-GET.\n") {
+            chained += 1;
+            followed += !built.diags.iter().any(|d| d.code == "NEO5") as u64;
+        }
         let dir = common::workdir("stress-files");
         let run = cobol_neo::interp::run_limited(&built.lowered, &dir, 200_000);
         // An I/O error on a file with no FILE STATUS ends the run, as
         // COBOL has it. What the run did until then is still looked at.
+        // So does the abend a program asks for.
         let stopped = match &run.error {
             Some(e) if e.contains("has no FILE STATUS") => true,
+            Some(e) if e.contains("ended with an abend") => true,
             Some(e) => fail(format!("the reference interpreter stopped: {}", e)),
             None => false,
         };
@@ -1572,17 +1740,20 @@ fn what_a_run_does_with_files_the_checks_have_reported() {
     }
     println!(
         "stress ({}): {} generated programs with files in {:.1} s: {} reads of unset storage or of a record not read and \
-         {} FILE STATUS left unread were seen, all reported; {} runs read nothing unset; {} also agreed with GnuCOBOL",
+         {} FILE STATUS left unread were seen, all reported; {} runs read nothing unset; {} also agreed with GnuCOBOL; \
+         of {} programs that go by a switch set from a result, {} had nothing for NEO5 to report",
         s.name,
         programs,
         start.elapsed().as_secs_f64(),
         unset,
         unread,
         clean,
-        compiled
+        compiled,
+        chained,
+        followed
     );
     assert!(
-        unset > 0 && unread > 0 && clean > 0,
+        unset > 0 && unread > 0 && clean > 0 && followed > 0 && followed < chained,
         "the generator should reach every kind of run"
     );
 }

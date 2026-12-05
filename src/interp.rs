@@ -2246,11 +2246,40 @@ impl<'a> I<'a> {
                 not_exception,
             } => {
                 let name = self.program_name(target)?;
+                // A service of IBM Language Environment that ends the run
+                // with an abend, and from which there is no return.
+                let abend = crate::check::ends_the_run(target);
                 return if self.call(&name, args, line)? {
                     match self.flow_after_call {
                         true => Ok(Flow::Stop),
+                        false if abend => Err(format!(
+                            "line {}: CALL of {}: the program given under that name came back. {} is a service of IBM Language Environment that ends the run with an abend, and there is no return from it",
+                            line, name, name
+                        )),
                         false => self.opt(not_exception),
                     }
+                } else if abend {
+                    // What it is given is read: the abend code first.
+                    let mut code = None;
+                    for (n, (_, o)) in args.iter().enumerate() {
+                        if let Operand::Ref(r) = o {
+                            let (off, len) = self.arg_span(r)?;
+                            self.view(r.item);
+                            self.rd(off, len);
+                            if n == 0 && self.p.items[r.item].is_num() {
+                                code = self.num_of(r).ok().map(|d| d.text());
+                            }
+                        }
+                    }
+                    Err(format!(
+                        "line {}: CALL of {}: the program asks to be ended with an abend{}; the run ends here",
+                        line,
+                        name,
+                        match code {
+                            Some(c) => format!(", code {}", c),
+                            None => String::new(),
+                        }
+                    ))
                 } else {
                     match on_exception {
                         Some(b) => self.block(b),
