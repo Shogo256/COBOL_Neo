@@ -93,7 +93,15 @@ branch. Neither has been answered yet.
 10. REWRITE of the record last read (ACCESS MODE SEQUENTIAL) with its
     key changed since the READ: the Language Reference has status 21 and
     the file as it was; GnuCOBOL gives 00 and puts the record under the
-    new key.
+    new key. Reported on 2026-12-06 as GnuCOBOL bug
+    [#1314](https://sourceforge.net/p/gnucobol/bugs/1314/); the report
+    is under [gnucobol-reports/](../gnucobol-reports/). It is GnuCOBOL's
+    handler for Berkeley DB that does this, the one of the GnuCOBOL
+    used here: in `indexed_rewrite` (libcob/fileio.c) the branch for
+    the ISAM handlers tests the key and returns 21, and the branch for
+    BDB has no such test, in the 3.2 release and the 3.x branch alike;
+    in trunk the same is `ix_bdb_rewrite` (libcob/fbdb.c). That is from
+    reading the source (at r5794); only 3.2.0 with BDB was run.
 11. OPEN EXTEND of an indexed file, then WRITE of a key below the
     highest in the file. The Language Reference puts the file after the
     record with the highest key and has WRITE add records "as if the
@@ -145,7 +153,15 @@ branch. Neither has been answered yet.
     123 comes out of `ZZ/ZZ/ZZ` as `    1/23`. GnuCOBOL leaves a comma
     or a B out there, and writes the 0 and the / always: `  / 1/23`.
     After a 9 or the decimal point (`Z9/99/99`), or with no digit
-    position after them (`ZZZ0`), both write the same.
+    position after them (`ZZZ0`), both write the same. Reported on
+    2026-12-06, for strings of Z and *, as GnuCOBOL bug
+    [#1315](https://sourceforge.net/p/gnucobol/bugs/1315/); the report
+    is under [gnucobol-reports/](../gnucobol-reports/). GnuCOBOL's
+    development branch has this routine written anew
+    (`optimized_move_display_to_edited` in libcob/move.c, r5794): there
+    a 0 or a / in a floating string gives way, and in a string of Z or
+    * it is still written. That is from reading the source, not from
+    building it.
 17. A floating currency symbol with no 9 after it and a + or - last
     (`$$$+`, `$$$,$$$-`). GnuCOBOL has a currency symbol that stands
     last, which the Language Reference has not, and takes the last $
@@ -181,8 +197,9 @@ The last eleven are translated as they are written, so there a
 translation under GnuCOBOL does what GnuCOBOL does, and the generated
 tests keep away from the ninth to the eleventh and from the thirteenth
 on. For the fourteenth to the eighteenth a note, `NEO-GNUCOBOL`, stands
-at each item of such a PICTURE. None of the eleven has been reported
-from here; the fifteenth GnuCOBOL has from another (their #1278).
+at each item of such a PICTURE. Of the eleven, the tenth and the
+sixteenth have been reported from here (#1314 and #1315), and the
+fifteenth GnuCOBOL has from another (their #1278).
 
 The sixteenth to the nineteenth were found on 2026-12-06, after 1.1.0
 was out, by making PICTUREs at random and moving numbers into them

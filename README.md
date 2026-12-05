@@ -227,7 +227,7 @@ skip. Both are in `shell.nix`.
   ([docs/real-programs.md](docs/real-programs.md))
 - **GnuCOBOL 3.2 and the reference interpreter differ** in nineteen
   places that are known. Each is listed, with what COBOL Neo does about
-  it; three have been reported to GnuCOBOL (see below).
+  it; five have been reported to GnuCOBOL (see below).
   ([docs/gnucobol-differences.md](docs/gnucobol-differences.md))
 - **Not measured:** IBM Enterprise COBOL and the Fujitsu and Hitachi
   compilers; EBCDIC; programs written by hand that are larger than 767
@@ -236,9 +236,9 @@ skip. Both are in `shell.nix`.
 
 ## Reported to GnuCOBOL
 
-Three of the differences were reported as bugs of GnuCOBOL on
-2026-12-05, each with a program that shows it and the place in
-GnuCOBOL's source it comes from. The reports and the programs are under
+Five of the differences have been reported as bugs of GnuCOBOL, each
+with a program that shows it and the place in GnuCOBOL's source it
+comes from. The reports and the programs are under
 [gnucobol-reports/](gnucobol-reports/).
 
 | Ticket | What GnuCOBOL 3.2 does | On 2026-12-06 |
@@ -246,8 +246,10 @@ GnuCOBOL's source it comes from. The reports and the programs are under
 | [#1310](https://sourceforge.net/p/gnucobol/bugs/1310/) | answers the wrong way round when a zoned item is compared by <, <=, > or >= with a negative literal of more integer digits than it has | open |
 | [#1311](https://sourceforge.net/p/gnucobol/bugs/1311/) | works out a product with the literal 0 when it compiles, so that a division by zero in the other factor raises no size error | open |
 | [#1312](https://sourceforge.net/p/gnucobol/bugs/1312/) | rounds a half away from zero in ADD or SUBTRACT of one operand into a COMP-3 item with ROUNDED MODE IS NEAREST-EVEN | open, with two comments by others |
+| [#1314](https://sourceforge.net/p/gnucobol/bugs/1314/) | with its handler for Berkeley DB, carries out a REWRITE in sequential access after the prime key was changed: status 00, and the record is put under the new key | open |
+| [#1315](https://sourceforge.net/p/gnucobol/bugs/1315/) | writes a 0 or a / inside a string of Z or * of an edited PICTURE where zeros are suppressed | open |
 
-A fourth difference was GnuCOBOL's bug #934 before COBOL Neo met it,
+One more difference was GnuCOBOL's bug #934 before COBOL Neo met it,
 and is put right in GnuCOBOL's development branch, though not in 3.2.
 
 ## Documents
