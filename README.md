@@ -14,16 +14,17 @@ the places where COBOL lets a mistake through without a word, and writes
 plain COBOL: the same names, laid out to be read, with nothing of COBOL
 Neo's needed to run it.
 
-This is version 1.0, the first release, with the steps taken since
-towards 1.1: COPY, sections, binary items, CALL with the LINKAGE
-SECTION, indexed files with alternate keys, ACCEPT, INITIALIZE, STRING,
+This is version 1.1.0. Since 1.0 it reads more of the COBOL that is
+there: COPY, sections, binary items, CALL with the LINKAGE SECTION,
+indexed files with alternate keys, ACCEPT, INITIALIZE, STRING,
 reference modification, numeric-edited items, EXIT PARAGRAPH, NEXT
-SENTENCE, FUNCTION CURRENT-DATE and FUNCTION MOD are read. It covers a
-part of COBOL, named below, and that part is still narrower than most
-COBOL in use: of the 19 batch programs of one public application, it
-reads nine (see "Real programs"). UNSTRING, INSPECT, SEARCH, the other
-intrinsic functions, variable-length records and embedded SQL, among
-others, are not read.
+SENTENCE, FUNCTION CURRENT-DATE and FUNCTION MOD. It covers a part of
+COBOL, named below, and that part is still narrower than most COBOL in
+use: of the 19 batch programs of one public application, it reads nine
+(see "Real programs"). UNSTRING, INSPECT, SEARCH, the other intrinsic
+functions, variable-length records and embedded SQL, among others, are
+not read. The three errors put right in 1.0.1 and 1.0.2 are put right
+here too (see "The COBOL it writes" and the end of "Stress tests").
 Anything outside it is refused with its line, never passed through
 unread.
 It has been verified with GnuCOBOL 3.2 only. **It has not been run against
@@ -863,7 +864,7 @@ primitive the schema does not know is refused. The tool is used by the
 tests only; `cobneo` depends on nothing.
 
 COBOL Neo implements no cryptography; a CRYPTO statement and its
-expansion to ICSF and PKCS #11 are planned for 1.1.
+expansion to ICSF and PKCS #11 are planned for 1.2.
 
 ## Verification
 
@@ -1364,7 +1365,8 @@ branch. Neither has been answered yet.
    NEAREST-EVEN out. That code reads the same in the 3.2 release, the
    3.x branch and trunk (r5794), so the change made for #934 does not
    cover it; this too is from reading the source, not from building the
-   development branch. It has not been answered yet.
+   development branch. On 2026-12-06 it is open, with two comments by
+   others; neither says whether the code will be changed.
 
 9. REWRITE by key (ACCESS MODE RANDOM) of a key that is not in the
    file: the Language Reference has status 23, a record that does not
@@ -1475,20 +1477,16 @@ items carries a sign of F from an unsigned source into a signed receiver.
   theorem about all programs (that the analysis is sound), which needs
   the semantics written out in it first; that is not started, and is not
   planned before the language stops moving.
-- **1.1.** First, what real programs cannot do without: COPY, sections
-  in the PROCEDURE DIVISION, USAGE COMP and BINARY, CALL and the LINKAGE
-  SECTION, and what a look at real programs showed next: indexed files,
-  ACCEPT, INITIALIZE, reference modification, STRING, alternate keys,
-  numeric-edited items, NEXT SENTENCE and FUNCTION MOD (all done, see
-  above).
-  What that look shows is still missing: the other intrinsic functions,
-  variable-length records, OCCURS DEPENDING ON, hexadecimal literals,
-  de-editing and arithmetic into edited items, ACCESS MODE DYNAMIC with
-  START. Then: procedures with typed arguments and local variables;
-  typed module imports in place of COPY; free-format source; a date type;
-  a CRYPTO statement switched by policy, with a key-handle type, expanding
-  to ICSF and PKCS #11; a unit-test facility.
-- **1.2.** A string type that carries its length and character encoding;
+- **1.2.** First, what a look at real programs shows is still missing:
+  the other intrinsic functions, variable-length records, OCCURS
+  DEPENDING ON, hexadecimal literals, de-editing and arithmetic into
+  edited items, ACCESS MODE DYNAMIC with START. Then what was planned
+  for 1.1 and not done there, since 1.1 went to reading more of
+  existing COBOL: procedures with typed arguments and local variables;
+  typed module imports in place of COPY; free-format source; a date
+  type; a CRYPTO statement switched by policy, with a key-handle type,
+  expanding to ICSF and PKCS #11; a unit-test facility.
+- **1.3.** A string type that carries its length and character encoding;
   typing of EXEC SQL and EXEC CICS.
 - **After that.** Verification of the output for IBM Enterprise COBOL;
   reading the Fujitsu and Hitachi dialects.

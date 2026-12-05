@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 [package]
 name = "cobol-neo"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2021"
 description = "COBOL Neo: a superset of COBOL that checks what COBOL lets through and compiles to plain COBOL"
 license = "AGPL-3.0-only"

@@ -119,7 +119,7 @@ impl Diag {
             line,
             sev: Sev::Error,
             code: UNSUPPORTED,
-            msg: format!("unsupported in COBOL Neo 1.0: {}", what.into()),
+            msg: format!("unsupported in COBOL Neo 1.1: {}", what.into()),
             fix: String::new(),
             file: None,
             copied_at: None,
