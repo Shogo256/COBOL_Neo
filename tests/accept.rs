@@ -296,3 +296,98 @@ fn what_accept_cannot_take_is_refused() {
         assert_eq!(d.line, line_of(&src, stmt));
     }
 }
+
+#[test]
+fn the_current_date_function_is_moved_as_21_characters() {
+    let data = "\
+\x20      01  TS.
+           05  T-DATE          PIC 9(8).
+           05  T-TIME          PIC X(8).
+           05  T-OFF           PIC X(5).
+       01  X4                  PIC X(4).
+       01  X30                 PIC X(30) VALUE ALL \"*\".
+       01  N8                  PIC 9(8).
+       01  N4                  PIC 9(4).
+       01  ZONE                PIC X(5).
+";
+    let body = "\
+\x20          MOVE FUNCTION CURRENT-DATE TO TS.
+           DISPLAY \"[\" T-DATE \"][\" T-TIME \"][\" T-OFF \"]\".
+           MOVE FUNCTION CURRENT-DATE TO X4 X30.
+           DISPLAY \"[\" X4 \"][\" X30 \"]\".
+           MOVE FUNCTION CURRENT-DATE (1:8) TO N8.
+           MOVE FUNCTION CURRENT-DATE (9:4) TO N4.
+           MOVE FUNCTION CURRENT-DATE (17:) TO ZONE.
+           DISPLAY \"[\" N8 \"][\" N4 \"][\" ZONE \"]\".
+";
+    let src = program(data, body);
+    let cases = [
+        (
+            at(2026, 12, 5, 13, 37, 42),
+            "[20261205][13374200][+0000]\n[2026][2026120513374200+0000         ]\n[20261205][1337][+0000]\n",
+        ),
+        (
+            at(2024, 2, 29, 0, 0, 7),
+            "[20240229][00000700][+0000]\n[2024][2024022900000700+0000         ]\n[20240229][0000][+0000]\n",
+        ),
+        (
+            at(1999, 12, 31, 23, 59, 59),
+            "[19991231][23595900][+0000]\n[1999][1999123123595900+0000         ]\n[19991231][2359][+0000]\n",
+        ),
+    ];
+    for (k, (now, shown)) in cases.iter().enumerate() {
+        let outside = Outside {
+            now: Some(*now),
+            input: Vec::new(),
+        };
+        let r = common::differential_outside(&format!("current_date_{}", k), &src, &outside);
+        assert_eq!(String::from_utf8_lossy(&r.stdout), *shown, "{:?}", now);
+    }
+    // The first 16 characters are digits, and may go to a number; the
+    // five that say how far from Greenwich start with a sign.
+    assert!(findings(&src, "NEO8").is_empty());
+    assert!(
+        findings(&src, "NEO5").is_empty(),
+        "what it is moved to is set"
+    );
+    let signed = src.replace("(9:4) TO N4", "(14:4) TO N4");
+    let neo8 = findings(&signed, "NEO8");
+    assert_eq!(neo8.len(), 1, "{:#?}", neo8);
+    assert_eq!(neo8[0].line, line_of(&signed, "(14:4) TO N4"));
+    // Without a date given, the clock: a date of this century.
+    let b = build(&src, "t.cbl", Level::Warn).unwrap();
+    let run = cobol_neo::interp::run(&b.lowered, &common::workdir("current_date_clock"));
+    let out = String::from_utf8_lossy(&run.stdout).into_owned();
+    assert!(out.starts_with("[20"), "{}", out);
+    assert!(out.ends_with("[+0000]\n"), "{}", out);
+    // The function stands only where a MOVE takes its characters from,
+    // and no other function is read.
+    for (stmt, what) in [
+        ("DISPLAY FUNCTION CURRENT-DATE", "intrinsic functions"),
+        ("MOVE X4 TO FUNCTION CURRENT-DATE", "intrinsic functions"),
+        (
+            "IF FUNCTION CURRENT-DATE = X30 CONTINUE END-IF",
+            "intrinsic functions",
+        ),
+        ("MOVE FUNCTION UPPER-CASE(X4) TO X30", "intrinsic functions"),
+        ("COMPUTE N4 = FUNCTION MOD(N8, 7)", "intrinsic functions"),
+    ] {
+        let src = program(data, &format!("           {}.\n", stmt));
+        let d = check_source(&src, Level::Warn)
+            .err()
+            .unwrap_or_else(|| panic!("{} was let through", stmt));
+        assert_eq!(d.code, UNSUPPORTED, "{}: {:?}", stmt, d);
+        assert!(d.msg.contains(what), "{} expected in: {}", what, d.msg);
+    }
+    for (stmt, what) in [
+        ("MOVE FUNCTION CURRENT-DATE (1) TO X4", "takes no argument"),
+        ("MOVE FUNCTION CURRENT-DATE (20:5) TO X4", "is outside"),
+        ("MOVE FUNCTION CURRENT-DATE (0:5) TO X4", "is outside"),
+    ] {
+        let src = program(data, &format!("           {}.\n", stmt));
+        let d = check_source(&src, Level::Warn)
+            .err()
+            .unwrap_or_else(|| panic!("{} was let through", stmt));
+        assert!(d.msg.contains(what), "{} expected in: {}", what, d.msg);
+    }
+}

@@ -97,6 +97,10 @@ pub fn ref_text(r: &Ref) -> String {
             None => s.push_str(&format!("({}:)", start)),
         }
     }
+    // With neither qualifiers nor subscripts, `text` holds it already.
+    if let (Some(part), false) = (&r.part, r.quals.is_empty() && r.subs.is_empty()) {
+        s.push_str(&part.text());
+    }
     s
 }
 

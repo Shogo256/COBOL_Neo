@@ -40,6 +40,7 @@ standard = fixed-format COBOL in the IBM Enterprise COBOL dialect, within the su
 standard = Enterprise COBOL for z/OS 6.4 Language Reference, SC27-8713-03 (fourth edition, 28 June 2024 update), Appendix E table 83, for the reserved words, read 2026-12-05
 standard = COBOL Neo's additions: NEO, UNTRUSTED, RANGE, VALIDATE, DISCRIMINATED BY, TRUNCATED (README.md)
 standard = EXIT PARAGRAPH and EXIT SECTION as in the Enterprise COBOL for z/OS 6.4 Language Reference ("EXIT statement", format 6), read 2026-12-05
+standard = reference modification, FUNCTION CURRENT-DATE and the RECORD KEY clause as in the Enterprise COBOL for z/OS 6.4 Language Reference ("Reference modification", "CURRENT-DATE", "RECORD KEY clause"), as published at ibm.com/docs (last updated 2026-02-27), read 2026-12-05
 verify = cargo test --release --offline --lib lexer
 verify = cargo test --release --offline --lib reserved
 verify = cargo test --release --offline --test checks -- unsupported syntax level default

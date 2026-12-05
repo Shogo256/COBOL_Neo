@@ -81,6 +81,16 @@ impl Now {
         ((days + 3).rem_euclid(7) + 1) as u32
     }
 
+    /// What FUNCTION CURRENT-DATE gives: the date, the time to the
+    /// hundredth of a second, and how far the time is from Greenwich. The
+    /// time here is UTC, so that is "+0000".
+    pub fn current_date(&self) -> String {
+        format!(
+            "{:04}{:02}{:02}{:02}{:02}{:02}{:02}+0000",
+            self.year, self.month, self.day, self.hour, self.minute, self.second, self.hundredths
+        )
+    }
+
     /// The digits ACCEPT gives for each of its forms.
     pub fn digits(&self, from: AcceptFrom) -> String {
         match from {
@@ -351,6 +361,10 @@ fn load<'a>(p: &'a Program, lib: &'a [&'a Program], dir: &Path, max_steps: u64) 
     }
     if let Some(rc) = p.return_code {
         let (off, len) = p.span(rc);
+        i.written[off..off + len].fill(true);
+    }
+    if let Some(cd) = p.current_date {
+        let (off, len) = p.span(cd);
         i.written[off..off + len].fill(true);
     }
     // The LINKAGE SECTION is the caller's storage, and the caller's to
@@ -650,15 +664,70 @@ impl<'a> I<'a> {
         }
     }
 
-    fn bytes_of(&mut self, r: &Ref) -> R<Vec<u8>> {
-        self.view(r.item);
+    /// Where the characters a reference names are, and how many: for
+    /// name(start:length) with an item in it, as the items now say.
+    fn extent(&mut self, r: &Ref) -> R<(usize, usize)> {
         let off = self.addr(r)?;
         let it = &self.p.items[r.item];
-        let len = if r.subs.is_empty() {
-            it.total()
-        } else {
-            it.size
+        let Some(part) = r.part.as_deref() else {
+            return Ok((
+                off,
+                if r.subs.is_empty() {
+                    it.total()
+                } else {
+                    it.size
+                },
+            ));
         };
+        let size = self.p.items[part.base].size as i64;
+        // The view starts where the start does, if that is written out.
+        let from = match &part.start {
+            Sub::Lit(s) => *s,
+            Sub::Var(..) => 1,
+        };
+        let start = self.position(&part.start, r.line)?;
+        let len = match &part.len {
+            Some(l) => self.position(l, r.line)?,
+            None => size - start + 1,
+        };
+        if start < 1 || len < 1 || start + len - 1 > size {
+            return Err(format!(
+                "line {}: {}: start {} and length {} are outside the {} character{} of {}",
+                r.line,
+                r.text,
+                start,
+                len,
+                size,
+                if size == 1 { "" } else { "s" },
+                self.p.items[part.base].name
+            ));
+        }
+        Ok((off + (start - from) as usize, len as usize))
+    }
+
+    /// The start or the length of a reference modification, now.
+    fn position(&mut self, s: &Sub, line: Line) -> R<i64> {
+        match s {
+            Sub::Lit(v) => Ok(*v),
+            Sub::Var(v, o) => {
+                // Used as a subscript is, wherever it stands.
+                let was = std::mem::replace(&mut self.using, true);
+                let d = self.num_of(v);
+                self.using = was;
+                let (n, _) = d?.to_scale(0, Round::Truncation);
+                Ok(n.to_i64().ok_or_else(|| {
+                    format!(
+                        "line {}: {} in a reference modification is out of range",
+                        line, v.text
+                    )
+                })? + o)
+            }
+        }
+    }
+
+    fn bytes_of(&mut self, r: &Ref) -> R<Vec<u8>> {
+        self.view(r.item);
+        let (off, len) = self.extent(r)?;
         self.rd(off, len);
         Ok(self.mem[off..off + len].to_vec())
     }
@@ -793,13 +862,7 @@ impl<'a> I<'a> {
     }
 
     fn put_bytes(&mut self, r: &Ref, src: &Val) -> R<()> {
-        let off = self.addr(r)?;
-        let it = &self.p.items[r.item];
-        let len = if r.subs.is_empty() {
-            it.total()
-        } else {
-            it.size
-        };
+        let (off, len) = self.extent(r)?;
         let bytes = match src {
             Val::Bytes(b) => pad(b, len),
             Val::Fill(f) => fill(f, len),
@@ -1931,6 +1994,14 @@ impl<'a> I<'a> {
         self.cur_line = line;
         match &s.kind {
             S::Move(src, dst) => {
+                // FUNCTION CURRENT-DATE is worked out when it is moved.
+                if let (Operand::Ref(r), Some(cd)) = (src, self.p.current_date) {
+                    if self.p.is_current_date(r.item) {
+                        let stamp = self.now.unwrap_or_else(Now::utc).current_date();
+                        let off = self.p.items[cd].offset;
+                        self.mem[off..off + 21].copy_from_slice(stamp.as_bytes());
+                    }
+                }
                 for (d, truncated) in dst {
                     self.quiet = *truncated;
                     let done = self.do_move(src, d, line);
@@ -2161,6 +2232,7 @@ impl<'a> I<'a> {
                             subs: Vec::new(),
                             line,
                             refmod: None,
+                            part: None,
                         });
                         self.do_move(&src, r, line)?;
                     }

@@ -204,22 +204,50 @@ fn what_cannot_be_taken_is_refused() {
        01  FLAG                PIC X VALUE \"Y\".
            88  IS-SET          VALUE \"Y\".
 ";
-    let cases: [(&str, &str, &str); 12] = [
+    let cases: [(&str, &str, &str); 20] = [
         (
-            "DISPLAY X(K:2)",
+            "DISPLAY X(K * 2:2)",
             UNSUPPORTED,
-            "a start or a length that is not a whole number",
+            "a start or a length that is neither a whole number nor an item",
         ),
         (
-            "DISPLAY X(1:K)",
+            "DISPLAY X(1:K + K)",
             UNSUPPORTED,
-            "a start or a length that is not a whole number",
+            "a start or a length that is neither a whole number nor an item",
         ),
         (
             "DISPLAY X(1 + 1:2)",
             UNSUPPORTED,
-            "a start or a length that is not a whole number",
+            "a start or a length that is neither a whole number nor an item",
         ),
+        (
+            "DISPLAY X(FLAG:1)",
+            SYNTAX,
+            "FLAG in a reference modification must be a whole-number item",
+        ),
+        (
+            "DISPLAY X(1:E(K))",
+            SYNTAX,
+            "E in a reference modification must be a whole-number item",
+        ),
+        ("DISPLAY X(K:5)", SYNTAX, "X(K:5) is outside X"),
+        ("DISPLAY X(5:K)", SYNTAX, "X(5:K) is outside X"),
+        (
+            "ACCEPT X(1:K)",
+            UNSUPPORTED,
+            "ACCEPT of X(1:K), whose start or length is an item",
+        ),
+        (
+            "INITIALIZE X(K:1)",
+            UNSUPPORTED,
+            "INITIALIZE of X(K:1), whose start or length is an item",
+        ),
+        (
+            "CALL \"SUB\" USING X(1:K)",
+            UNSUPPORTED,
+            "passing to a called program of X(1:K)",
+        ),
+        ("MOVE X TO P(K:1)", SYNTAX, "P is not USAGE DISPLAY"),
         (
             "DISPLAY X(0:2)",
             SYNTAX,
@@ -257,4 +285,215 @@ fn what_cannot_be_taken_is_refused() {
         );
         assert_eq!(d.line, line_of(&src, stmt), "{}", stmt);
     }
+}
+
+const ITEMS: &str = "\
+\x20      01  TEXT-1              PIC X(10) VALUE \"ABCDEFGHIJ\".
+       01  OUT-1               PIC X(10) VALUE SPACES.
+       01  P1                  PIC 9(2) VALUE 3.
+       01  LEN                 PIC 9(2) VALUE 4.
+       01  G.
+           05  T OCCURS 2 TIMES.
+               10  E           PIC X(6).
+       01  I                   PIC 9 VALUE 2.
+";
+
+#[test]
+fn the_start_and_the_length_can_be_items() {
+    let body = "\
+\x20          MOVE TEXT-1(1:LEN) TO OUT-1.
+           DISPLAY \"[\" OUT-1 \"]\".
+           MOVE TEXT-1(P1:LEN) TO OUT-1.
+           DISPLAY \"[\" OUT-1 \"]\".
+           MOVE TEXT-1(P1:) TO OUT-1.
+           DISPLAY \"[\" OUT-1 \"]\".
+           MOVE TEXT-1(P1 + 1:LEN - 2) TO OUT-1.
+           DISPLAY \"[\" OUT-1 \"]\".
+           MOVE \"xy\" TO OUT-1(P1:2).
+           MOVE \"0123456789\" TO OUT-1(8:LEN - 1).
+           DISPLAY \"[\" OUT-1 \"]\".
+           MOVE \"AAAAAABBBBBB\" TO G.
+           MOVE \"zz\" TO E(I)(LEN:2).
+           DISPLAY \"[\" G \"]\" E(1)(1:LEN) \"|\" E(I)(P1:LEN).
+           IF TEXT-1(P1:LEN) = \"CDEF\" DISPLAY \"SAME\" END-IF.
+           PERFORM VARYING P1 FROM 1 BY 3 UNTIL P1 > 10
+               DISPLAY TEXT-1(P1:1) WITH NO ADVANCING
+           END-PERFORM.
+           DISPLAY \".\".
+";
+    let src = program(ITEMS, body);
+    // Three ways: the translation in the interpreter and under GnuCOBOL,
+    // and the source as it stands under GnuCOBOL.
+    let r = common::differential_books("refmod_items", &src, &[], &[]);
+    assert_eq!(
+        String::from_utf8_lossy(&r.stdout),
+        "[ABCD      ]\n[CDEF      ]\n[CDEFGHIJ  ]\n[DE        ]\n[DExy   012]\n[AAAAAABBBzzB]AAAA|BzzB\nSAME\nADGJ.\n"
+    );
+    assert_eq!(r.code, 0);
+    // Written as it was, behind the check of what the items hold.
+    let b = build(&src, "t.cbl", Level::Warn).unwrap();
+    for l in [
+        "IF LEN < 1 OR LEN > 10",
+        "MOVE TEXT-1(1:LEN) TO OUT-1.",
+        "IF P1 < 1 OR P1 > 10",
+        "IF LEN < 1 OR LEN + P1 > 11",
+        "IF LEN - 2 < 1 OR LEN - 2 + P1 > 10",
+        "MOVE TEXT-1(P1 + 1:LEN - 2) TO OUT-1.",
+        "IF P1 < 1 OR P1 > 9",
+        "IF LEN - 1 < 1 OR LEN - 1 > 3",
+        "MOVE \"zz\" TO E(I)(LEN:2).",
+    ] {
+        assert!(
+            b.output.cobol.lines().any(|c| c.trim() == l),
+            "{:?} is not in the translation:\n{}",
+            l,
+            b.output.cobol
+        );
+    }
+    // The loop keeps its counter within the item: no check is needed.
+    assert!(
+        !b.output.cobol.contains("IF P1 < 1 OR P1 > 10\n               DISPLAY \"COBOL-NEO: start P1 is outside 1 to 10 of TEXT-1 (source line 24)"),
+        "{}",
+        b.output.cobol
+    );
+    let notes: Vec<u32> = b
+        .diags
+        .iter()
+        .filter(|d| d.code == "NEO7")
+        .map(|d| d.line)
+        .collect();
+    assert!(!notes.contains(&line_of(&src, "DISPLAY TEXT-1(P1:1)")));
+    assert!(notes.contains(&line_of(&src, "MOVE TEXT-1(1:LEN) TO OUT-1")));
+    assert!(b.diags.iter().all(|d| d.sev == Sev::Note), "{:#?}", b.diags);
+}
+
+#[test]
+fn a_start_or_a_length_outside_the_item_stops_the_run() {
+    for (set, shown) in [
+        (
+            "MOVE 9 TO LEN",
+            "COBOL-NEO: length LEN from P1 is outside the 10 characters of TEXT-1 (source line 16)\n",
+        ),
+        (
+            "MOVE 0 TO LEN",
+            "COBOL-NEO: length LEN from P1 is outside the 10 characters of TEXT-1 (source line 16)\n",
+        ),
+        (
+            "MOVE 11 TO P1",
+            "COBOL-NEO: start P1 is outside 1 to 10 of TEXT-1 (source line 16)\n",
+        ),
+        (
+            "MOVE 0 TO P1",
+            "COBOL-NEO: start P1 is outside 1 to 10 of TEXT-1 (source line 16)\n",
+        ),
+    ] {
+        // The value comes by a way the checks do not follow, so that
+        // they generate the check and do not report the statement.
+        let body = format!(
+            "           IF OUT-1 = SPACES {} END-IF.\n           MOVE TEXT-1(P1:LEN) TO OUT-1.\n           DISPLAY \"NOT REACHED\".\n",
+            set
+        );
+        let src = program(ITEMS, &body);
+        let r = common::differential(&format!("refmod_stop_{}", set.len()), &src, &[]);
+        assert_eq!(String::from_utf8_lossy(&r.stdout), shown, "{}", set);
+        assert_eq!(r.code, 16);
+    }
+    // Where it is known to lie outside, that is a finding (and at warn
+    // the program is translated with the check all the same).
+    let body = "\
+\x20          MOVE 3 TO P1.
+           MOVE 9 TO LEN.
+           MOVE TEXT-1(P1:LEN) TO OUT-1.
+";
+    let src = program(ITEMS, body);
+    let d = findings(&src, "NEO7");
+    assert_eq!(d.len(), 1, "{:#?}", d);
+    assert_eq!(d[0].line, line_of(&src, "MOVE TEXT-1(P1:LEN) TO OUT-1"));
+    assert_eq!(
+        d[0].msg,
+        "TEXT-1(P1:LEN) is always outside TEXT-1, which has 10 characters"
+    );
+    let r = common::differential("refmod_stop_known", &src, &[]);
+    assert_eq!(r.code, 16);
+    // And where no check can be put before the statement.
+    let body = "\
+\x20          IF OUT-1 = SPACES AND TEXT-1(P1:LEN) = \"CDEF\"
+               DISPLAY \"SAME\"
+           END-IF.
+";
+    let src = program(ITEMS, body);
+    let d = findings(&src, "NEO7");
+    assert_eq!(d.len(), 1, "{:#?}", d);
+    assert!(
+        d[0].msg.contains("and no check can be generated here"),
+        "{}",
+        d[0].msg
+    );
+}
+
+#[test]
+fn the_checks_follow_what_such_characters_can_be() {
+    let data = "\
+\x20      01  X                   PIC X(6).
+       01  Y                   PIC X(6) VALUE \"abcdef\".
+       01  L                   PIC 9 VALUE 2.
+       01  U                   PIC 9.
+       01  N                   PIC 9(4) VALUE 2.
+       01  TB.
+           05  EL              PIC X OCCURS 3 VALUE \"e\".
+";
+    // Stored with a length of 2 or 3: the first two characters are set
+    // whichever it is, the third may not be.
+    let body = "\
+\x20          MOVE 2 TO L.
+           IF Y = SPACES MOVE 3 TO L END-IF.
+           MOVE Y TO X(1:L).
+           DISPLAY X(1:2).
+           DISPLAY X(1:3).
+           DISPLAY X(1:L).
+           DISPLAY Y(1:U).
+           MOVE \"9\" TO N(L:1).
+           DISPLAY EL(N).
+";
+    let src = program(data, body);
+    let neo5: Vec<(u32, String)> = findings(&src, "NEO5")
+        .iter()
+        .map(|d| {
+            (
+                d.line,
+                d.msg.split(" is read here").next().unwrap().to_string(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        neo5,
+        [
+            (line_of(&src, "DISPLAY X(1:3)"), "X(1:3)".to_string()),
+            (line_of(&src, "DISPLAY X(1:L)"), "X(1:L)".to_string()),
+            // The item that says how many is read too.
+            (line_of(&src, "DISPLAY Y(1:U)"), "U".to_string()),
+        ]
+    );
+    // And a run in which the length is 2 reads the third character at
+    // neither line, since it takes two; the checks speak for the run in
+    // which it is 3.
+    let b = build(&src, "t.cbl", Level::Warn).unwrap();
+    let run = cobol_neo::interp::run(&b.lowered, &common::workdir("refmod_items_unset"));
+    assert_eq!(
+        run.trace.uninitialised,
+        [
+            line_of(&src, "DISPLAY X(1:3)"),
+            line_of(&src, "DISPLAY Y(1:U)")
+        ]
+    );
+    // What was known of an item is known no longer once some of its
+    // characters are stored into: N was 2, and is now a subscript that
+    // needs its check.
+    let notes: Vec<u32> = b
+        .diags
+        .iter()
+        .filter(|d| d.code == "NEO7" && d.msg.starts_with("subscript N"))
+        .map(|d| d.line)
+        .collect();
+    assert_eq!(notes, [line_of(&src, "DISPLAY EL(N)")]);
 }

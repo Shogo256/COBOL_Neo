@@ -1349,7 +1349,7 @@ fn unsupported_constructs_are_errors_with_their_line() {
         ("STRING A DELIMITED BY SIZE INTO B", "STRING"),
         ("INSPECT B TALLYING A FOR ALL \"X\"", "INSPECT"),
         ("EXEC SQL COMMIT END-EXEC", "EXEC"),
-        ("MOVE B(A:2) TO B", "reference modification"),
+        ("MOVE B(A * 2:2) TO B", "reference modification"),
         ("COMPUTE A = A ** 2", "exponentiation"),
         ("MOVE CORRESPONDING B TO B", "MOVE CORRESPONDING"),
         (
@@ -2348,6 +2348,63 @@ fn text_cut_at_column_72_is_reported() {
         [9, 11],
         "the cut line, and not the sequence number in 73 to 80"
     );
+}
+
+#[test]
+fn a_tab_that_takes_text_past_column_72_is_named() {
+    // A tab goes on to the next multiple of 8 columns, as GnuCOBOL takes
+    // it. Two of them before a data description written for a tab of 4
+    // push its PICTURE past column 72.
+    let data = "\t\t     05  B                                       PIC X(25).\n";
+    let program = |procedure: &str| {
+        format!(
+            "       IDENTIFICATION DIVISION.\n       PROGRAM-ID. TABS.\n       DATA DIVISION.\n       WORKING-STORAGE SECTION.\n       01  REC.\n           05  A                                       PIC 9(09).\n{}{}           STOP RUN.\n",
+            data, procedure
+        )
+    };
+    // The period was cut off with the rest: the error comes at the next
+    // line, and is told where to look.
+    let src = program("       PROCEDURE DIVISION.\n           MOVE 1 TO A.\n");
+    let d = match cobol_neo::check_source(&src, Level::Warn) {
+        Err(d) => d,
+        Ok(_) => panic!("read all the same"),
+    };
+    assert_eq!(d.line, 8);
+    assert!(
+        d.fix.contains("line 7 has text after column 72"),
+        "{}",
+        d.fix
+    );
+    assert!(d.fix.contains("tab character"), "{}", d.fix);
+    // With no tab, the same error is told of the line and not of a tab.
+    let spaces = src.replace("\t\t", "                ");
+    let d = match cobol_neo::check_source(&spaces, Level::Warn) {
+        Err(d) => d,
+        Ok(_) => panic!("read all the same"),
+    };
+    assert!(
+        d.fix.contains("line 7 has text after column 72"),
+        "{}",
+        d.fix
+    );
+    assert!(!d.fix.contains("tab"), "{}", d.fix);
+    // Where what is cut off is not missed, the line gets the warning,
+    // and the warning names the tab.
+    let src = "       IDENTIFICATION DIVISION.\n       PROGRAM-ID. TABS.\n       DATA DIVISION.\n       WORKING-STORAGE SECTION.\n       01  A PIC 9 VALUE 1.\n       PROCEDURE DIVISION.\n           DISPLAY A\t\t\t\t\t\t\t  UPON X.\n           STOP RUN.\n";
+    let c = cobol_neo::check_source(src, Level::Warn).unwrap();
+    let cut: Vec<&Diag> = c
+        .analysis
+        .diags
+        .iter()
+        .filter(|d| d.msg.contains("column 72"))
+        .collect();
+    assert_eq!(cut.len(), 1);
+    assert_eq!(cut[0].line, 7);
+    assert!(cut[0].fix.contains("tab character"), "{}", cut[0].fix);
+    // A tab that leaves the text before column 73 is as good as spaces.
+    let src = "       IDENTIFICATION DIVISION.\n       PROGRAM-ID. TABS.\n       DATA DIVISION.\n       WORKING-STORAGE SECTION.\n\t01  A PIC 9 VALUE 1.\n       PROCEDURE DIVISION.\n\t    DISPLAY A.\n\t    STOP RUN.\n";
+    let c = cobol_neo::check_source(src, Level::Warn).unwrap();
+    assert!(c.analysis.diags.is_empty(), "{:#?}", c.analysis.diags);
 }
 
 #[test]

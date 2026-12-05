@@ -82,6 +82,7 @@ pub fn name_ref(p: &Program, id: ItemId, line: Line) -> Ref {
         subs: Vec::new(),
         line,
         refmod: None,
+        part: None,
     }
 }
 
@@ -472,13 +473,43 @@ pub fn guard_message(g: &Guard, line: &str) -> String {
             g.off.abs()
         )
     };
-    format!(
-        "COBOL-NEO: subscript {} is outside 1 to {} of {} (source line {})",
-        sub, g.max, g.table, line
-    )
+    let plus = |v: &Ref, off: i64| {
+        if off == 0 {
+            v.text.clone()
+        } else {
+            format!(
+                "{} {} {}",
+                v.text,
+                if off < 0 { "-" } else { "+" },
+                off.abs()
+            )
+        }
+    };
+    match &g.kind {
+        GuardKind::Subscript => format!(
+            "COBOL-NEO: subscript {} is outside 1 to {} of {} (source line {})",
+            sub, g.max, g.table, line
+        ),
+        GuardKind::Start => format!(
+            "COBOL-NEO: start {} is outside 1 to {} of {} (source line {})",
+            sub, g.max, g.table, line
+        ),
+        GuardKind::Length(None) => format!(
+            "COBOL-NEO: length {} is outside 1 to {} of {} (source line {})",
+            sub, g.max, g.table, line
+        ),
+        GuardKind::Length(Some((s, off))) => format!(
+            "COBOL-NEO: length {} from {} is outside the {} characters of {} (source line {})",
+            sub,
+            plus(s, *off),
+            g.max,
+            g.table,
+            line
+        ),
+    }
 }
 
-use crate::check::Guard;
+use crate::check::{Guard, GuardKind};
 
 /// A message as literals short enough that none has to be continued over
 /// a line: DISPLAY joins them again.
@@ -506,9 +537,19 @@ fn guard(p: &mut Program, g: &Guard, line: Line) -> Stmt {
             )
         }
     };
+    // With a start that is an item, the length is held against what is
+    // left of the item from there: start + length - 1 within `max`.
+    let past = match &g.kind {
+        GuardKind::Length(Some((s, off))) => {
+            let start = Expr::Op(Operand::Ref(s.clone()));
+            let sum = Expr::Bin(Box::new(sub()), '+', Box::new(start));
+            Cond::Rel(sum, RelOp::Gt, num(g.max as i64 + 1 - off))
+        }
+        _ => Cond::Rel(sub(), RelOp::Gt, num(g.max as i64)),
+    };
     let test = Cond::Or(
         Box::new(Cond::Rel(sub(), RelOp::Lt, num(1))),
-        Box::new(Cond::Rel(sub(), RelOp::Gt, num(g.max as i64))),
+        Box::new(past),
     );
     let body = vec![
         p.new_stmt(

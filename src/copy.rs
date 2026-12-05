@@ -215,6 +215,7 @@ pub struct Expanded {
     pub toks: Vec<Token>,
     pub comments: Vec<(u32, String)>,
     pub cut: Vec<u32>,
+    pub tabbed: Vec<u32>,
     pub sources: Sources,
 }
 
@@ -411,6 +412,7 @@ struct X<'a> {
     toks: Vec<Token>,
     comments: Vec<(u32, String)>,
     cut: Vec<u32>,
+    tabbed: Vec<u32>,
     sources: Sources,
     /// The copybooks being read, outermost first, in upper case.
     open: Vec<String>,
@@ -422,6 +424,7 @@ pub fn expand(src: &str, lib: &dyn Library) -> Result<Expanded, Diag> {
         toks: Vec::new(),
         comments: Vec::new(),
         cut: Vec::new(),
+        tabbed: Vec::new(),
         sources: Sources::default(),
         open: Vec::new(),
     };
@@ -431,10 +434,12 @@ pub fn expand(src: &str, lib: &dyn Library) -> Result<Expanded, Diag> {
     }
     x.comments.sort_by_key(|c| c.0);
     x.cut.sort();
+    x.tabbed.sort();
     Ok(Expanded {
         toks: x.toks,
         comments: x.comments,
         cut: x.cut,
+        tabbed: x.tabbed,
         sources: x.sources,
     })
 }
@@ -491,6 +496,10 @@ impl<'a> X<'a> {
         for line in lexed.cut {
             let line = num.of(&mut self.sources, line.min(eof_line));
             self.cut.push(line);
+        }
+        for line in lexed.tabbed {
+            let line = num.of(&mut self.sources, line.min(eof_line));
+            self.tabbed.push(line);
         }
         Ok(())
     }

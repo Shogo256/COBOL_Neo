@@ -559,7 +559,7 @@ impl Gen {
                 let ops: Vec<String> = (0..1 + self.r.below(3)).map(|_| self.operand()).collect();
                 self.put(depth, format!("DISPLAY \"D \" {}", ops.join(" \" \" ")));
             }
-            6 => match self.r.below(14) {
+            6 => match self.r.below(21) {
                 0 => self.put(depth, "MOVE \"AB\" TO X1".to_string()),
                 1 => self.put(depth, "MOVE X1 TO X2".to_string()),
                 2 => self.put(depth, "MOVE \"XYZ042\" TO G1".to_string()),
@@ -577,6 +577,40 @@ impl Gen {
                 }
                 9 => self.put(depth, "MOVE N1(2:2) TO X1(3:2)".to_string()),
                 10 => self.put(depth, "DISPLAY \"G \" G1(3:2) GN(2:)".to_string()),
+                // The same with an item for the start or the length,
+                // which may lie outside: a check is generated, or what
+                // is known of the item shows there is no need.
+                14 => {
+                    let (a, b) = (self.sub(6), self.sub(4));
+                    self.put(depth, format!("MOVE X2({}:1) TO X1({}:1)", a, b));
+                }
+                15 => {
+                    let a = self.sub(3);
+                    self.put(depth, format!("MOVE X2(1:{}) TO GA", a));
+                }
+                16 => {
+                    let (a, b) = (self.sub(4), self.sub(3));
+                    self.put(depth, format!("DISPLAY \"V \" X1({}:) X2({}:{})", a, b, a));
+                }
+                17 => {
+                    let a = self.sub(3);
+                    self.put(depth, format!("MOVE \"QR\" TO X1({}:2)", a));
+                }
+                18 => {
+                    let a = self.sub(6);
+                    self.put(depth, format!("IF X2({}:1) = \"C\"", a));
+                    self.put(depth + 1, "DISPLAY \"C3\"".to_string());
+                    self.put(depth, "END-IF".to_string());
+                }
+                19 => {
+                    let (a, b) = (self.sub(3), self.sub(4));
+                    self.put(depth, format!("MOVE N1({}:1) TO X1(1:{})", a, b));
+                }
+                20 => {
+                    let a = self.sub(3);
+                    // Digits, into the digits of the group.
+                    self.put(depth, format!("MOVE \"123\" TO G1(4:{})", a));
+                }
                 // INITIALIZE gives a value to what was never set.
                 11 => self.put(depth, "INITIALIZE G1".to_string()),
                 12 => self.put(depth, "INITIALIZE T1".to_string()),
@@ -2698,9 +2732,31 @@ fn told(d: &Diag, line: u32) -> (u32, &'static str, Sev, String) {
 /// "44" whole and "8 of CUT3" cut (and a longer message is a literal
 /// continued on one line more).
 fn without_line_names(cobol: &str) -> String {
-    let joined = cobol.replace("\n      -    \"", "");
+    // A literal continued over a line ('-' in column 7, then the literal
+    // opened again, wherever the statement stands) is one literal.
+    let mut joined = String::new();
+    for line in cobol.lines() {
+        match line.strip_prefix("      -") {
+            Some(rest) => {
+                let rest = rest.trim_start();
+                joined.push_str(rest.strip_prefix('"').unwrap_or(rest));
+            }
+            None => {
+                joined.push('\n');
+                joined.push_str(line);
+            }
+        }
+    }
+    // A message is written as literals short enough for a line each, and
+    // a longer name of a line breaks it elsewhere: the literals are put
+    // together again, and the lines.
+    let flat = joined
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .replace("\" \"", "");
     let mut out = String::new();
-    let mut rest = joined.as_str();
+    let mut rest = flat.as_str();
     while let Some(at) = rest.find("(source line ") {
         out.push_str(&rest[..at]);
         out.push_str("(source line)");
@@ -2708,8 +2764,7 @@ fn without_line_names(cobol: &str) -> String {
         rest = &rest[rest.find(')').map(|e| e + 1).unwrap_or(rest.len())..];
     }
     out.push_str(rest);
-    // What is left differs in where a line was broken only.
-    out.split_whitespace().collect::<Vec<_>>().join(" ")
+    out
 }
 
 #[test]
@@ -2778,19 +2833,25 @@ fn a_program_cut_into_copybooks_is_the_same_program() {
             (Err(w), Ok(_)) => fail(format!("refused whole, translated cut: {:#?}", w)),
         };
         translated += 1;
-        if without_line_names(&whole.output.cobol) != without_line_names(&parts.output.cobol) {
-            let (a, b): (Vec<&str>, Vec<&str>) = (
-                whole.output.cobol.lines().collect(),
-                parts.output.cobol.lines().collect(),
-            );
-            let at = (0..a.len().max(b.len()))
-                .find(|&i| a.get(i) != b.get(i))
-                .unwrap_or(0);
+        let (flat_whole, flat_cut) = (
+            without_line_names(&whole.output.cobol),
+            without_line_names(&parts.output.cobol),
+        );
+        if flat_whole != flat_cut {
+            // Where they part, the names of lines and the breaks aside.
+            let at = flat_whole
+                .bytes()
+                .zip(flat_cut.bytes())
+                .position(|(x, y)| x != y)
+                .unwrap_or(flat_whole.len().min(flat_cut.len()));
+            let from = at.saturating_sub(60);
+            let show = |t: &str| {
+                String::from_utf8_lossy(&t.as_bytes()[from..t.len().min(at + 60)]).into_owned()
+            };
             fail(format!(
-                "the translations differ at line {}:\n  whole: {:?}\n  cut:   {:?}",
-                at + 1,
-                a.get(at),
-                b.get(at)
+                "the translations differ:\n  whole: ...{}...\n  cut:   ...{}...",
+                show(&flat_whole),
+                show(&flat_cut)
             ));
         }
         // The source map leads to the same lines: compared as runs of

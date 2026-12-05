@@ -10,21 +10,41 @@ use crate::ast::*;
 use crate::diag::{Diag, Level, Options, Sev, CHECKS, GNUCOBOL};
 use crate::num::{BigInt, Dec};
 
-/// A range check to be generated before a statement.
+/// A range check to be generated before a statement: `var + off` is to
+/// lie within 1 to `max`.
 #[derive(Clone, Debug)]
 pub struct Guard {
     pub var: Ref,
     pub off: i64,
     pub max: u32,
+    /// The table, or the item whose characters are taken.
     pub table: String,
+    pub kind: GuardKind,
+}
+
+/// What a generated check is a check of.
+#[derive(Clone, Debug)]
+pub enum GuardKind {
+    Subscript,
+    /// The start of a reference modification.
+    Start,
+    /// Its length; with a start that is an item too (the item, and what
+    /// is added to it), start and length together must not pass `max`.
+    Length(Option<(Ref, i64)>),
 }
 
 impl PartialEq for Guard {
     fn eq(&self, o: &Guard) -> bool {
+        let kind = |k: &GuardKind| match k {
+            GuardKind::Subscript => (0, None),
+            GuardKind::Start => (1, None),
+            GuardKind::Length(s) => (2, s.as_ref().map(|(r, off)| (r.item, *off))),
+        };
         self.var.item == o.var.item
             && self.off == o.off
             && self.max == o.max
             && self.table == o.table
+            && kind(&self.kind) == kind(&o.kind)
     }
 }
 
@@ -484,7 +504,11 @@ pub fn check_with(p: &Program, options: &Options) -> Analysis {
             sev: Sev::Warning,
             code: crate::diag::SYNTAX,
             msg: "this line has text after column 72 that does not look like a sequence number (it runs on from column 72, or is more than one word of eight characters, or ends in a period or has a quotation mark). Columns 73 and after are not read, in COBOL Neo as in any fixed-format COBOL, so the line was cut at column 72".into(),
-            fix: "break the line before column 73; if what starts in column 73 is a sequence number, this warning can be ignored".into(),
+            fix: if p.tabbed.contains(&line) {
+                "the line has a tab character, and a tab goes on to the next multiple of 8 columns, as GnuCOBOL takes it: write spaces for it, so that the text ends before column 73".into()
+            } else {
+                "break the line before column 73; if what starts in column 73 is a sequence number, this warning can be ignored".into()
+            },
             file: None,
             copied_at: None,
         });
@@ -554,6 +578,11 @@ fn walk_program<'a>(p: &'a Program, options: &Options, fresh: bool) -> C<'a> {
     if let Some(rc) = p.return_code {
         init.assigned
             .set_range(p.items[rc].offset, p.items[rc].total());
+    }
+    // What FUNCTION CURRENT-DATE gives is there whenever it is asked for.
+    if let Some(cd) = p.current_date {
+        init.assigned
+            .set_range(p.items[cd].offset, p.items[cd].total());
     }
     // The LINKAGE SECTION is storage of the caller: what it holds is the
     // caller's to have set.
@@ -951,6 +980,7 @@ impl<'a> C<'a> {
                             subs: Vec::new(),
                             line: s.line,
                             refmod: None,
+                            part: None,
                         }));
                         for (op, v) in [(RelOp::Lt, lo), (RelOp::Gt, hi)] {
                             let c = Cond::Rel(me.clone(), op, Expr::Op(Operand::Num(v)));
@@ -1600,6 +1630,7 @@ impl<'a> C<'a> {
                                 off: *off,
                                 max: n as u32,
                                 table: tname.clone(),
+                                kind: GuardKind::Subscript,
                             };
                             let list = self.guards.entry(sid).or_default();
                             if !list.contains(&g) {
@@ -1612,6 +1643,7 @@ impl<'a> C<'a> {
                             off: *off,
                             max: n as u32,
                             table: tname.clone(),
+                            kind: GuardKind::Subscript,
                         };
                         let list = self.guards.entry(sid).or_default();
                         if !list.contains(&g) {
@@ -1642,12 +1674,165 @@ impl<'a> C<'a> {
         }
     }
 
+    /// For name(start:length) with an item in it: the items are read, and
+    /// start and length must stay inside the item named (NEO7, as for a
+    /// subscript). Gives the bytes they can reach at most, and those they
+    /// take whatever the items hold (if any).
+    #[allow(clippy::type_complexity)]
+    fn part_bounds(
+        &mut self,
+        r: &Ref,
+        st: &State,
+        sid: usize,
+        guardable: bool,
+    ) -> Option<(usize, usize, Option<(usize, usize)>)> {
+        let part = r.part.as_deref()?;
+        let base = &self.p.items[part.base];
+        let (size, bname) = (base.size as i64, base.name.clone());
+        let base_off = base.offset;
+        // What the start and the length can be, and whether that is known
+        // from an item (so that a check could be generated for it).
+        let range_of = |c: &mut Self, s: &Sub| -> (i64, i64) {
+            match s {
+                Sub::Lit(v) => (*v, *v),
+                Sub::Var(v, off) => {
+                    c.read(v, st, sid, guardable, Use::Source);
+                    match c.range(st, v.item) {
+                        Some((lo, hi)) => (lo.saturating_add(*off), hi.saturating_add(*off)),
+                        None => (i64::MIN, i64::MAX),
+                    }
+                }
+            }
+        };
+        let (s_lo, s_hi) = range_of(self, &part.start);
+        let (l_lo, l_hi) = match &part.len {
+            Some(l) => range_of(self, l),
+            // To the last character.
+            None => (1, 1),
+        };
+        let to_end = part.len.is_none();
+        let sure = s_lo >= 1
+            && l_lo >= 1
+            && if to_end {
+                s_hi <= size
+            } else {
+                s_hi.saturating_add(l_hi).saturating_sub(1) <= size
+            };
+        let never = s_hi < 1
+            || s_lo > size
+            || (!to_end && (l_hi < 1 || s_lo.saturating_add(l_lo).saturating_sub(1) > size));
+        let shown = crate::emit::ref_text(r);
+        let chars = format!("{} character{}", size, if size == 1 { "" } else { "s" });
+        if !sure {
+            if never {
+                self.report(
+                    7,
+                    r.line,
+                    format!("{} is always outside {}, which has {}", shown, bname, chars),
+                    format!(
+                        "keep the start and the length within the {} of {}",
+                        chars, bname
+                    ),
+                );
+            }
+            if guardable {
+                // The start within the item, and the length within what
+                // is left of it from the start.
+                let mut gs = Vec::new();
+                if let Sub::Var(v, off) = &part.start {
+                    let max = match &part.len {
+                        Some(Sub::Lit(l)) => size - l + 1,
+                        _ => size,
+                    };
+                    if !(s_lo >= 1 && s_hi <= max) {
+                        gs.push(Guard {
+                            var: (**v).clone(),
+                            off: *off,
+                            max: max as u32,
+                            table: bname.clone(),
+                            kind: GuardKind::Start,
+                        });
+                    }
+                }
+                if let Some(Sub::Var(v, off)) = &part.len {
+                    let (max, with) = match &part.start {
+                        Sub::Lit(s) => (size - s + 1, None),
+                        Sub::Var(sv, soff) => (size, Some(((**sv).clone(), *soff))),
+                    };
+                    gs.push(Guard {
+                        var: (**v).clone(),
+                        off: *off,
+                        max: max as u32,
+                        table: bname.clone(),
+                        kind: GuardKind::Length(with),
+                    });
+                }
+                let list = self.guards.entry(sid).or_default();
+                for g in gs {
+                    if !list.contains(&g) {
+                        list.push(g);
+                    }
+                }
+                if !never {
+                    self.note(
+                        7,
+                        r.line,
+                        format!(
+                            "{} is not known to lie within the {} of {}; a check is generated before this statement",
+                            shown, chars, bname
+                        ),
+                    );
+                }
+            } else if !never {
+                self.report(
+                    7,
+                    r.line,
+                    format!(
+                        "{} is not known to lie within the {} of {}, and no check can be generated here: \
+                         this part of the condition is reached only after another part, or is tested again by a loop",
+                        shown, chars, bname
+                    ),
+                    "test the start and the length before this statement, or move the characters to an item of their own first".to_string(),
+                );
+            }
+        }
+        // What can be reached: from the least start to the greatest end,
+        // inside the item (a check, or the finding, answers for the rest).
+        let first = s_lo.clamp(1, size);
+        let last = if to_end {
+            size
+        } else {
+            s_hi.saturating_add(l_hi)
+                .saturating_sub(1)
+                .clamp(first, size)
+        };
+        let reach = (base_off + first as usize - 1, (last - first + 1) as usize);
+        // What is taken whatever the items hold: with the start known,
+        // as many characters as the length has at least.
+        let always = if s_lo == s_hi && s_lo >= 1 && s_lo <= size {
+            let n = if to_end {
+                size - s_lo + 1
+            } else {
+                l_lo.min(size - s_lo + 1)
+            };
+            (n >= 1).then(|| (base_off + s_lo as usize - 1, n as usize))
+        } else {
+            None
+        };
+        Some((reach.0, reach.1, always))
+    }
+
     fn read(&mut self, r: &Ref, st: &State, sid: usize, guardable: bool, how: Use) {
         self.subscripts(r, st, sid, guardable);
+        let reach = self.part_bounds(r, st, sid, guardable);
         let it = &self.p.items[r.item];
         // 5: read before any value.
         let key = esubs(r);
-        let has_value = if r.subs.is_empty() {
+        let has_value = if let (Some((off, len, _)), true) = (reach, r.subs.is_empty()) {
+            // Some characters of an item, how many not written out: all
+            // that the start and the length can reach.
+            st.assigned.all(off, len)
+        } else if r.subs.is_empty() {
             st.assigned.all(it.offset, it.total())
         } else if key.iter().all(|k| matches!(k, ESub::Lit(_))) {
             // One element, named by literals. Outside the table is NEO7's.
@@ -1792,6 +1977,18 @@ impl<'a> C<'a> {
     /// The effects of storing into an item.
     fn store(&mut self, r: &Ref, st: &mut State, sid: usize) {
         self.subscripts(r, st, sid, true);
+        if r.part.is_some() {
+            // Some characters of an item, how many not written out: what
+            // was known of the item is known no longer, and only the
+            // characters that are stored whatever the items hold count as
+            // set.
+            let reach = self.part_bounds(r, st, sid, true);
+            self.forget(r.item, st);
+            if let (Some((_, _, Some((off, len)))), true) = (reach, r.subs.is_empty()) {
+                st.assigned.set_range(off, len);
+            }
+            return;
+        }
         if r.subs.is_empty() {
             self.store_item(r.item, false, st);
             return;
@@ -2243,6 +2440,14 @@ impl<'a> C<'a> {
     }
 
     fn check_move_types(&mut self, src: &Operand, dst: &Ref) {
+        // The first 16 characters of FUNCTION CURRENT-DATE are digits: the
+        // date and the time. Only the sign of the last five is not.
+        if let (Operand::Ref(r), Some(cd)) = (src, self.p.current_date) {
+            let (it, base) = (&self.p.items[r.item], &self.p.items[cd]);
+            if self.p.view_base(r.item) == Some(cd) && it.offset + it.size <= base.offset + 16 {
+                return;
+            }
+        }
         let d = &self.p.items[dst.item];
         let dn = dst.text.clone();
         let src_kind: Option<(&Item, String)> = match src {
@@ -3275,7 +3480,10 @@ impl<'a> C<'a> {
                 if let Some(r) = into {
                     self.subscripts(r, &st, sid, true);
                 }
-                let whole_into = into.as_ref().filter(|r| r.subs.is_empty()).map(|r| r.item);
+                let whole_into = into
+                    .as_ref()
+                    .filter(|r| r.subs.is_empty() && r.part.is_none())
+                    .map(|r| r.item);
                 if let Some(si) = status {
                     st.reads.insert(si, (*file, whole_into));
                 }
@@ -3547,6 +3755,7 @@ impl<'a> C<'a> {
                             subs: Vec::new(),
                             line: s.line,
                             refmod: None,
+                            part: None,
                         };
                         self.read(&r, &st, sid, false, Use::Other);
                     }

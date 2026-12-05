@@ -214,6 +214,51 @@ pub struct Ref {
     /// characters of it: an alphanumeric item that redefines them (see
     /// `Program::view_base`).
     pub refmod: Option<(u32, Option<u32>)>,
+    /// Reference modification whose start or length is an item. `item`
+    /// is then a view of all the characters it can take: from the start,
+    /// if that is written out, or else from the first, to the last.
+    pub part: Option<Box<Part>>,
+}
+
+/// name(start:length) with an item for the start, for the length, or for
+/// both.
+#[derive(Clone, Debug)]
+pub struct Part {
+    pub start: Sub,
+    /// Left out: to the last character.
+    pub len: Option<Sub>,
+    /// The item named, whose characters these are.
+    pub base: ItemId,
+}
+
+impl Part {
+    /// As it is written: (start:length).
+    pub fn text(&self) -> String {
+        // The item with its qualifiers, as it has to be written.
+        let name = |v: &Ref| {
+            let mut s = v.text.clone();
+            for q in &v.quals {
+                s.push_str(" OF ");
+                s.push_str(q);
+            }
+            s
+        };
+        let one = |s: &Sub| match s {
+            Sub::Lit(v) => v.to_string(),
+            Sub::Var(v, 0) => name(v),
+            Sub::Var(v, off) => format!(
+                "{} {} {}",
+                name(v),
+                if *off < 0 { "-" } else { "+" },
+                off.abs()
+            ),
+        };
+        format!(
+            "({}:{})",
+            one(&self.start),
+            self.len.as_ref().map(one).unwrap_or_default()
+        )
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -545,6 +590,9 @@ pub struct Program {
     /// RETURN-CODE: a binary item of four digits that every program has
     /// and none describes. It is in no section, and is not written out.
     pub return_code: Option<ItemId>,
+    /// What FUNCTION CURRENT-DATE gives, where a program asks for it: 21
+    /// characters that a MOVE of the function is a MOVE of.
+    pub current_date: Option<ItemId>,
     /// PROCEDURE DIVISION USING: the items of the LINKAGE SECTION that
     /// stand for the arguments of the CALL, in order.
     pub using: Vec<ItemId>,
@@ -553,6 +601,8 @@ pub struct Program {
     pub comments: Vec<(Line, String)>,
     /// Lines with text after column 72 that is not a sequence number, and is not read.
     pub cut: Vec<Line>,
+    /// Those of them with a tab character in them.
+    pub tabbed: Vec<Line>,
     /// Where each line was written, when COPY brought copybooks in: the
     /// lines of a program are then numbered through the text put together.
     pub sources: crate::copy::Sources,
@@ -663,6 +713,12 @@ impl Program {
             }
         }
         out
+    }
+
+    /// True for what FUNCTION CURRENT-DATE gives, or some characters of it.
+    pub fn is_current_date(&self, id: ItemId) -> bool {
+        self.current_date.is_some()
+            && (Some(id) == self.current_date || self.view_base(id) == self.current_date)
     }
 
     /// For the view that reference modification makes of an item: the

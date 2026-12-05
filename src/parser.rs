@@ -120,6 +120,10 @@ pub fn parse(src: &str) -> Result<Program, Diag> {
     parse_in(src, &NoLibrary)
 }
 
+/// A syntax error this many lines or fewer after a line that was cut at
+/// column 72 is told of that line.
+const CUT_NEAR: u32 = 5;
+
 /// Read a source whose COPY statements name copybooks of a library.
 pub fn parse_in(src: &str, library: &dyn Library) -> Result<Program, Diag> {
     let lexed = expand(src, library)?;
@@ -141,10 +145,36 @@ pub fn parse_in(src: &str, library: &dyn Library) -> Result<Program, Diag> {
     };
     p.prog.comments = lexed.comments;
     p.prog.cut = lexed.cut;
+    p.prog.tabbed = lexed.tabbed;
     p.prog.sources = lexed.sources;
     match p.program() {
         Ok(()) => Ok(p.prog),
-        Err(d) => Err(p.prog.sources.place(d)),
+        Err(mut d) => {
+            // A line cut at column 72 shortly before: what could not be
+            // read here may be what was cut off there.
+            // The nearest such line before this one, or else this one.
+            let near = |c: &u32| *c <= d.line && d.line - *c <= CUT_NEAR;
+            let cuts = || p.prog.cut.iter().copied().filter(near);
+            let before = cuts().filter(|c| *c < d.line).max().or(cuts().max());
+            if let Some(c) = before {
+                let tab = if p.prog.tabbed.contains(&c) {
+                    ". That line has a tab character, and a tab goes on to the next multiple of 8 columns, as GnuCOBOL takes it"
+                } else {
+                    ""
+                };
+                let hint = format!(
+                    "line {} has text after column 72, which is not read: what is missing here may be there{}",
+                    p.prog.sources.show(c),
+                    tab
+                );
+                d.fix = if d.fix.is_empty() {
+                    hint
+                } else {
+                    format!("{}; {}", d.fix, hint)
+                };
+            }
+            Err(p.prog.sources.place(d))
+        }
     }
 }
 
@@ -1298,6 +1328,35 @@ impl P {
         cursor += 2;
         self.names.entry("RETURN-CODE".into()).or_default().push(rc);
         self.prog.return_code = Some(rc);
+        // What FUNCTION CURRENT-DATE gives, in a program that names it:
+        // 21 characters. It has no name a program could write.
+        if self.t.iter().any(|t| t.up == "CURRENT-DATE") {
+            let cd = self.prog.items.len();
+            self.prog.items.push(Item {
+                line: 0,
+                level: 77,
+                name: "FUNCTION CURRENT-DATE".into(),
+                parent: None,
+                children: Vec::new(),
+                pic: Some("X(21)".into()),
+                usage: Usage::Display,
+                usage_text: None,
+                occurs: None,
+                redefines: None,
+                discriminator: None,
+                value: None,
+                conds: Vec::new(),
+                untrusted: false,
+                range: None,
+                section: Section::Working,
+                kind: Kind::Alnum,
+                offset: cursor,
+                size: 21,
+                generated: true,
+            });
+            cursor += 21;
+            self.prog.current_date = Some(cd);
+        }
         self.prog.storage = cursor;
 
         for (f, name, line) in std::mem::take(&mut self.status_names) {
@@ -1345,6 +1404,7 @@ impl P {
                 subs: Vec::new(),
                 line,
                 refmod: None,
+                part: None,
             });
         }
         for (f, name, quals, line) in std::mem::take(&mut self.key_names) {
@@ -1390,6 +1450,7 @@ impl P {
                 subs: Vec::new(),
                 line,
                 refmod: None,
+                part: None,
             });
         }
         for (id, name, line) in std::mem::take(&mut self.disc_names) {
@@ -1528,7 +1589,10 @@ impl P {
     fn reference(&mut self) -> R<(Found, Ref)> {
         let t = self.word("a data name")?;
         if t.up == "FUNCTION" {
-            return Err(Diag::unsupported(t.line, "intrinsic functions"));
+            return Err(Diag::unsupported(
+                t.line,
+                "intrinsic functions (but for FUNCTION CURRENT-DATE as what a MOVE moves)",
+            ));
         }
         if matches!(t.up.as_str(), "LENGTH" | "ADDRESS") && self.is("OF") {
             return Err(Diag::unsupported(t.line, format!("{} OF", t.up)));
@@ -1619,6 +1683,7 @@ impl P {
             subs,
             line: t.line,
             refmod: None,
+            part: None,
         };
         if self.tok().kind == Tk::LParen && self.modifies() {
             if matches!(found, Found::Cond(_)) {
@@ -1648,54 +1713,85 @@ impl P {
         false
     }
 
+    /// The start or the length of a reference modification: a whole
+    /// number, or a whole-number item with a constant added or taken off.
+    fn position(&mut self, line: Line) -> R<Sub> {
+        const OTHER: &str = "reference modification with a start or a length that is neither a whole number nor an item (name(1:LEN), name(POS + 1:2))";
+        match self.tok().kind {
+            Tk::Num if !self.tok().text.contains('.') => {
+                let v = self.tok().text.parse::<u32>().map_err(|_| {
+                    Diag::syntax(line, "the number in a reference modification is too large")
+                })?;
+                self.i += 1;
+                Ok(Sub::Lit(v as i64))
+            }
+            Tk::Word if self.names.contains_key(&self.tok().up) => {
+                let (f, r) = self.reference()?;
+                let ok = matches!(f, Found::Item(_))
+                    && matches!(self.prog.items[r.item].kind, Kind::Num { scale: 0, .. })
+                    && r.subs.is_empty();
+                if !ok {
+                    return Err(Diag::syntax(
+                        line,
+                        format!(
+                            "{} in a reference modification must be a whole-number item that is not subscripted",
+                            r.text
+                        ),
+                    ));
+                }
+                let mut off = 0i64;
+                if self.is_op("+") || self.is_op("-") {
+                    let neg = self.is_op("-");
+                    self.i += 1;
+                    if self.tok().kind != Tk::Num || self.tok().text.contains('.') {
+                        return Err(Diag::unsupported(line, OTHER));
+                    }
+                    off = self.tok().text.parse::<u32>().map_err(|_| {
+                        Diag::syntax(line, "the number in a reference modification is too large")
+                    })? as i64;
+                    if neg {
+                        off = -off;
+                    }
+                    self.i += 1;
+                }
+                Ok(Sub::Var(Box::new(r), off))
+            }
+            _ => Err(Diag::unsupported(line, OTHER)),
+        }
+    }
+
     /// name(start:length): the reference comes to name a view of those
     /// characters, an alphanumeric item laid over them.
     fn reference_modification(&mut self, r: &mut Ref) -> R<()> {
+        const OTHER: &str = "reference modification with a start or a length that is neither a whole number nor an item (name(1:LEN), name(POS + 1:2))";
         let line = r.line;
         self.i += 1;
-        let number = |p: &mut P| -> R<u32> {
-            if p.tok().kind != Tk::Num || p.tok().text.contains('.') {
-                return Err(Diag::unsupported(
-                    line,
-                    "reference modification with a start or a length that is not a whole number written out (name(1:2))",
-                ));
-            }
-            let v = p.tok().text.parse::<u32>().map_err(|_| {
-                Diag::syntax(line, "the number in a reference modification is too large")
-            })?;
-            p.i += 1;
-            Ok(v)
-        };
-        let start = number(self)?;
+        let start = self.position(line)?;
         if self.tok().kind != Tk::Colon {
-            return Err(Diag::unsupported(
-                line,
-                "reference modification with a start or a length that is not a whole number written out (name(1:2))",
-            ));
+            return Err(Diag::unsupported(line, OTHER));
         }
         self.i += 1;
         let len = if self.tok().kind == Tk::RParen {
             None
         } else {
-            Some(number(self)?)
+            Some(self.position(line)?)
         };
         if self.tok().kind != Tk::RParen {
-            return Err(Diag::unsupported(
-                line,
-                "reference modification with a start or a length that is not a whole number written out (name(1:2))",
-            ));
+            return Err(Diag::unsupported(line, OTHER));
         }
         self.i += 1;
         let base = r.item;
         let it = &self.prog.items[base];
+        let part = Part { start, len, base };
         if Some(base) == self.prog.return_code
             || (it.usage != Usage::Display && it.kind != Kind::Group)
         {
             return Err(Diag::syntax(
                 line,
                 format!(
-                    "{} is not USAGE DISPLAY: it has no characters to take with ({}:...)",
-                    r.text, start
+                    "{} is not USAGE DISPLAY: it has no characters to take with {}",
+                    r.text,
+                    part.text()
                 ),
             ));
         }
@@ -1708,30 +1804,49 @@ impl P {
                 ),
             ));
         }
-        let size = it.size as u32;
-        let take = len.unwrap_or(size.saturating_sub(start.saturating_sub(1)));
-        if start == 0 || take == 0 || start - 1 + take > size {
-            return Err(Diag::syntax(
+        let size = it.size as i64;
+        let outside = |r: &Ref, part: &Part| {
+            Diag::syntax(
                 line,
                 format!(
-                    "{}({}:{}) is outside {}, which has {} character{}",
+                    "{}{} is outside {}, which has {} character{}",
                     r.text,
-                    start,
-                    len.map(|l| l.to_string()).unwrap_or_default(),
+                    part.text(),
                     r.text,
                     size,
                     if size == 1 { "" } else { "s" }
                 ),
-            ));
+            )
+        };
+        // What is written out as a number is decided here; an item is
+        // looked at where the statement is checked.
+        let (from, written) = match (&part.start, &part.len) {
+            (Sub::Lit(s), None) => (*s, Some(size - *s + 1)),
+            (Sub::Lit(s), Some(Sub::Lit(l))) => (*s, Some(*l)),
+            (Sub::Lit(s), Some(Sub::Var(..))) => (*s, None),
+            (Sub::Var(..), _) => (1, None),
+        };
+        let fits = match (&part.start, &part.len, written) {
+            (Sub::Lit(s), _, Some(take)) => *s >= 1 && take >= 1 && s - 1 + take <= size,
+            (Sub::Lit(s), _, None) => *s >= 1 && *s <= size,
+            (Sub::Var(..), Some(Sub::Lit(l)), _) => *l >= 1 && *l <= size,
+            (Sub::Var(..), _, _) => true,
+        };
+        if !fits {
+            return Err(outside(r, &part));
         }
-        let view = match self.views.get(&(base, start, take)) {
+        // The view: the characters themselves, or with an item in it
+        // all those it can take.
+        let take = written.unwrap_or(size - from + 1);
+        let (from, take) = (from as u32, take as u32);
+        let view = match self.views.get(&(base, from, take)) {
             Some(&v) => v,
             None => {
                 let it = &self.prog.items[base];
                 let v = Item {
                     line: it.line,
                     level: it.level,
-                    name: format!("{}({}:{})", it.name, start, take),
+                    name: format!("{}({}:{})", it.name, from, take),
                     parent: it.parent,
                     children: Vec::new(),
                     pic: Some(format!("X({})", take)),
@@ -1747,30 +1862,51 @@ impl P {
                     range: None,
                     section: it.section,
                     kind: Kind::Alnum,
-                    offset: it.offset + start as usize - 1,
+                    offset: it.offset + from as usize - 1,
                     size: take as usize,
                     generated: true,
                 };
                 let id = self.prog.items.len();
                 self.prog.items.push(v);
-                self.views.insert((base, start, take), id);
+                self.views.insert((base, from, take), id);
                 id
             }
         };
         r.item = view;
-        if r.quals.is_empty() && r.subs.is_empty() {
+        let plain = r.quals.is_empty() && r.subs.is_empty();
+        if plain {
             // The name and its characters are one text: what a message
             // says of it, and what is written out.
-            r.text = format!(
-                "{}({}:{})",
-                r.text,
-                start,
-                len.map(|l| l.to_string()).unwrap_or_default()
-            );
-        } else {
-            r.refmod = Some((start, len));
+            r.text = format!("{}{}", r.text, part.text());
+        }
+        if written.is_none() {
+            r.part = Some(Box::new(part));
+        } else if !plain {
+            let (Sub::Lit(s), l) = (&part.start, &part.len) else {
+                unreachable!("written out")
+            };
+            let l = l.as_ref().map(|l| match l {
+                Sub::Lit(l) => *l as u32,
+                Sub::Var(..) => unreachable!("written out"),
+            });
+            r.refmod = Some((*s as u32, l));
         }
         Ok(())
+    }
+
+    /// Reference modification by an item is read anywhere, and stored
+    /// into by MOVE alone.
+    fn whole(&self, r: &Ref, what: &str) -> R<()> {
+        match &r.part {
+            Some(_) => Err(Diag::unsupported(
+                r.line,
+                format!(
+                    "{} of {}, whose start or length is an item (MOVE stores into such characters)",
+                    what, r.text
+                ),
+            )),
+            None => Ok(()),
+        }
     }
 
     fn item_ref(&mut self) -> R<Ref> {
@@ -1821,7 +1957,11 @@ impl P {
                             | "QUOTE"
                             | "QUOTES"
                             | "ALL"
+                            // Read on, to be refused by its name.
+                            | "FUNCTION"
                     )
+                    || (matches!(self.tok().up.as_str(), "LENGTH" | "ADDRESS")
+                        && self.at(1).up == "OF")
             }
             _ => false,
         }
@@ -2611,6 +2751,30 @@ impl P {
         Ok(PerfCtl::Once)
     }
 
+    /// FUNCTION CURRENT-DATE, with or without (start:length), as the
+    /// item a MOVE takes its characters from.
+    fn current_date(&mut self) -> R<Operand> {
+        let line = self.line();
+        self.i += 2;
+        let item = self.prog.current_date.expect("made with the data");
+        let mut r = Ref {
+            item,
+            text: "FUNCTION CURRENT-DATE".into(),
+            quals: Vec::new(),
+            subs: Vec::new(),
+            line,
+            refmod: None,
+            part: None,
+        };
+        if self.tok().kind == Tk::LParen {
+            if !self.modifies() {
+                return self.syntax("FUNCTION CURRENT-DATE takes no argument");
+            }
+            self.reference_modification(&mut r)?;
+        }
+        Ok(Operand::Ref(r))
+    }
+
     fn is_return_code(&self, o: &Operand) -> bool {
         matches!(o, Operand::Ref(r) if Some(r.item) == self.prog.return_code)
     }
@@ -2716,7 +2880,11 @@ impl P {
                 if self.is_any(&["CORRESPONDING", "CORR"]) {
                     return self.unsupported("MOVE CORRESPONDING");
                 }
-                let src = self.operand()?;
+                let src = if self.is("FUNCTION") && self.at(1).up == "CURRENT-DATE" {
+                    self.current_date()?
+                } else {
+                    self.operand()?
+                };
                 self.expect("TO")?;
                 let mut dst = Vec::new();
                 loop {
@@ -2887,7 +3055,9 @@ impl P {
                 self.eat("NEXT");
                 self.eat("RECORD");
                 let into = if self.eat("INTO") {
-                    Some(self.item_ref()?)
+                    let r = self.item_ref()?;
+                    self.whole(&r, "READ ... INTO")?;
+                    Some(r)
                 } else {
                     None
                 };
@@ -2962,7 +3132,11 @@ impl P {
             "WRITE" | "REWRITE" => {
                 let rec = self.record_ref(&verb)?;
                 let from = if self.eat("FROM") {
-                    Some(self.operand()?)
+                    let o = self.operand()?;
+                    if let Operand::Ref(r) = &o {
+                        self.whole(r, &format!("{} ... FROM", verb))?;
+                    }
+                    Some(o)
                 } else {
                     None
                 };
@@ -3084,6 +3258,9 @@ impl P {
                         }
                         let at = self.line();
                         let o = self.operand()?;
+                        if let Operand::Ref(r) = &o {
+                            self.whole(r, "passing to a called program")?;
+                        }
                         if by == By::Reference && !matches!(o, Operand::Ref(_)) {
                             return Err(Diag::syntax(
                                 at,
@@ -3143,6 +3320,7 @@ impl P {
             }
             "ACCEPT" => {
                 let target = self.item_ref()?;
+                self.whole(&target, "ACCEPT")?;
                 let from = if self.eat("FROM") {
                     let word = self.tok().up.clone();
                     self.i += 1;
@@ -3191,6 +3369,9 @@ impl P {
                 let mut list = vec![self.item_ref()?];
                 while self.tok().kind == Tk::Word && self.names.contains_key(&self.tok().up) {
                     list.push(self.item_ref()?);
+                }
+                for r in &list {
+                    self.whole(r, "INITIALIZE")?;
                 }
                 if self.is_any(&[
                     "REPLACING",
@@ -3338,6 +3519,7 @@ impl P {
             }
             "VALIDATE" => {
                 let target = self.item_ref()?;
+                self.whole(&target, "VALIDATE")?;
                 let root = self.prog.root(target.item);
                 if !self.prog.items[root].untrusted {
                     return Err(Diag::syntax(

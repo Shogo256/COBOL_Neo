@@ -180,7 +180,10 @@ pub fn run_cobol_outside(
     std::fs::write(&in_path, &outside.input).expect("write the input");
     let in_file = std::fs::File::open(&in_path).expect("open the input");
     let mut run = Command::new(dir.join("prog"));
+    // The time zone is UTC, as the interpreter has it: FUNCTION
+    // CURRENT-DATE says how far the time is from Greenwich.
     run.current_dir(dir)
+        .env("TZ", "UTC")
         .stdin(in_file)
         .stdout(out_file)
         .stderr(std::process::Stdio::null());

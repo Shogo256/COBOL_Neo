@@ -41,6 +41,9 @@ pub struct Lexed {
     /// Lines with text after column 72 that does not look like a sequence
     /// number: it is not read, so the line was cut.
     pub cut: Vec<u32>,
+    /// Those of them that have a tab character, which is what took their
+    /// text so far to the right.
+    pub tabbed: Vec<u32>,
 }
 
 fn word_char(c: char) -> bool {
@@ -79,6 +82,7 @@ fn lex_cols(src: &str, limit: Option<usize>) -> Result<Lexed, Diag> {
     let mut toks: Vec<Token> = Vec::new();
     let mut comments = Vec::new();
     let mut cut = Vec::new();
+    let mut tabbed = Vec::new();
     let mut open: Option<OpenLit> = None;
     let mut expect_pic = false;
     let mut last_line = 0u32;
@@ -117,6 +121,9 @@ fn lex_cols(src: &str, limit: Option<usize>) -> Result<Lexed, Diag> {
                     || word.ends_with('.'))
             {
                 cut.push(ln);
+                if raw.contains('\t') {
+                    tabbed.push(ln);
+                }
             }
         }
         let end = chars.len().min(limit.unwrap_or(usize::MAX));
@@ -397,6 +404,7 @@ fn lex_cols(src: &str, limit: Option<usize>) -> Result<Lexed, Diag> {
         toks,
         comments,
         cut,
+        tabbed,
     })
 }
 
