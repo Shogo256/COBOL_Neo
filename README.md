@@ -14,10 +14,10 @@ the places where COBOL lets a mistake through without a word, and writes
 plain COBOL: the same names, laid out to be read, with nothing of COBOL
 Neo's needed to run it.
 
-This is version 1.0, the first release, with the first step towards 1.1:
-COPY is read. It covers a part of COBOL, named below, and that part is
-narrower than most COBOL in use: sections, COMP and BINARY items and CALL
-are not read yet. Anything outside it is refused with its line, never
+This is version 1.0, the first release, with the first steps towards 1.1:
+COPY and sections are read. It covers a part of COBOL, named below, and
+that part is narrower than most COBOL in use: COMP and BINARY items and
+CALL are not read yet. Anything outside it is refused with its line, never
 passed through unread.
 It has been verified with GnuCOBOL 3.2 only. **It has not been run against
 IBM Enterprise COBOL, nor against the Fujitsu or Hitachi compilers.**
@@ -243,7 +243,16 @@ since the statement on it was cut.
 - **Structure.** One program in a file. IDENTIFICATION DIVISION with
   PROGRAM-ID; ENVIRONMENT DIVISION with FILE-CONTROL; DATA DIVISION with
   FILE SECTION and WORKING-STORAGE SECTION; PROCEDURE DIVISION with
-  paragraphs.
+  paragraphs and sections.
+- **Sections.** `name SECTION.` in the PROCEDURE DIVISION, with
+  statements before its first paragraph or without. PERFORM of a section
+  runs it from its header to its last paragraph; THRU may name a section
+  at either end; GO TO a section goes to its header; control falls from
+  one section into the next as it does between paragraphs. Paragraphs
+  may stand before the first section. A paragraph name may be used in
+  more than one section: alone it means the paragraph of the section the
+  statement is in, and `name OF section` (or `IN`) any other. NEO2 does
+  not report the PERFORM of a section as it does a THRU.
 - **COPY.** `COPY name [OF library] [SUPPRESS] [REPLACING a BY b ...].`
   anywhere a word may stand, in any division. The copybook is read in the
   place of the statement, and what it holds is checked and translated as
@@ -297,8 +306,8 @@ Each of these is an error naming the line; nothing is skipped silently.
 - REPLACE; LEADING and TRAILING in COPY ... REPLACING; a PICTURE whose
   character-string is in another file than its word PIC; EXEC SQL, EXEC
   CICS; CALL and parameters (LINKAGE SECTION, PROCEDURE DIVISION USING);
-  nested or several programs; sections and DECLARATIVES in the PROCEDURE
-  DIVISION.
+  nested or several programs; DECLARATIVES, and sections with a segment
+  number (`SECTION 50.`); EXIT SECTION and EXIT PARAGRAPH.
 - USAGE COMP, BINARY, COMP-1, COMP-2, COMP-5, INDEX, POINTER; edited
   pictures and PIC A; SIGN, JUSTIFIED, BLANK WHEN ZERO, SYNCHRONIZED;
   level 66; OCCURS DEPENDING ON and INDEXED BY; more than 18 digits;
@@ -376,7 +385,10 @@ takes it for part of the comment.
 - Fixed format, statements one to a line, nesting shown by indentation,
   every IF, EVALUATE and conditional statement closed by its END-.
 - The original names, level numbers and comments. Sentences end where
-  they ended.
+  they ended. A paragraph name that more than one section has is written
+  with its section (`PERFORM STEP OF WORK`), wherever it is named; and a
+  THRU that names a section is written THRU the last paragraph of that
+  section, which is the same.
 - No CALL, no COPY, no library: the text of a copybook is written out
   where its COPY stood, with what REPLACING changed; `VALIDATE` becomes IF ... IS NOT NUMERIC
   and range tests on an item named `NEO-VALID-FLAG`, added to
@@ -456,7 +468,7 @@ expansion to ICSF and PKCS #11 are planned for 1.1.
 ## Verification
 
 Measured on 2026-12-05, Linux x86-64, rustc 1.99.1, `cobc (GnuCOBOL) 3.2.0`
-with `-std=default`, cyclonedx-cli 0.30.0. `cargo test` runs 175 tests; all
+with `-std=default`, cyclonedx-cli 0.30.0. `cargo test` runs 185 tests; all
 pass.
 
 | Suite | Tests | What it shows |
@@ -464,10 +476,11 @@ pass.
 | `src` (unit) | 21 | decimal arithmetic against i128, rounding modes, the lexer, the numbering of lines through copybooks, the reserved words, the table of ICSF entry points |
 | `tests/checks.rs` | 86 | each of the eight checks finds what it should and is quiet on sound code; the three levels; 35 unsupported constructs refused with their line |
 | `tests/copy.rs` | 13 | COPY and REPLACING: six programs with copybooks run three ways that agree (the translation in the reference interpreter and under GnuCOBOL, and the source as it stands under GnuCOBOL, which carries out the COPY itself); 12 REPLACING phrases against the text written out; findings, refusals, the source map and messages name the copybook and its line; 12 COPY statements that cannot be carried out, refused |
-| `tests/differential.rs` | 16 | 15 written programs and the README example: the reference interpreter and the generated COBOL under GnuCOBOL display the same, leave the same files, exit the same |
+| `tests/differential.rs` | 17 | 16 written programs and the README example: the reference interpreter and the generated COBOL under GnuCOBOL display the same, leave the same files, exit the same |
 | `tests/generated.rs` | 6 | 104 generated programs, 3,600 arithmetic statements, compared the same way |
 | `tests/gnucobol_differences.rs` | 7 | the six differences listed below, as they stand, and that the first and the sixth (in a comparison, and in a range of EVALUATE, of a level-88 name, of VALIDATE) do not reach a translated program |
-| `tests/stress.rs` | 7 | fuzzing, soundness against a monitored run (arithmetic and tables, files, VALIDATE and discriminators), programs cut into copybooks, scale, and a run that goes ever deeper, at the weak strength (see below) |
+| `tests/sections.rs` | 8 | sections: four programs run three ways that agree (as for COPY); names that two sections have, and the nine ways a name cannot be told apart, refused; what is written; NEO2 on a section and on a THRU; the checks following a performed section |
+| `tests/stress.rs` | 8 | fuzzing, soundness against a monitored run (arithmetic and tables, files, VALIDATE and discriminators), programs cut into copybooks, programs put into sections, scale, and a run that goes ever deeper, at the weak strength (see below) |
 | `tests/systems.rs` | 3 | three whole programs written in COBOL Neo (see below) |
 | `tests/legacy.rs` | 3 | three older-style programs that trip the checks: translated at `warn`, refused at `strict`, and under GnuCOBOL the translation does what the original does |
 | `tests/cli.rs` | 13 | the commands, exit statuses, the source map line by line, the CBOM and its validation against the CycloneDX 1.6 schema, the note and the option for rounding under GnuCOBOL, the first example above; copybooks found beside the source, with `-I` and in a library, a copybook not found stopping every command, and the CBOM reading copybooks |
@@ -507,6 +520,8 @@ default; `medium`; `strong`). All three were run on 2026-12-05 and pass.
 | Generated programs with an UNTRUSTED record, VALIDATE and a discriminated REDEFINES, run with the monitor | 75 | 1,000 | 10,000 |
 | Of those, also compiled and run by GnuCOBOL | 6 | 40 | 200 |
 | Programs cut into copybooks at random, compared with themselves whole | 150 | 2,000 | 20,000 |
+| Programs put into sections at random, compared with themselves without | 150 | 2,000 | 20,000 |
+| Of those, also compiled and run by GnuCOBOL | 12 | 80 | 400 |
 | Lines of the long program | 3,138 | 31,327 | 153,462 |
 | Depth of nesting tried | 40 | 150 | 2,000 (refused at 200) |
 | Elements of the large tables | 10,000 | 250,000 | 1,000,000 |
@@ -515,7 +530,7 @@ default; `medium`; `strong`). All three were run on 2026-12-05 and pass.
   a line; none makes COBOL Neo panic, and no translation makes the
   reference interpreter panic. The damage includes COPY statements,
   with and without REPLACING, of copybooks that are sound, damaged,
-  missing, or copy themselves. At strong: 43,415 translated, 356,585
+  missing, or copy themselves. At strong: 44,226 translated, 355,774
   refused, 0 panics.
 - **Soundness.** The reference interpreter records what a run does:
   stores that drop digits, reads of storage never set, FILE STATUS left
@@ -565,12 +580,25 @@ default; `medium`; `strong`). All three were run on 2026-12-05 and pass.
   and the same run with the same events seen at the same lines; or be
   refused for the same reason at the same line. (The message of a
   generated subscript check names its line, and so differs: `44` whole,
-  `8 of CUT3` cut.) At strong, 20,000 programs were cut into 78,069
-  copybooks, 28,492 of them copied with REPLACING and 16,064 from inside
-  a copybook; 19,778 were translated alike, with 365,408 findings, and
-  222 refused alike. This shows that COPY changes nothing where the text
+  `8 of CUT3` cut.) At strong, 20,000 programs were cut into 77,960
+  copybooks, 28,501 of them copied with REPLACING and 15,972 from inside
+  a copybook; 19,765 were translated alike, with 364,302 findings, and
+  235 refused alike. This shows that COPY changes nothing where the text
   is the same. It says nothing of text that REPLACING makes differ in
   more than one word, which the 12 phrases of `tests/copy.rs` cover.
+- **Sections.** Section headers are put before paragraphs of a program
+  at random (a header has no statements, so nothing changes), and where
+  a section came to hold one paragraph, PERFORM and GO TO of that
+  paragraph are turned to name the section, which is the same. With
+  sections and without, a program must have the same findings at the
+  same lines and the same run with the same events; some are compiled
+  by GnuCOBOL as well, which must take the sections the same way. At
+  strong, 20,000 programs were put into 38,108 sections and 14,895
+  PERFORM and GO TO statements turned; 19,330 came out alike, with
+  358,637 findings, 208 were refused alike, and 400 agreed with
+  GnuCOBOL. This found one thing: a loop that performs a section did not
+  see through the empty header to what the paragraph stores, and
+  reported a read of a table the loop had filled.
 - **Scale.** The long program is checked and translated in about 10
   seconds at strong (153,462 lines), and run in about 1.
 
@@ -711,8 +739,9 @@ items carries a sign of F from an unsigned source into a signed receiver.
   theorem about all programs (that the analysis is sound), which needs
   the semantics written out in it first; that is not started, and is not
   planned before the language stops moving.
-- **1.1.** First, what real programs cannot do without: COPY (done, see
-  above), then sections in the PROCEDURE DIVISION, USAGE COMP and BINARY,
+- **1.1.** First, what real programs cannot do without: COPY and
+  sections in the PROCEDURE DIVISION (both done, see above), then USAGE
+  COMP and BINARY,
   CALL and the LINKAGE SECTION. Then: procedures with typed arguments and local variables;
   typed module imports in place of COPY; free-format source; a date type;
   a CRYPTO statement switched by policy, with a key-handle type, expanding

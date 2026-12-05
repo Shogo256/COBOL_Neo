@@ -1390,7 +1390,7 @@ fn unsupported_program_structure() {
     let cases: [(String, &str); 6] = [
         (base.replace("       WORKING-STORAGE SECTION.", "       LINKAGE SECTION.\n       01  L PIC X.\n       WORKING-STORAGE SECTION."), "LINKAGE"),
         (base.replace("PROCEDURE DIVISION.", "PROCEDURE DIVISION USING A."), "USING"),
-        (base.replace("       MAIN-PARA.", "       MAIN SECTION.\n       MAIN-PARA."), "sections"),
+        (base.replace("       MAIN-PARA.", "       MAIN SECTION 10.\n       MAIN-PARA."), "segment number"),
         (base.replace("       MAIN-PARA.", "       DECLARATIVES.\n       MAIN-PARA."), "DECLARATIVES"),
         (format!("{}       IDENTIFICATION DIVISION.\n       PROGRAM-ID. U.\n       PROCEDURE DIVISION.\n           STOP RUN.\n", base), "more than one program"),
         (

@@ -322,3 +322,10 @@ fn the_example_in_the_readme() {
         "0001 005020.00\n0005 000750.00\nTOTAL 00005770.00 REJECTED 0003\n"
     );
 }
+
+#[test]
+fn sections() {
+    let t = text(&run("sections.cbl", &[]));
+    assert!(t.starts_with("MAIN\nWORK A 0011\n"), "{}", t);
+    assert!(t.ends_with("WORK B 0243\nN 0243\n"), "{}", t);
+}

@@ -2333,3 +2333,252 @@ fn a_paragraph_that_performs_itself_from_deep_inside_is_stopped() {
     );
     assert_eq!(run.code, 1);
 }
+
+// ---- sections: a program put into sections is the same program ----
+
+/// The name of the paragraph a line is the header of.
+fn paragraph_header(l: &str) -> Option<&str> {
+    let name = l.strip_prefix("       ")?.strip_suffix('.')?;
+    let ok = !name.is_empty()
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        && name.chars().any(|c| c.is_ascii_alphabetic());
+    ok.then_some(name)
+}
+
+struct Sectioned {
+    lines: Vec<CutLine>,
+    sections: u64,
+    /// PERFORM and GO TO that were turned to name a section.
+    turned: u64,
+}
+
+/// Section headers put before paragraphs of a program at random. A header
+/// has no statements, so nothing changes; and where a section came to
+/// hold one paragraph only, PERFORM and GO TO of that paragraph may name
+/// the section instead, which is the same.
+fn into_sections(src: &str, r: &mut Rng) -> Option<Sectioned> {
+    let lines: Vec<&str> = src.lines().collect();
+    let start = lines
+        .iter()
+        .position(|l| l.contains("PROCEDURE DIVISION"))?;
+    if lines[start..].iter().any(|l| l.contains(" SECTION")) {
+        return None;
+    }
+    let headers: Vec<usize> = (start + 1..lines.len())
+        .filter(|&i| paragraph_header(lines[i]).is_some())
+        .collect();
+    if headers.is_empty() {
+        return None;
+    }
+    // Which paragraphs get a section header before them.
+    let chosen: Vec<bool> = headers.iter().map(|_| r.chance(60)).collect();
+    // The paragraphs that are alone in their section, and its name.
+    let mut alone: Vec<(String, String)> = Vec::new();
+    for (k, &h) in headers.iter().enumerate() {
+        if chosen[k] && (k + 1 == headers.len() || chosen[k + 1]) {
+            let name = paragraph_header(lines[h]).unwrap().to_string();
+            alone.push((name, format!("SEC-{}", k + 1)));
+        }
+    }
+    let mut out = Sectioned {
+        lines: Vec::new(),
+        sections: 0,
+        turned: 0,
+    };
+    for (i, l) in lines.iter().enumerate() {
+        if let Some(k) = headers.iter().position(|&h| h == i) {
+            if chosen[k] {
+                out.lines
+                    .push((0, format!("       SEC-{} SECTION.", k + 1)));
+                out.sections += 1;
+            }
+        }
+        let mut l = l.to_string();
+        if i > start && !l.contains('"') && l.chars().nth(6) == Some(' ') {
+            for (para, section) in &alone {
+                for verb in ["PERFORM ", "GO TO "] {
+                    let from = format!("{}{}", verb, para);
+                    let Some(at) = l.find(&from) else { continue };
+                    let rest = &l[at + from.len()..];
+                    let whole_word =
+                        !rest.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '-');
+                    let turned = format!("{}{}{}", &l[..at], verb, section);
+                    if whole_word
+                        && !rest.trim_start().starts_with("THRU")
+                        && turned.len() + rest.len() <= 72
+                        && r.chance(60)
+                    {
+                        l = format!("{}{}", turned, rest);
+                        out.turned += 1;
+                    }
+                }
+            }
+        }
+        out.lines.push((i as u32 + 1, l));
+    }
+    Some(out)
+}
+
+#[test]
+fn a_program_put_into_sections_is_the_same_program() {
+    let s = strength();
+    let dir = common::workdir("stress-sections");
+    let (plain_dir, sect_dir) = (dir.join("plain"), dir.join("sections"));
+    let corpus = corpus();
+    let (mut done, mut refused, mut sections, mut turned, mut findings, mut compiled) =
+        (0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
+    let start = Instant::now();
+    let only: Option<u64> = std::env::var("COBNEO_STRESS_SEED")
+        .ok()
+        .and_then(|v| v.parse().ok());
+    for k in 0..s.programs {
+        let seed = 18_000_000 + k;
+        if only.is_some_and(|o| o != seed) {
+            continue;
+        }
+        let mut r = Rng::new(seed);
+        let src = match k % 4 {
+            0 => program(seed),
+            1 => file_program(seed),
+            2 => guarded_program(seed),
+            _ => r.pick(&corpus).clone(),
+        };
+        let Some(sect) = into_sections(&src, &mut r) else {
+            continue;
+        };
+        let text = text_of(&sect.lines);
+        let fail = |what: String| -> ! {
+            panic!("seed {}: {}\n---- in sections ----\n{}", seed, what, text)
+        };
+        sections += sect.sections;
+        turned += sect.turned;
+        let uncut = |line: u32| -> u32 {
+            if line == 0 {
+                0
+            } else {
+                sect.lines[line as usize - 1].0
+            }
+        };
+        // A message names paragraphs, and a section is another name.
+        let told = |d: &Diag, line: u32| (line, d.code, d.sev);
+        let plain = cobol_neo::build(&src, "stressed.cbl", Level::Warn);
+        let in_sections = cobol_neo::build(&text, "stressed.cbl", Level::Warn);
+        let (plain, in_sections) = match (plain, in_sections) {
+            (Ok(a), Ok(b)) => (a, b),
+            (Err(a), Err(b)) => {
+                let mut x: Vec<_> = a.iter().map(|d| told(d, d.line)).collect();
+                let mut y: Vec<_> = b.iter().map(|d| told(d, uncut(d.line))).collect();
+                x.sort();
+                y.sort();
+                if x != y {
+                    fail(format!(
+                        "refused differently:\nplain {:#?}\nin sections {:#?}",
+                        a, b
+                    ));
+                }
+                refused += 1;
+                continue;
+            }
+            (Ok(_), Err(b)) => fail(format!("translated plain, refused in sections: {:#?}", b)),
+            (Err(a), Ok(_)) => fail(format!("refused plain, translated in sections: {:#?}", a)),
+        };
+        done += 1;
+        let mut x: Vec<_> = plain.diags.iter().map(|d| told(d, d.line)).collect();
+        let mut y: Vec<_> = in_sections
+            .diags
+            .iter()
+            .map(|d| told(d, uncut(d.line)))
+            .collect();
+        x.sort();
+        y.sort();
+        if x != y {
+            fail(format!(
+                "the findings differ:\nplain {:#?}\nin sections {:#?}",
+                plain.diags, in_sections.diags
+            ));
+        }
+        findings += x.len() as u64;
+        // Every header is written. (The number of lines may differ by
+        // more: a message that names line 100 for line 99 can need one
+        // line more.)
+        let headers = in_sections
+            .output
+            .cobol
+            .lines()
+            .filter(|l| l.starts_with("       SEC-") && l.ends_with(" SECTION."))
+            .count() as u64;
+        if headers != sect.sections {
+            fail(format!(
+                "{} section headers were written for {}",
+                headers, sect.sections
+            ));
+        }
+        for d in [&plain_dir, &sect_dir] {
+            let _ = std::fs::remove_dir_all(d);
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let ra = cobol_neo::interp::run_limited(&plain.lowered, &plain_dir, 200_000);
+        let rb = cobol_neo::interp::run_limited(&in_sections.lowered, &sect_dir, 200_000);
+        let shown = |out: &[u8]| without_line_names(&String::from_utf8_lossy(out));
+        if (shown(&ra.stdout), ra.code, ra.error.is_some())
+            != (shown(&rb.stdout), rb.code, rb.error.is_some())
+        {
+            fail(format!(
+                "the runs differ: plain ended with {} ({:?}), in sections with {} ({:?})",
+                ra.code, ra.error, rb.code, rb.error
+            ));
+        }
+        let lines = |t: &[u32]| -> Vec<u32> { t.iter().map(|&l| uncut(l)).collect() };
+        let (ta, tb) = (&ra.trace, &rb.trace);
+        if ta.truncations != lines(&tb.truncations)
+            || ta.uninitialised != lines(&tb.uninitialised)
+            || ta.unchecked_status != lines(&tb.unchecked_status)
+            || ta.unvalidated != lines(&tb.unvalidated)
+            || ta.undiscriminated != lines(&tb.undiscriminated)
+        {
+            fail(format!(
+                "the runs were seen to do different things:\nplain {:#?}\nin sections {:#?}",
+                ta, tb
+            ));
+        }
+        // GnuCOBOL takes the sections the same way. Only programs that
+        // need no input and end by themselves are given to it.
+        if (compiled < s.compiled || only.is_some())
+            && k % 4 == 0
+            && sect.turned > 0
+            && rb.error.is_none()
+        {
+            let wd = common::workdir(&format!("stress-sections-{}", k));
+            let reference = common::Ran {
+                stdout: rb.stdout.clone(),
+                code: rb.code,
+                files: Default::default(),
+            };
+            let gnu = common::run_cobol(&in_sections.output.cobol, &wd, &[]);
+            if reference != gnu {
+                common::assert_same(&format!("seed {}", seed), &reference, &gnu);
+            }
+            compiled += 1;
+        }
+    }
+    println!(
+        "stress ({}): {} programs put into {} sections, {} PERFORM and GO TO turned to name a section, in {:.1} s: \
+         {} had the same {} findings and the same run as without sections, {} were refused alike; {} also agreed with GnuCOBOL",
+        s.name,
+        s.programs,
+        sections,
+        turned,
+        start.elapsed().as_secs_f64(),
+        done,
+        findings,
+        refused,
+        compiled
+    );
+    if only.is_some() {
+        return;
+    }
+    assert!(
+        done > 0 && turned > 0 && compiled > 0,
+        "the sections should be reached, performed and compiled"
+    );
+}

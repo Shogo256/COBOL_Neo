@@ -82,6 +82,8 @@ struct P {
     abbrev: Vec<Option<(Expr, RelOp)>>,
     /// How deep the statement, expression or condition being read lies.
     nest: usize,
+    /// The section whose statements are being read.
+    cur_section: Option<usize>,
 }
 
 /// Statements inside statements, and parentheses inside parentheses, are
@@ -107,6 +109,7 @@ pub fn parse_in(src: &str, library: &dyn Library) -> Result<Program, Diag> {
         disc_names: Vec::new(),
         abbrev: Vec::new(),
         nest: 0,
+        cur_section: None,
     };
     p.prog.comments = lexed.comments;
     p.prog.cut = lexed.cut;
@@ -1768,10 +1771,12 @@ impl P {
         if self.is("DECLARATIVES") {
             return self.unsupported("DECLARATIVES");
         }
-        // Paragraph names first: PERFORM and GO TO may name a later one.
+        // Paragraph and section names first: PERFORM and GO TO may name a
+        // later one.
         let mut k = self.i;
         let mut after_dot = true;
-        let mut names: Vec<(String, Line)> = Vec::new();
+        // The name, its line, and whether it is a section.
+        let mut names: Vec<(String, Line, bool)> = Vec::new();
         while self.t[k].kind != Tk::Eof {
             let t = &self.t[k];
             if after_dot && t.kind == Tk::Word && t.up == "END" && self.t[k + 1].up == "PROGRAM" {
@@ -1789,9 +1794,23 @@ impl P {
             let terminator = t.up.starts_with("END-") && is_reserved(&t.up);
             if after_dot && t.kind == Tk::Word && !is_statement_word(&t.up) && !terminator {
                 let next = &self.t[k + 1];
-                if next.kind == Tk::Dot {
+                let section = next.kind == Tk::Word && next.up == "SECTION";
+                if section && self.t[k + 2].kind == Tk::Num {
+                    return Err(Diag::unsupported(
+                        t.line,
+                        "a section with a segment number (SECTION nn)",
+                    ));
+                }
+                if next.kind == Tk::Dot || (section && self.t[k + 2].kind == Tk::Dot) {
+                    let what = if section { "section" } else { "paragraph" };
                     if is_reserved(&t.up) {
-                        return Err(Diag::syntax(t.line, format!("{} is not a statement, and as a reserved word cannot name a paragraph", t.text)));
+                        return Err(Diag::syntax(
+                            t.line,
+                            format!(
+                                "{} is not a statement, and as a reserved word cannot name a {}",
+                                t.text, what
+                            ),
+                        ));
                     }
                     // One name for a paragraph and for data is not COBOL,
                     // and which is meant would depend on where it stands.
@@ -1801,57 +1820,90 @@ impl P {
                     {
                         return Err(Diag::syntax(
                             t.line,
-                            format!("{} names a paragraph here and data or a file above; a name can be only one", t.text),
+                            format!(
+                                "{} names a {} here and data or a file above; a name can be only one",
+                                t.text, what
+                            ),
                         ));
                     }
-                    names.push((t.text.clone(), t.line));
-                } else if next.kind == Tk::Word && next.up == "SECTION" {
-                    return Err(Diag::unsupported(
-                        t.line,
-                        "sections in the PROCEDURE DIVISION",
-                    ));
+                    names.push((t.text.clone(), t.line, section));
                 }
             }
             after_dot = t.kind == Tk::Dot;
             k += 1;
         }
-        let first_named = self.tok().kind == Tk::Word
-            && self.at(1).kind == Tk::Dot
-            && !is_statement_word(&self.tok().up);
+        let first_named = self.header().is_some();
         if !first_named {
             self.prog.paras.push(Para {
                 line: self.line(),
                 name: String::new(),
                 stmts: Vec::new(),
+                section_end: None,
+                in_section: None,
             });
         }
-        for (n, l) in &names {
-            if self.prog.para_index(n).is_some() {
-                return Err(Diag::syntax(
-                    *l,
-                    format!("paragraph {} is defined twice", n),
-                ));
+        let mut section: Option<usize> = None;
+        for (n, l, is_section) in &names {
+            let at = self.prog.paras.len();
+            for other in &self.prog.paras {
+                if !other.name.eq_ignore_ascii_case(n) {
+                    continue;
+                }
+                let msg = if *is_section && other.section_end.is_some() {
+                    format!("section {} is defined twice", n)
+                } else if *is_section || other.section_end.is_some() {
+                    format!(
+                        "{} names a section and a paragraph; a name can be only one",
+                        n
+                    )
+                } else if other.in_section == section {
+                    format!("paragraph {} is defined twice", n)
+                } else if other.in_section.is_none() || section.is_none() {
+                    format!(
+                        "paragraph {} is defined twice, once outside every section: it could not be told from the other",
+                        n
+                    )
+                } else {
+                    continue;
+                };
+                return Err(Diag::syntax(*l, msg));
+            }
+            if *is_section {
+                section = Some(at);
             }
             self.prog.paras.push(Para {
                 line: *l,
                 name: n.clone(),
                 stmts: Vec::new(),
+                section_end: if *is_section { Some(at) } else { None },
+                in_section: if *is_section { None } else { section },
             });
+            if let (false, Some(s)) = (*is_section, section) {
+                self.prog.paras[s].section_end = Some(at);
+            }
         }
         let mut cur = 0usize;
+        // The headers are met in the order they were found in.
+        let mut next = self.prog.paras.len() - names.len();
         loop {
             if self.tok().kind == Tk::Eof || (self.is("END") && self.is_at(1, "PROGRAM")) {
                 return Ok(());
             }
-            if self.tok().kind == Tk::Word
-                && self.at(1).kind == Tk::Dot
-                && !is_statement_word(&self.tok().up)
-            {
-                cur = match self.prog.para_index(&self.tok().text) {
-                    Some(c) => c,
-                    None => return self.syntax(format!("{} is not a statement", self.shown())),
+            if let Some(len) = self.header() {
+                if next >= self.prog.paras.len()
+                    || !self.prog.paras[next]
+                        .name
+                        .eq_ignore_ascii_case(&self.tok().text)
+                {
+                    return self.syntax(format!("{} is not a statement", self.shown()));
+                }
+                cur = next;
+                next += 1;
+                self.cur_section = match self.prog.paras[cur].section_end {
+                    Some(_) => Some(cur),
+                    None => self.prog.paras[cur].in_section,
                 };
-                self.i += 2;
+                self.i += len;
                 continue;
             }
             if self.tok().kind == Tk::Dot {
@@ -1871,6 +1923,21 @@ impl P {
         }
     }
 
+    /// At the name of a paragraph (`name.`) or of a section (`name
+    /// SECTION.`): how many tokens the header is.
+    fn header(&self) -> Option<usize> {
+        if self.tok().kind != Tk::Word || is_statement_word(&self.tok().up) {
+            return None;
+        }
+        if self.at(1).kind == Tk::Dot {
+            Some(2)
+        } else if self.is_at(1, "SECTION") && self.at(2).kind == Tk::Dot {
+            Some(3)
+        } else {
+            None
+        }
+    }
+
     fn block(&mut self) -> R<Vec<Stmt>> {
         let mut out = Vec::new();
         while self.tok().kind == Tk::Word && is_verb(&self.tok().up) {
@@ -1883,15 +1950,66 @@ impl P {
         Ok(out)
     }
 
+    /// A paragraph or a section named in a statement. A paragraph name
+    /// that several sections have means the one of the section the
+    /// statement is in, unless OF or IN says which.
     fn para(&mut self) -> R<usize> {
         let t = self.word("a paragraph name")?;
-        match self.prog.para_index(&t.text) {
-            Some(p) => Ok(p),
-            None => Err(Diag::syntax(
+        let named: Vec<usize> = (0..self.prog.paras.len())
+            .filter(|&q| {
+                let n = &self.prog.paras[q].name;
+                !n.is_empty() && n.eq_ignore_ascii_case(&t.text)
+            })
+            .collect();
+        if named.is_empty() {
+            return Err(Diag::syntax(
                 t.line,
                 format!("{} is not a paragraph", t.text),
+            ));
+        }
+        if self.is_any(&["OF", "IN"]) {
+            self.i += 1;
+            let s = self.word("a section name")?;
+            let section = (0..self.prog.paras.len()).find(|&q| {
+                self.prog.paras[q].section_end.is_some()
+                    && self.prog.paras[q].name.eq_ignore_ascii_case(&s.text)
+            });
+            let Some(section) = section else {
+                return Err(Diag::syntax(s.line, format!("{} is not a section", s.text)));
+            };
+            return match named
+                .iter()
+                .find(|&&q| self.prog.paras[q].in_section == Some(section))
+            {
+                Some(&q) => Ok(q),
+                None => Err(Diag::syntax(
+                    t.line,
+                    format!("section {} has no paragraph {}", s.text, t.text),
+                )),
+            };
+        }
+        if let [one] = named[..] {
+            return Ok(one);
+        }
+        match named
+            .iter()
+            .find(|&&q| self.prog.paras[q].in_section == self.cur_section)
+        {
+            Some(&q) => Ok(q),
+            None => Err(Diag::syntax(
+                t.line,
+                format!(
+                    "{} is a paragraph of more than one section, and none of them is this one: write {} OF and the section",
+                    t.text, t.text
+                ),
             )),
         }
+    }
+
+    /// The last paragraph a PERFORM runs when it ends at this name: for a
+    /// section, the last of the section.
+    fn end_of(&self, q: usize) -> usize {
+        self.prog.paras[q].section_end.unwrap_or(q)
     }
 
     fn file(&mut self) -> R<usize> {
@@ -2160,19 +2278,19 @@ impl P {
                     && !(self.is_at(1, "TIMES") && self.names.contains_key(&self.tok().up));
                 if named {
                     let p = self.para()?;
-                    let thru = if self.eat_any(&["THRU", "THROUGH"]) {
-                        Some(self.para()?)
-                    } else {
-                        None
-                    };
-                    if let Some(q) = thru {
+                    let last = if self.eat_any(&["THRU", "THROUGH"]) {
+                        let q = self.para()?;
                         if q < p {
                             return Err(Diag::syntax(
                                 line,
                                 "PERFORM THRU: the second paragraph comes before the first",
                             ));
                         }
-                    }
+                        self.end_of(q)
+                    } else {
+                        self.end_of(p)
+                    };
+                    let thru = if last == p { None } else { Some(last) };
                     S::PerformPara(p, thru, self.perf_ctl()?)
                 } else {
                     let ctl = self.perf_ctl()?;

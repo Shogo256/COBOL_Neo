@@ -360,7 +360,11 @@ pub fn emit(p: &Program, source_name: &str) -> Output {
     for para in &p.paras {
         if !para.name.is_empty() {
             e.comments(para.line);
-            e.put(AREA_A, vec![format!("{}.", para.name)], para.line, "source");
+            let header = match para.section_end {
+                Some(_) => vec![para.name.clone(), "SECTION.".to_string()],
+                None => vec![format!("{}.", para.name)],
+            };
+            e.put(AREA_A, header, para.line, "source");
         }
         if !para.stmts.is_empty() {
             e.block(&para.stmts, AREA_B);
@@ -737,11 +741,7 @@ impl<'a> E<'a> {
             }
             S::PerformPara(a, z, ctl) => {
                 t.push("PERFORM".into());
-                t.push(self.p.paras[*a].name.clone());
-                if let Some(z) = z {
-                    t.push("THRU".into());
-                    t.push(self.p.paras[*z].name.clone());
-                }
+                t.extend(self.p.perform_words(*a, *z));
                 Self::ctl(ctl, &mut t);
                 self.put(col, glue(t), line, kind);
             }
@@ -752,17 +752,16 @@ impl<'a> E<'a> {
                 self.block(body, col + 4);
                 self.put(col, vec!["END-PERFORM".into()], line, kind);
             }
-            S::GoTo(p) => self.put(
-                col,
-                vec!["GO".into(), "TO".into(), self.p.paras[*p].name.clone()],
-                line,
-                kind,
-            ),
+            S::GoTo(p) => {
+                t.extend(words("GO TO"));
+                t.extend(self.p.para_words(*p));
+                self.put(col, t, line, kind);
+            }
             S::Alter(a, b) => {
                 t.push("ALTER".into());
-                t.push(self.p.paras[*a].name.clone());
+                t.extend(self.p.para_words(*a));
                 t.extend(words("TO PROCEED TO"));
-                t.push(self.p.paras[*b].name.clone());
+                t.extend(self.p.para_words(*b));
                 self.put(col, t, line, kind);
             }
             S::Open(list) => {

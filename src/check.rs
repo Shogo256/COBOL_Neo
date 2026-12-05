@@ -586,7 +586,7 @@ impl<'a> C<'a> {
                     }
                 }
                 if back {
-                    let (from, to) = (p.paras[q].name.clone(), p.paras[a].name.clone());
+                    let (from, to) = (p.para_words(q).join(" "), p.para_words(a).join(" "));
                     let from = if from.is_empty() {
                         "the first statements of the program".to_string()
                     } else {
@@ -636,7 +636,7 @@ impl<'a> C<'a> {
             }
             match &s.kind {
                 S::GoTo(t) => {
-                    let n = self.p.paras[*t].name.clone();
+                    let n = self.p.para_words(*t).join(" ");
                     self.report(
                         2,
                         s.line,
@@ -646,7 +646,10 @@ impl<'a> C<'a> {
                 }
                 S::Alter(a, b) => {
                     self.altered.entry(*a).or_default().push(*b);
-                    let (a, b) = (self.p.paras[*a].name.clone(), self.p.paras[*b].name.clone());
+                    let (a, b) = (
+                        self.p.para_words(*a).join(" "),
+                        self.p.para_words(*b).join(" "),
+                    );
                     self.report(
                         2,
                         s.line,
@@ -695,8 +698,13 @@ impl<'a> C<'a> {
                         self.diags.push(d);
                     }
                 }
-                S::PerformPara(a, Some(b), _) => {
-                    let (a, b) = (self.p.paras[*a].name.clone(), self.p.paras[*b].name.clone());
+                // A section is performed whole, as it was written to be;
+                // THRU takes whatever stands between two names.
+                S::PerformPara(a, Some(b), _) if self.p.paras[*a].section_end != Some(*b) => {
+                    let (a, b) = (
+                        self.p.para_words(*a).join(" "),
+                        self.p.para_words(*b).join(" "),
+                    );
                     self.report(
                         2,
                         s.line,
@@ -1464,8 +1472,16 @@ impl<'a> C<'a> {
     fn body_stmts(&self, body: &Body<'a>) -> Option<&'a [Stmt]> {
         match body {
             Body::Inline(b) => Some(b),
-            Body::Paras(a, z) if a == z => Some(&self.p.paras[*a].stmts),
-            _ => None,
+            // One paragraph; or several of which one has statements, as
+            // a section whose header has none and that holds one paragraph.
+            Body::Paras(a, z) => {
+                let mut full = (*a..=*z).filter(|&q| !self.p.paras[q].stmts.is_empty());
+                match (full.next(), full.next()) {
+                    (None, _) => Some(&self.p.paras[*a].stmts),
+                    (Some(q), None) => Some(&self.p.paras[q].stmts),
+                    _ => None,
+                }
+            }
         }
     }
 

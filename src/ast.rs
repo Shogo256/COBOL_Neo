@@ -294,7 +294,9 @@ pub enum S {
         whens: Vec<(Vec<WhenItem>, Vec<Stmt>)>,
         other: Option<Vec<Stmt>>,
     },
-    /// An out-of-line PERFORM: the first paragraph, and the last with THRU.
+    /// An out-of-line PERFORM: the first paragraph, and the last when it
+    /// is another. A section is performed from its header to its last
+    /// paragraph, and so is a THRU that names a section.
     PerformPara(usize, Option<usize>, PerfCtl),
     PerformInline(Vec<Stmt>, PerfCtl),
     GoTo(usize),
@@ -354,6 +356,12 @@ pub struct Para {
     /// As written. Empty for statements before the first paragraph name.
     pub name: String,
     pub stmts: Vec<Stmt>,
+    /// For the header of a section (`name SECTION.`, with the statements
+    /// before its first paragraph): the last paragraph of the section, or
+    /// the header itself when it has none.
+    pub section_end: Option<usize>,
+    /// The header of the section this paragraph is in.
+    pub in_section: Option<usize>,
 }
 
 #[derive(Clone, Debug)]
@@ -502,6 +510,38 @@ impl Program {
         self.paras
             .iter()
             .position(|p| !p.name.is_empty() && p.name.eq_ignore_ascii_case(name))
+    }
+
+    /// A paragraph or a section as a statement names it: with OF and its
+    /// section when another section has a paragraph of the same name.
+    pub fn para_words(&self, i: usize) -> Vec<String> {
+        let para = &self.paras[i];
+        let same = self
+            .paras
+            .iter()
+            .filter(|q| q.name.eq_ignore_ascii_case(&para.name))
+            .count();
+        match para.in_section {
+            Some(s) if same > 1 => vec![
+                para.name.clone(),
+                "OF".to_string(),
+                self.paras[s].name.clone(),
+            ],
+            _ => vec![para.name.clone()],
+        }
+    }
+
+    /// PERFORM as it is written: a section alone where the paragraphs
+    /// performed are a whole section, THRU otherwise.
+    pub fn perform_words(&self, a: usize, z: Option<usize>) -> Vec<String> {
+        let mut t = self.para_words(a);
+        if let Some(z) = z {
+            if self.paras[a].section_end != Some(z) {
+                t.push("THRU".to_string());
+                t.extend(self.para_words(z));
+            }
+        }
+        t
     }
 
     pub fn new_stmt(&mut self, line: Line, kind: S) -> Stmt {

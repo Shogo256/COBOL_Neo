@@ -42,6 +42,7 @@ standard = COBOL Neo's additions: NEO, UNTRUSTED, RANGE, VALIDATE, DISCRIMINATED
 verify = cargo test --release --offline --lib lexer
 verify = cargo test --release --offline --lib reserved
 verify = cargo test --release --offline --test checks -- unsupported syntax level default
+verify = cargo test --release --offline --test sections
 verify = command -v cobc
 verify = cargo test --release --offline --test differential -- names literals control
 recheck = 2027-06-04
