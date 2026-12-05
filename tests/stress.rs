@@ -115,7 +115,11 @@ fn corpus() -> Vec<String> {
     out
 }
 
-const WORDS: [&str; 60] = [
+const WORDS: [&str; 64] = [
+    "COPY",
+    "REPLACING",
+    "BY",
+    "==",
     "MOVE",
     "TO",
     "COMPUTE",
@@ -185,9 +189,24 @@ fn mutate(src: &str, r: &mut Rng) -> String {
             break;
         }
         let at = r.below(lines.len() as u64) as usize;
-        match r.below(9) {
+        match r.below(10) {
             0 => {
                 lines.remove(at);
+            }
+            9 => {
+                // A COPY of one of the copybooks of `fuzz_library`, or of
+                // none; with REPLACING or without.
+                let name = *r.pick(&["BOOK1", "BOOK2", "BOOK3", "BOOK4", "BOOK5", "BOOK6", "NONE"]);
+                let replacing = *r.pick(&[
+                    "",
+                    "",
+                    " REPLACING ==:T:== BY ==WS==",
+                    " REPLACING A BY B 1 BY 2",
+                    " REPLACING ==MOVE 1== BY ====",
+                    " REPLACING == BY",
+                    " REPLACING LEADING ==A== BY ==B==",
+                ]);
+                lines.insert(at, format!("       COPY {}{}.", name, replacing));
             }
             1 => {
                 let l = lines[at].clone();
@@ -243,6 +262,28 @@ fn mutate(src: &str, r: &mut Rng) -> String {
     out
 }
 
+/// Copybooks for the damaged sources to copy: sound ones, and ones that
+/// are damaged themselves.
+fn fuzz_library() -> cobol_neo::copy::Books {
+    common::library(&[
+        (
+            "BOOK1",
+            "       01  :T:-A PIC 9(3) VALUE 1.\n       01  :T:-B PIC X(4).\n",
+        ),
+        (
+            "BOOK2",
+            "           MOVE 1 TO A\n           DISPLAY A \" \" B.\n",
+        ),
+        ("BOOK3", "       01  C PIC 9.\n       COPY BOOK3.\n"),
+        ("BOOK4", "           DISPLAY \"NOT CLOSED.\n"),
+        (
+            "BOOK5",
+            "       COPY BOOK1 REPLACING ==:T:== BY ==X==.\n      * A comment.\n",
+        ),
+        ("BOOK6", "\n       COPY BOOK2.\n           STOP RUN.\n"),
+    ])
+}
+
 #[test]
 fn damaged_sources_get_an_answer_not_a_panic() {
     let s = strength();
@@ -251,6 +292,8 @@ fn damaged_sources_get_an_answer_not_a_panic() {
     let quiet = std::panic::take_hook();
     std::panic::set_hook(Box::new(|_| {}));
     let mut r = Rng::new(20261205);
+    let library = fuzz_library();
+    let options = cobol_neo::diag::Options::new(Level::Warn);
     let (mut built, mut refused, mut ran) = (0u64, 0u64, 0u64);
     let mut crashes: Vec<String> = Vec::new();
     let start = Instant::now();
@@ -262,7 +305,7 @@ fn damaged_sources_get_an_answer_not_a_panic() {
             std::fs::write(dir.join("last.cbl"), &src).unwrap();
         }
         let outcome = catch_unwind(AssertUnwindSafe(|| {
-            match cobol_neo::build(&src, "fuzz.cbl", Level::Warn) {
+            match cobol_neo::build_in(&src, "fuzz.cbl", &library, &options) {
                 Ok(b) => {
                     // No file is opened for output outside the scratch
                     // directory: the names are those of the corpus.
@@ -1865,4 +1908,428 @@ fn what_a_run_uses_unvalidated_or_untested_the_checks_have_reported() {
         unvalidated > 0 && untested > 0 && clean > 0,
         "the generator should reach every kind of run"
     );
+}
+
+// ---- COPY: a program cut into copybooks is the same program ----
+
+/// A line, with the line of the uncut program it is (0 for a line of a
+/// COPY statement that the cutting wrote).
+type CutLine = (u32, String);
+
+struct Cut {
+    main: Vec<CutLine>,
+    /// The copybooks, CUT1 the first.
+    books: Vec<Vec<CutLine>>,
+    /// Copybooks copied with REPLACING.
+    replaced: u64,
+    /// Copybooks copied from a copybook.
+    nested: u64,
+}
+
+fn is_continuation(l: &str) -> bool {
+    l.chars().nth(6) == Some('-')
+}
+
+/// The words of a line that REPLACING could put back: on a line of plain
+/// text only, with no literal and no comment in it.
+fn plain_words(l: &str) -> Vec<String> {
+    let chars: Vec<char> = l.chars().collect();
+    if chars.len() < 8
+        || chars.len() > 72
+        || chars[6] != ' '
+        || l.contains('"')
+        || l.contains('\'')
+        || l.contains("*>")
+        || l.contains('\t')
+    {
+        return Vec::new();
+    }
+    let text: String = chars[7..].iter().collect();
+    text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-'))
+        .filter(|w| {
+            w.len() >= 5
+                && w.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+                && !w.ends_with('-')
+                && *w != "REPLACING"
+        })
+        .map(String::from)
+        .collect()
+}
+
+/// One word of a line for another, where it stands as a whole word.
+fn swap_word(l: &str, from: &str, to: &str) -> String {
+    if plain_words(l).iter().all(|w| w != from) {
+        return l.to_string();
+    }
+    let mut out = String::new();
+    let mut word = String::new();
+    for c in l.chars().chain(std::iter::once('\n')) {
+        if c.is_ascii_alphanumeric() || c == '-' {
+            word.push(c);
+            continue;
+        }
+        out.push_str(if word == from { to } else { &word });
+        word.clear();
+        if c != '\n' {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Lines of a program taken out into copybooks, a COPY statement left in
+/// their place: twice over, so that a copybook can come to hold a COPY.
+fn cut_into_books(src: &str, r: &mut Rng) -> Cut {
+    let mut cut = Cut {
+        main: src
+            .lines()
+            .enumerate()
+            .map(|(n, l)| (n as u32 + 1, l.to_string()))
+            .collect(),
+        books: Vec::new(),
+        replaced: 0,
+        nested: 0,
+    };
+    for _round in 0..2 {
+        for _ in 0..1 + r.below(3) {
+            let n = cut.main.len();
+            let a = r.below(n as u64) as usize;
+            let b = (a + r.below(1 + (n as u64) / 3) as usize).min(n - 1);
+            let m = &cut.main;
+            // A literal is not continued from one file into another, and
+            // a COPY statement the cutting wrote stays whole.
+            if is_continuation(&m[a].1)
+                || (b + 1 < n && is_continuation(&m[b + 1].1))
+                || (m[a].0 == 0 && a > 0 && m[a - 1].0 == 0)
+                || (m[b].0 == 0 && b + 1 < n && m[b + 1].0 == 0)
+            {
+                continue;
+            }
+            let mut book: Vec<CutLine> = cut.main[a..=b].to_vec();
+            let name = format!("CUT{}", cut.books.len() + 1);
+            let holds_copy = book.iter().any(|l| l.0 == 0);
+            // REPLACING of a copybook reaches the copybooks under it, and
+            // only one COPY of such a chain may have it: none here.
+            let mut copy = vec![(0, format!("       COPY {}.", name))];
+            if holds_copy {
+                cut.nested += 1;
+            } else if r.chance(50) {
+                let words: Vec<String> = book.iter().flat_map(|l| plain_words(&l.1)).collect();
+                if !words.is_empty() {
+                    let word = r.pick(&words).clone();
+                    let mut stand_in = format!("ZQ{}", cut.books.len() + 1);
+                    while stand_in.len() < word.len() {
+                        stand_in.push('Z');
+                    }
+                    if stand_in.len() == word.len() && !src.contains(&stand_in) {
+                        for l in &mut book {
+                            l.1 = swap_word(&l.1, &word, &stand_in);
+                        }
+                        copy = vec![
+                            (0, format!("       COPY {}", name)),
+                            (0, format!("           REPLACING {} BY {}.", stand_in, word)),
+                        ];
+                        cut.replaced += 1;
+                    }
+                }
+            }
+            cut.books.push(book);
+            cut.main.splice(a..=b, copy);
+        }
+    }
+    cut
+}
+
+fn text_of(lines: &[CutLine]) -> String {
+    let mut s: String = lines
+        .iter()
+        .map(|l| l.1.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    s.push('\n');
+    s
+}
+
+impl Cut {
+    fn library(&self) -> cobol_neo::copy::Books {
+        cobol_neo::copy::Books(
+            self.books
+                .iter()
+                .enumerate()
+                .map(|(n, b)| (format!("CUT{}", n + 1), text_of(b)))
+                .collect(),
+        )
+    }
+
+    /// The line of the uncut program that a line of a file is.
+    fn uncut(&self, file: &Option<String>, line: u32) -> u32 {
+        if line == 0 {
+            return 0;
+        }
+        let lines = match file {
+            None => &self.main,
+            Some(name) => {
+                let n: usize = name
+                    .strip_prefix("CUT")
+                    .and_then(|n| n.parse().ok())
+                    .unwrap_or_else(|| panic!("{} is not a copybook of the test", name));
+                &self.books[n - 1]
+            }
+        };
+        lines[line as usize - 1].0
+    }
+}
+
+/// What is compared of a diagnostic: where it is, what it is; and what it
+/// says, unless that names another line (which is then named by its file).
+fn told(d: &Diag, line: u32) -> (u32, &'static str, Sev, String) {
+    let msg = if d.msg.contains(" line ") {
+        String::new()
+    } else {
+        d.msg.clone()
+    };
+    (line, d.code, d.sev, msg)
+}
+
+/// A translation without what must differ when lines come from a
+/// copybook: the message of a generated subscript check names its line,
+/// "44" whole and "8 of CUT3" cut (and a longer message is a literal
+/// continued on one line more).
+fn without_line_names(cobol: &str) -> String {
+    let joined = cobol.replace("\n      -    \"", "");
+    let mut out = String::new();
+    let mut rest = joined.as_str();
+    while let Some(at) = rest.find("(source line ") {
+        out.push_str(&rest[..at]);
+        out.push_str("(source line)");
+        rest = &rest[at..];
+        rest = &rest[rest.find(')').map(|e| e + 1).unwrap_or(rest.len())..];
+    }
+    out.push_str(rest);
+    // What is left differs in where a line was broken only.
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+#[test]
+fn a_program_cut_into_copybooks_is_the_same_program() {
+    let s = strength();
+    let dir = common::workdir("stress-copy");
+    let (whole_dir, cut_dir) = (dir.join("whole"), dir.join("cut"));
+    let corpus = corpus();
+    let options = cobol_neo::diag::Options::new(Level::Warn);
+    let (mut translated, mut refused, mut books, mut replaced, mut nested, mut findings) =
+        (0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
+    let start = Instant::now();
+    let only: Option<u64> = std::env::var("COBNEO_STRESS_SEED")
+        .ok()
+        .and_then(|v| v.parse().ok());
+    for k in 0..s.programs {
+        let seed = 15_000_000 + k;
+        if only.is_some_and(|o| o != seed) {
+            continue;
+        }
+        let mut r = Rng::new(seed);
+        let src = match k % 4 {
+            0 => program(seed),
+            1 => file_program(seed),
+            2 => guarded_program(seed),
+            _ => r.pick(&corpus).clone(),
+        };
+        let cut = cut_into_books(&src, &mut r);
+        let fail = |what: String| -> ! {
+            let mut shown = format!("---- the source, cut ----\n{}", text_of(&cut.main));
+            for (n, b) in cut.books.iter().enumerate() {
+                shown.push_str(&format!("---- CUT{} ----\n{}", n + 1, text_of(b)));
+            }
+            panic!("seed {}: {}\n{}", seed, what, shown)
+        };
+        books += cut.books.len() as u64;
+        replaced += cut.replaced;
+        nested += cut.nested;
+        let whole = cobol_neo::build(&src, "stressed.cbl", Level::Warn);
+        let parts = cobol_neo::build_in(
+            &text_of(&cut.main),
+            "stressed.cbl",
+            &cut.library(),
+            &options,
+        );
+        let back = |d: &Diag| told(d, cut.uncut(&d.file, d.line));
+        let (whole, parts) = match (whole, parts) {
+            (Ok(w), Ok(p)) => (w, p),
+            (Err(w), Err(p)) => {
+                // Refused whole, refused cut: for the same reason, at the
+                // same place.
+                let mut a: Vec<_> = w.iter().map(|d| told(d, d.line)).collect();
+                let mut b: Vec<_> = p.iter().map(back).collect();
+                a.sort();
+                b.sort();
+                if a != b {
+                    fail(format!(
+                        "refused differently:\nwhole {:#?}\ncut {:#?}",
+                        w, p
+                    ));
+                }
+                refused += 1;
+                continue;
+            }
+            (Ok(_), Err(p)) => fail(format!("translated whole, refused cut: {:#?}", p)),
+            (Err(w), Ok(_)) => fail(format!("refused whole, translated cut: {:#?}", w)),
+        };
+        translated += 1;
+        if without_line_names(&whole.output.cobol) != without_line_names(&parts.output.cobol) {
+            let (a, b): (Vec<&str>, Vec<&str>) = (
+                whole.output.cobol.lines().collect(),
+                parts.output.cobol.lines().collect(),
+            );
+            let at = (0..a.len().max(b.len()))
+                .find(|&i| a.get(i) != b.get(i))
+                .unwrap_or(0);
+            fail(format!(
+                "the translations differ at line {}:\n  whole: {:?}\n  cut:   {:?}",
+                at + 1,
+                a.get(at),
+                b.get(at)
+            ));
+        }
+        // The source map leads to the same lines: compared as runs of
+        // lines, since a message that names "8 of CUT3" for "44"
+        // may be continued on one line more.
+        let runs = |m: Vec<(u32, &'static str)>| -> Vec<(u32, &'static str)> {
+            let mut out: Vec<(u32, &'static str)> = Vec::new();
+            for e in m {
+                if out.last() != Some(&e) {
+                    out.push(e);
+                }
+            }
+            out
+        };
+        let w: Vec<_> = whole
+            .output
+            .map
+            .iter()
+            .map(|m| (m.source, m.kind))
+            .collect();
+        let p: Vec<_> = parts
+            .output
+            .map
+            .iter()
+            .map(|m| (cut.uncut(&m.file, m.source), m.kind))
+            .collect();
+        let (w, p) = (runs(w), runs(p));
+        if let Some(i) = (0..w.len().max(p.len())).find(|&i| w.get(i) != p.get(i)) {
+            fail(format!(
+                "the source maps part at their run {}: whole {:?}, cut {:?}",
+                i + 1,
+                w.get(i),
+                p.get(i)
+            ));
+        }
+        // The same findings, at the same lines.
+        let mut a: Vec<_> = whole.diags.iter().map(|d| told(d, d.line)).collect();
+        let mut b: Vec<_> = parts.diags.iter().map(back).collect();
+        a.sort();
+        b.sort();
+        if a != b {
+            fail(format!(
+                "the findings differ:\nwhole {:#?}\ncut {:#?}",
+                whole.diags, parts.diags
+            ));
+        }
+        findings += a.len() as u64;
+        // And the same run, seen to do the same things at the same lines.
+        for d in [&whole_dir, &cut_dir] {
+            let _ = std::fs::remove_dir_all(d);
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let rw = cobol_neo::interp::run_limited(&whole.lowered, &whole_dir, 200_000);
+        let rp = cobol_neo::interp::run_limited(&parts.lowered, &cut_dir, 200_000);
+        let shown = |out: &[u8]| without_line_names(&String::from_utf8_lossy(out));
+        if (shown(&rw.stdout), rw.code, rw.error.is_some())
+            != (shown(&rp.stdout), rp.code, rp.error.is_some())
+        {
+            fail(format!(
+                "the runs differ: whole ended with {} ({:?}), cut with {} ({:?})",
+                rw.code, rw.error, rp.code, rp.error
+            ));
+        }
+        let lines = |t: &[u32]| -> Vec<u32> {
+            t.iter()
+                .map(|&l| {
+                    let at = parts.lowered.sources.locate(l);
+                    cut.uncut(&at.file, at.line)
+                })
+                .collect()
+        };
+        let (tw, tp) = (&rw.trace, &rp.trace);
+        if tw.truncations != lines(&tp.truncations)
+            || tw.uninitialised != lines(&tp.uninitialised)
+            || tw.unchecked_status != lines(&tp.unchecked_status)
+            || tw.unvalidated != lines(&tp.unvalidated)
+            || tw.undiscriminated != lines(&tp.undiscriminated)
+        {
+            fail(format!(
+                "the runs were seen to do different things:\nwhole {:#?}\ncut {:#?}",
+                tw, tp
+            ));
+        }
+    }
+    println!(
+        "stress ({}): {} programs cut into {} copybooks ({} copied with REPLACING, {} from a copybook) in {:.1} s: \
+         {} translated to the same COBOL with the same source map, the same {} findings and the same run; {} refused whole and cut alike",
+        s.name,
+        s.programs,
+        books,
+        replaced,
+        nested,
+        start.elapsed().as_secs_f64(),
+        translated,
+        findings,
+        refused
+    );
+    if only.is_some() {
+        return;
+    }
+    assert!(
+        translated > 0 && refused > 0 && replaced > 0 && nested > 0,
+        "the cutting should reach every kind of COPY"
+    );
+}
+
+// ---- a run that goes ever deeper is stopped, not followed ----
+
+#[test]
+fn a_paragraph_that_performs_itself_from_deep_inside_is_stopped() {
+    // 30 IFs one inside the other, and in the innermost the paragraph
+    // performs itself: each turn is 30 statements deeper, and the run is
+    // stopped for that before it is for the PERFORMs alone.
+    let mut src = String::from(
+        "       IDENTIFICATION DIVISION.\n       PROGRAM-ID. DEEP.\n       DATA DIVISION.\n       WORKING-STORAGE SECTION.\n       01  A PIC 9 VALUE 1.\n       PROCEDURE DIVISION.\n       MAIN-PARA.\n           PERFORM P1.\n           STOP RUN.\n       P1.\n",
+    );
+    for _ in 0..30 {
+        src.push_str("           IF A = 1\n");
+    }
+    src.push_str("           PERFORM P1\n");
+    for _ in 0..30 {
+        src.push_str("           END-IF\n");
+    }
+    src.push_str("           .\n");
+    let built =
+        cobol_neo::build(&src, "deep.cbl", Level::Warn).unwrap_or_else(|d| panic!("{:#?}", d));
+    assert!(
+        built.diags.iter().any(|d| d.code == "NEO2"),
+        "NEO2 reports the PERFORM: {:#?}",
+        built.diags
+    );
+    let dir = common::workdir("stress-deep-run");
+    let run = cobol_neo::interp::run(&built.lowered, &dir);
+    let e = run.error.expect("the run is stopped");
+    assert!(
+        e.contains(&format!(
+            "statements nested more than {} deep while running",
+            cobol_neo::interp::RUN_NEST_LIMIT
+        )),
+        "{}",
+        e
+    );
+    assert_eq!(run.code, 1);
 }

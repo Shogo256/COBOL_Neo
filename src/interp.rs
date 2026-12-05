@@ -26,7 +26,9 @@ pub struct RunResult {
 
 /// What happened in a run, by the line of the statement. The checks say
 /// what can happen; this is what did. A line here that the matching check
-/// did not report is something the check missed.
+/// did not report is something the check missed. Where COPY brought
+/// copybooks in, the lines are those of the text put together, which
+/// `Program::sources` turns into a file and a line there.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Trace {
     /// A store dropped integer digits, fraction digits or a sign, with
@@ -84,6 +86,8 @@ struct I<'a> {
     rc: i32,
     steps: u64,
     depth: usize,
+    /// Statements being run, one inside the other.
+    nest: usize,
     cur_para: usize,
     dir: PathBuf,
     max_steps: u64,
@@ -122,8 +126,33 @@ pub fn run(p: &Program, dir: &Path) -> RunResult {
     run_limited(p, dir, MAX_STEPS)
 }
 
+/// Statements running one inside the other (a statement in an IF in a
+/// performed paragraph in a loop ...), and no more: beyond it the run is
+/// stopped with an error, not followed until the stack gives out.
+pub const RUN_NEST_LIMIT: usize = 2_000;
+
+/// The stack the interpreter runs on: room for `RUN_NEST_LIMIT` statements
+/// one inside the other, whatever stack the caller has left.
+const STACK: usize = 512 * 1024 * 1024;
+
 /// The same, stopping with an error after `max_steps` statements.
 pub fn run_limited(p: &Program, dir: &Path, max_steps: u64) -> RunResult {
+    std::thread::scope(|s| {
+        match std::thread::Builder::new()
+            .stack_size(STACK)
+            .spawn_scoped(s, || run_here(p, dir, max_steps))
+        {
+            Ok(h) => match h.join() {
+                Ok(r) => r,
+                Err(panic) => std::panic::resume_unwind(panic),
+            },
+            // No room for such a stack: on the caller's, then.
+            Err(_) => run_here(p, dir, max_steps),
+        }
+    })
+}
+
+fn run_here(p: &Program, dir: &Path, max_steps: u64) -> RunResult {
     let mut i = I {
         p,
         mem: vec![b' '; p.storage],
@@ -133,6 +162,7 @@ pub fn run_limited(p: &Program, dir: &Path, max_steps: u64) -> RunResult {
         rc: 0,
         steps: 0,
         depth: 0,
+        nest: 0,
         cur_para: 0,
         dir: dir.to_path_buf(),
         max_steps,
@@ -177,7 +207,20 @@ pub fn run_limited(p: &Program, dir: &Path, max_steps: u64) -> RunResult {
         trace: i.trace,
         stdout: i.out,
         code: if error.is_some() { 1 } else { i.rc },
-        error: error.or(flush.err()),
+        error: error.or(flush.err()).map(|e| in_file(p, e)),
+    }
+}
+
+/// A message that starts with "line N:", N a line of the text COPY put
+/// together, with the line as the file it was written in numbers it.
+fn in_file(p: &Program, e: String) -> String {
+    let Some(rest) = e.strip_prefix("line ") else {
+        return e;
+    };
+    let digits = rest.chars().take_while(|c| c.is_ascii_digit()).count();
+    match rest[..digits].parse::<u32>() {
+        Ok(n) => format!("line {}{}", p.sources.show(n), &rest[digits..]),
+        Err(_) => e,
     }
 }
 
@@ -1194,6 +1237,19 @@ impl<'a> I<'a> {
     }
 
     fn stmt(&mut self, s: &Stmt) -> R<Flow> {
+        self.nest += 1;
+        if self.nest > RUN_NEST_LIMIT {
+            return Err(format!(
+                "line {}: statements nested more than {} deep while running: a paragraph that performs itself",
+                s.line, RUN_NEST_LIMIT
+            ));
+        }
+        let flow = self.stmt_inside(s);
+        self.nest -= 1;
+        flow
+    }
+
+    fn stmt_inside(&mut self, s: &Stmt) -> R<Flow> {
         // An EVALUATE tests the discriminators its subject and its WHENs
         // name, for all of its branches.
         let saved = match &s.kind {

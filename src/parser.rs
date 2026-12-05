@@ -5,8 +5,9 @@
 use std::collections::HashMap;
 
 use crate::ast::*;
+use crate::copy::{expand, Library, NoLibrary};
 use crate::diag::Diag;
-use crate::lexer::{lex, Tk, Token};
+use crate::lexer::{Tk, Token};
 use crate::num::{Dec, Round};
 use crate::reserved::is_reserved;
 
@@ -18,11 +19,10 @@ const VERBS: [&str; 21] = [
     "CONTINUE",
 ];
 const NEO_VERBS: [&str; 2] = ["SET", "VALIDATE"];
-const UNSUPPORTED_VERBS: [&str; 30] = [
+const UNSUPPORTED_VERBS: [&str; 29] = [
     "ACCEPT",
     "CALL",
     "CANCEL",
-    "COPY",
     "DELETE",
     "ENTRY",
     "EXEC",
@@ -90,7 +90,12 @@ struct P {
 pub const NEST_LIMIT: usize = 200;
 
 pub fn parse(src: &str) -> Result<Program, Diag> {
-    let lexed = lex(src)?;
+    parse_in(src, &NoLibrary)
+}
+
+/// Read a source whose COPY statements name copybooks of a library.
+pub fn parse_in(src: &str, library: &dyn Library) -> Result<Program, Diag> {
+    let lexed = expand(src, library)?;
     let mut p = P {
         t: lexed.toks,
         i: 0,
@@ -105,8 +110,11 @@ pub fn parse(src: &str) -> Result<Program, Diag> {
     };
     p.prog.comments = lexed.comments;
     p.prog.cut = lexed.cut;
-    p.program()?;
-    Ok(p.prog)
+    p.prog.sources = lexed.sources;
+    match p.program() {
+        Ok(()) => Ok(p.prog),
+        Err(d) => Err(p.prog.sources.place(d)),
+    }
 }
 
 impl P {
@@ -205,7 +213,7 @@ impl P {
 
     fn program(&mut self) -> R<()> {
         if !self.eat_any(&["IDENTIFICATION", "ID"]) {
-            if self.is_any(&["COPY", "REPLACE", "CBL", "PROCESS"]) {
+            if self.is_any(&["REPLACE", "CBL", "PROCESS"]) {
                 return self.unsupported(format!(
                     "{} before the IDENTIFICATION DIVISION",
                     self.tok().up
@@ -625,7 +633,7 @@ impl P {
         let mut stack: Vec<(u32, ItemId)> = Vec::new();
         let mut last: Option<ItemId> = None;
         loop {
-            if self.is_any(&["COPY", "REPLACE", "EXEC"]) {
+            if self.is_any(&["REPLACE", "EXEC"]) {
                 return self.unsupported(format!("{} in the DATA DIVISION", self.tok().up));
             }
             if self.tok().kind != Tk::Num {

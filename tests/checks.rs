@@ -1310,13 +1310,12 @@ fn every_check_switches_with_the_level() {
 
 #[test]
 fn unsupported_constructs_are_errors_with_their_line() {
-    let data: [(&str, &str); 12] = [
+    let data: [(&str, &str); 11] = [
         ("01  A PIC 9(4) COMP.", "COMP"),
         ("01  A PIC S9(4) BINARY.", "BINARY"),
         ("01  A PIC ZZ9.", "PICTURE ZZ9"),
         ("01  A PIC 9(3)V99 SIGN IS LEADING SEPARATE.", "SIGN"),
         ("01  A PIC X(3) JUSTIFIED RIGHT.", "JUSTIFIED"),
-        ("COPY CUSTREC.", "COPY"),
         ("01  A PIC 9(19).", "more than 18 digits"),
         ("01  A PIC A(3).", "PICTURE A(3)"),
         ("66  B RENAMES A.", "level 66"),

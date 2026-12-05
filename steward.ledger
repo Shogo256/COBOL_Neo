@@ -46,6 +46,16 @@ verify = command -v cobc
 verify = cargo test --release --offline --test differential -- names literals control
 recheck = 2027-06-04
 
+[copy]
+files = src/copy.rs
+standard = Enterprise COBOL for z/OS 6.4 Language Reference, "COPY statement" and "Comparison and replacement rules", as published at ibm.com/docs, read 2026-12-05; LEADING and TRAILING refused (README.md)
+standard = every line keeps the file and the line it was written at; a copybook that is not found is an error (README.md)
+verify = command -v cobc
+verify = cargo test --release --offline --test copy
+verify = cargo test --release --offline --test cli -- cop
+verify = cargo test --release --offline --test stress -- a_program_cut
+recheck = 2027-06-04
+
 [checks]
 files = src/check.rs
 standard = the eight checks and the three levels (README.md)

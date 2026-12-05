@@ -13,9 +13,10 @@
 //! The names and titles of the services are those of IBM's book, named in
 //! `SOURCE`. Nothing in the table comes from anywhere else.
 
+use crate::copy::{expand, Library, NoLibrary};
 use crate::diag::Diag;
 use crate::emit::{json_string, VERSION};
-use crate::lexer::{lex, Tk};
+use crate::lexer::Tk;
 
 /// The document the table below was taken from.
 pub const SOURCE: &str = "z/OS 3.1 Cryptographic Services Integrated Cryptographic Service Facility Application Programmer's Guide, SC14-7508-60, for ICSF FMID HCR77E0, last updated 2025-06-13";
@@ -759,6 +760,8 @@ const FORMS: [&str; 4] = [
 pub struct Finding {
     /// The service name as written, upper case.
     pub service: String,
+    /// The copybook the name is in. None: the source itself.
+    pub file: Option<String>,
     pub line: u32,
     /// True for CALL 'NAME'; false for the name in some other literal.
     pub called: bool,
@@ -858,7 +861,14 @@ pub fn classify(title: &str) -> (&'static str, &'static [&'static str]) {
 }
 
 pub fn scan(src: &str) -> Result<Vec<Finding>, Diag> {
-    let lexed = lex(src)?;
+    scan_in(src, &NoLibrary)
+}
+
+/// The same, reading the copybooks that COPY names as well. A copybook
+/// that is not found is an error: a list of what a program calls cannot
+/// leave part of the program unread.
+pub fn scan_in(src: &str, library: &dyn Library) -> Result<Vec<Finding>, Diag> {
+    let lexed = expand(src, library)?;
     let mut out = Vec::new();
     for (i, t) in lexed.toks.iter().enumerate() {
         if t.kind != Tk::Str {
@@ -869,11 +879,17 @@ pub fn scan(src: &str) -> Result<Vec<Finding>, Diag> {
             continue;
         }
         let called = i > 0 && lexed.toks[i - 1].kind == Tk::Word && lexed.toks[i - 1].up == "CALL";
-        out.push(Finding {
+        let at = lexed.sources.locate(t.line);
+        let found = Finding {
             service: name,
-            line: t.line,
+            file: at.file,
+            line: at.line,
             called,
-        });
+        };
+        // A copybook copied twice holds each of its names once.
+        if !out.contains(&found) {
+            out.push(found);
+        }
     }
     Ok(out)
 }
@@ -952,16 +968,20 @@ pub fn cbom_json(sources: &[(String, Vec<Finding>)]) -> String {
         let mut occ: Vec<String> = Vec::new();
         for (file, findings) in sources {
             for f in findings.iter().filter(|f| f.service == *name) {
-                occ.push(format!(
+                let o = format!(
                     "        {{\"location\": {}, \"line\": {}, \"additionalContext\": {}}}",
-                    q(file),
+                    q(f.file.as_deref().unwrap_or(file)),
                     f.line,
                     q(if f.called {
                         "CALL with a literal name"
                     } else {
                         "the name in a literal, as used for a dynamic CALL"
                     })
-                ));
+                );
+                // A copybook that several sources copy is one place.
+                if !occ.contains(&o) {
+                    occ.push(o);
+                }
             }
         }
         s.push_str(&occ.join(",\n"));

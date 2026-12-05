@@ -5,6 +5,7 @@
 pub mod ast;
 pub mod cbom;
 pub mod check;
+pub mod copy;
 pub mod diag;
 pub mod emit;
 pub mod interp;
@@ -39,7 +40,16 @@ pub fn check_source(src: &str, level: Level) -> Result<Checked, Diag> {
 }
 
 pub fn check_source_with(src: &str, options: &Options) -> Result<Checked, Diag> {
-    let program = parser::parse(src)?;
+    check_source_in(src, &copy::NoLibrary, options)
+}
+
+/// The same, with the copybooks that COPY names found in a library.
+pub fn check_source_in(
+    src: &str,
+    library: &dyn copy::Library,
+    options: &Options,
+) -> Result<Checked, Diag> {
+    let program = parser::parse_in(src, library)?;
     let analysis = check::check_with(&program, options);
     Ok(Checked { program, analysis })
 }
@@ -51,7 +61,17 @@ pub fn build(src: &str, source_name: &str, level: Level) -> Result<Built, Vec<Di
 }
 
 pub fn build_with(src: &str, source_name: &str, options: &Options) -> Result<Built, Vec<Diag>> {
-    let checked = check_source_with(src, options).map_err(|d| vec![d])?;
+    build_in(src, source_name, &copy::NoLibrary, options)
+}
+
+/// The same, with the copybooks that COPY names found in a library.
+pub fn build_in(
+    src: &str,
+    source_name: &str,
+    library: &dyn copy::Library,
+    options: &Options,
+) -> Result<Built, Vec<Diag>> {
+    let checked = check_source_in(src, library, options).map_err(|d| vec![d])?;
     if checked.analysis.diags.iter().any(|d| d.sev == Sev::Error) {
         return Err(checked.analysis.diags);
     }

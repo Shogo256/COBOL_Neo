@@ -14,10 +14,11 @@ the places where COBOL lets a mistake through without a word, and writes
 plain COBOL: the same names, laid out to be read, with nothing of COBOL
 Neo's needed to run it.
 
-This is version 1.0, the first release. It covers a part of COBOL, named
-below, and that part is narrower than most COBOL in use: COPY, sections,
-COMP and BINARY items and CALL are not read yet. Anything outside it is
-refused with its line, never passed through unread.
+This is version 1.0, the first release, with the first step towards 1.1:
+COPY is read. It covers a part of COBOL, named below, and that part is
+narrower than most COBOL in use: sections, COMP and BINARY items and CALL
+are not read yet. Anything outside it is refused with its line, never
+passed through unread.
 It has been verified with GnuCOBOL 3.2 only. **It has not been run against
 IBM Enterprise COBOL, nor against the Fujitsu or Hitachi compilers.**
 
@@ -108,6 +109,8 @@ cobneo build FILE [-o OUT.cob] [--map OUT.map.json] [--level LEVEL]
 cobneo run FILE [--level LEVEL]        run in the reference interpreter
 cobneo cbom FILE... [-o BOM.json]      list calls to ICSF cryptography
 
+-I DIR                                 (every command, may be repeated)
+                                       where the copybooks of COPY are
 --keep-gnucobol-behaviour              (check, build, run) see "The COBOL
                                        it writes"
 ```
@@ -241,6 +244,18 @@ since the statement on it was cut.
   PROGRAM-ID; ENVIRONMENT DIVISION with FILE-CONTROL; DATA DIVISION with
   FILE SECTION and WORKING-STORAGE SECTION; PROCEDURE DIVISION with
   paragraphs.
+- **COPY.** `COPY name [OF library] [SUPPRESS] [REPLACING a BY b ...].`
+  anywhere a word may stand, in any division. The copybook is read in the
+  place of the statement, and what it holds is checked and translated as
+  if it were written there. REPLACING takes words, literals and
+  `==pseudo-text==`, changes parts of words marked off by colons or
+  parentheses (`:TAG:-NAME`), and follows the rules of the Language
+  Reference: the phrases are tried in the order written at each word, the
+  first that matches is carried out, and what it put in is not looked at
+  again. A copybook may copy another; of COPY statements one inside the
+  other only one may have REPLACING, and it holds for every copybook
+  under it. A copybook that copies itself is refused. See "Copybooks"
+  below for where they are looked for and how their lines are named.
 - **Data.** Levels 01 to 49 and 77, and 88 (condition names, with THRU).
   PIC 9, S, V and X, up to 18 digits. USAGE DISPLAY and COMP-3
   (PACKED-DECIMAL), also on a group. VALUE. OCCURS n TIMES, nested.
@@ -264,7 +279,10 @@ since the statement on it was cut.
 
 A name is a paragraph or data, not both. Statements inside statements,
 and parentheses inside parentheses, are read 200 deep; deeper than that a
-source is refused.
+source is refused. One source carries out at most 10,000 COPY statements.
+The reference interpreter runs statements 2,000 deep one inside the other
+(through PERFORM, at most 200 of them) and stops with an error beyond
+that.
 
 COBOL Neo adds `NEO`, `UNTRUSTED`, `RANGE low THRU high`,
 `VALIDATE ... INVALID ... NOT INVALID ... END-VALIDATE`,
@@ -276,9 +294,11 @@ data names is still read as COBOL.
 
 Each of these is an error naming the line; nothing is skipped silently.
 
-- COPY and REPLACE; EXEC SQL, EXEC CICS; CALL and parameters (LINKAGE
-  SECTION, PROCEDURE DIVISION USING); nested or several programs;
-  sections and DECLARATIVES in the PROCEDURE DIVISION.
+- REPLACE; LEADING and TRAILING in COPY ... REPLACING; a PICTURE whose
+  character-string is in another file than its word PIC; EXEC SQL, EXEC
+  CICS; CALL and parameters (LINKAGE SECTION, PROCEDURE DIVISION USING);
+  nested or several programs; sections and DECLARATIVES in the PROCEDURE
+  DIVISION.
 - USAGE COMP, BINARY, COMP-1, COMP-2, COMP-5, INDEX, POINTER; edited
   pictures and PIC A; SIGN, JUSTIFIED, BLANK WHEN ZERO, SYNCHRONIZED;
   level 66; OCCURS DEPENDING ON and INDEXED BY; more than 18 digits;
@@ -289,8 +309,8 @@ Each of these is an error naming the line; nothing is skipped silently.
   MOVE CORRESPONDING, NEXT SENTENCE, GO TO ... DEPENDING ON, EVALUATE ...
   ALSO, exponentiation, reference modification, intrinsic functions,
   class tests other than NUMERIC, SPECIAL-NAMES.
-- Free format; debugging lines; a word continued over a line (literals
-  may be continued).
+- Free format; debugging lines, in a source or a copybook; a word
+  continued over a line (literals may be continued).
 - The dialects of the Fujitsu and Hitachi compilers.
 
 Three things are read and left out of the output: the comment paragraphs
@@ -311,13 +331,54 @@ reserves more words than IBM does (VALIDATE among them); a program that
 uses such a word as a name is translated, and GnuCOBOL then refuses the
 result.
 
+## Copybooks
+
+**Where they are looked for.** In the directory of the source, then in
+each directory given with `-I`, in that order. The name is tried as
+written, in upper case and in lower case, alone and with `.cpy`, `.cbl`
+and `.cob` in either case; a name given as a literal is a file name.
+With `OF library` (or `IN`), the library is a directory of that name
+inside those directories. This is how a copybook is found on a file
+system; it is not how z/OS finds a member of a library (by the first
+eight characters of its name, in the data sets of SYSLIB), and a name
+that two members share after eight characters is two files here.
+
+**A copybook that is not found is an error**, at the line of its COPY,
+for every command. No COPY is passed over: a program is not checked,
+translated or listed with a part of it unread.
+
+**Lines.** A finding in a copybook names the copybook and the line
+there, and the line of the source whose COPY brought it in:
+
+```text
+books/SHOW.cpy:2: warning[NEO1]: the sum can reach 100, but COUNTER (PIC 9(2)) holds 2 integer digits: the high-order digits are dropped without notice
+    copied by main.cbl:13
+    fix: widen COUNTER, or add ON SIZE ERROR, or write TRUNCATED after COUNTER to drop the digits on purpose
+```
+
+The lines of the source after a COPY keep their own numbers. So do
+syntax errors and refusals inside a copybook, the source map, and the
+messages that name a line (`source line 2 of books/SHOW.cpy`). Text that
+REPLACING put in is on the line of the first word it replaced.
+
+**The rules** are those of IBM's *Enterprise COBOL for z/OS 6.4 Language
+Reference*, "COPY statement" and "Comparison and replacement rules", as
+published at ibm.com/docs and read on 2026-12-05. Where COBOL Neo does
+less: LEADING and TRAILING are refused; debugging lines are refused, in
+copybooks as elsewhere; comments in a copybook are all carried over,
+those inside text that was replaced too (the compiler drops those); and
+the word COPY in a comment paragraph of the IDENTIFICATION DIVISION
+(AUTHOR and the like) is taken for a COPY statement, where the compiler
+takes it for part of the comment.
+
 ## The COBOL it writes
 
 - Fixed format, statements one to a line, nesting shown by indentation,
   every IF, EVALUATE and conditional statement closed by its END-.
 - The original names, level numbers and comments. Sentences end where
   they ended.
-- No CALL, no COPY, no library: `VALIDATE` becomes IF ... IS NOT NUMERIC
+- No CALL, no COPY, no library: the text of a copybook is written out
+  where its COPY stood, with what REPLACING changed; `VALIDATE` becomes IF ... IS NOT NUMERIC
   and range tests on an item named `NEO-VALID-FLAG`, added to
   WORKING-STORAGE; a subscript check becomes an IF with DISPLAY, MOVE 16
   TO RETURN-CODE and STOP RUN.
@@ -338,9 +399,11 @@ result.
 - A source map (JSON) beside it: for each line written, the line of the
   source it came from and whether it was carried over (`source`),
   generated for a Neo construct on that line (`generated`), a comment
-  (`comment`), or a header COBOL Neo writes (`structure`, line 0). The
-  words that continue or close a statement (ELSE, ON SIZE ERROR, END-IF)
-  point at the line where the statement begins.
+  (`comment`), or a header COBOL Neo writes (`structure`, line 0). A
+  line that came from a copybook has a `file` as well, the copybook, and
+  its line is the line there. The words that continue or close a
+  statement (ELSE, ON SIZE ERROR, END-IF) point at the line where the
+  statement begins.
 
 ## Cryptography: an inventory
 
@@ -349,7 +412,11 @@ result.
 target). It writes a CycloneDX 1.6 cryptography bill of materials: a
 `cryptographic-asset` for each service, with the file and line of each
 occurrence. It reads tokens only, so it works on programs the translator
-refuses (CALL is not translated in 1.0).
+refuses (CALL is not translated in 1.0). It carries out COPY first, and
+lists a name found in a copybook at the copybook and its line, once
+however many sources copy it. A copybook that is not found is an error
+here too: a list that leaves part of a program unread would look
+complete and not be.
 
 **The names.** The table of services ([src/cbom.rs](src/cbom.rs)) is
 Appendix I, table 689 ("Resource names for CCA and ICSF entry points") of
@@ -389,20 +456,21 @@ expansion to ICSF and PKCS #11 are planned for 1.1.
 ## Verification
 
 Measured on 2026-12-05, Linux x86-64, rustc 1.99.1, `cobc (GnuCOBOL) 3.2.0`
-with `-std=default`, cyclonedx-cli 0.30.0. `cargo test` runs 152 tests; all
+with `-std=default`, cyclonedx-cli 0.30.0. `cargo test` runs 175 tests; all
 pass.
 
 | Suite | Tests | What it shows |
 |---|---|---|
-| `src` (unit) | 16 | decimal arithmetic against i128, rounding modes, the lexer, the reserved words, the table of ICSF entry points |
-| `tests/checks.rs` | 86 | each of the eight checks finds what it should and is quiet on sound code; the three levels; 36 unsupported constructs refused with their line |
+| `src` (unit) | 21 | decimal arithmetic against i128, rounding modes, the lexer, the numbering of lines through copybooks, the reserved words, the table of ICSF entry points |
+| `tests/checks.rs` | 86 | each of the eight checks finds what it should and is quiet on sound code; the three levels; 35 unsupported constructs refused with their line |
+| `tests/copy.rs` | 13 | COPY and REPLACING: six programs with copybooks run three ways that agree (the translation in the reference interpreter and under GnuCOBOL, and the source as it stands under GnuCOBOL, which carries out the COPY itself); 12 REPLACING phrases against the text written out; findings, refusals, the source map and messages name the copybook and its line; 12 COPY statements that cannot be carried out, refused |
 | `tests/differential.rs` | 16 | 15 written programs and the README example: the reference interpreter and the generated COBOL under GnuCOBOL display the same, leave the same files, exit the same |
 | `tests/generated.rs` | 6 | 104 generated programs, 3,600 arithmetic statements, compared the same way |
 | `tests/gnucobol_differences.rs` | 7 | the six differences listed below, as they stand, and that the first and the sixth (in a comparison, and in a range of EVALUATE, of a level-88 name, of VALIDATE) do not reach a translated program |
-| `tests/stress.rs` | 5 | fuzzing, soundness against a monitored run (arithmetic and tables, files, VALIDATE and discriminators), and scale, at the weak strength (see below) |
+| `tests/stress.rs` | 7 | fuzzing, soundness against a monitored run (arithmetic and tables, files, VALIDATE and discriminators), programs cut into copybooks, scale, and a run that goes ever deeper, at the weak strength (see below) |
 | `tests/systems.rs` | 3 | three whole programs written in COBOL Neo (see below) |
 | `tests/legacy.rs` | 3 | three older-style programs that trip the checks: translated at `warn`, refused at `strict`, and under GnuCOBOL the translation does what the original does |
-| `tests/cli.rs` | 10 | the commands, exit statuses, the source map line by line, the CBOM and its validation against the CycloneDX 1.6 schema, the note and the option for rounding under GnuCOBOL, the first example above |
+| `tests/cli.rs` | 13 | the commands, exit statuses, the source map line by line, the CBOM and its validation against the CycloneDX 1.6 schema, the note and the option for rounding under GnuCOBOL, the first example above; copybooks found beside the source, with `-I` and in a library, a copybook not found stopping every command, and the CBOM reading copybooks |
 
 The **reference interpreter** ([src/interp.rs](src/interp.rs)) runs the
 lowered program with exact decimal arithmetic and keeps storage as bytes:
@@ -431,20 +499,23 @@ default; `medium`; `strong`). All three were run on 2026-12-05 and pass.
 
 | | weak | medium | strong |
 |---|---|---|---|
-| Sources damaged at random (lines dropped, swapped, words and characters changed) | 3,000 | 40,000 | 400,000 |
+| Sources damaged at random (lines dropped, swapped, words and characters changed, COPY statements put in) | 3,000 | 40,000 | 400,000 |
 | Generated programs with loops, tables, branches and paragraphs, run with the monitor | 150 | 2,000 | 20,000 |
 | Of those, also compiled and run by GnuCOBOL | 12 | 80 | 400 |
 | Generated programs that write a file and read it back, run with the monitor | 75 | 1,000 | 10,000 |
 | Of those, also compiled and run by GnuCOBOL | 6 | 40 | 200 |
 | Generated programs with an UNTRUSTED record, VALIDATE and a discriminated REDEFINES, run with the monitor | 75 | 1,000 | 10,000 |
 | Of those, also compiled and run by GnuCOBOL | 6 | 40 | 200 |
+| Programs cut into copybooks at random, compared with themselves whole | 150 | 2,000 | 20,000 |
 | Lines of the long program | 3,138 | 31,327 | 153,462 |
 | Depth of nesting tried | 40 | 150 | 2,000 (refused at 200) |
 | Elements of the large tables | 10,000 | 250,000 | 1,000,000 |
 
 - **Fuzzing.** Every damaged source gets a translation or an error with
   a line; none makes COBOL Neo panic, and no translation makes the
-  reference interpreter panic. At strong: 48,992 translated, 351,008
+  reference interpreter panic. The damage includes COPY statements,
+  with and without REPLACING, of copybooks that are sound, damaged,
+  missing, or copy themselves. At strong: 43,415 translated, 356,585
   refused, 0 panics.
 - **Soundness.** The reference interpreter records what a run does:
   stores that drop digits, reads of storage never set, FILE STATUS left
@@ -484,6 +555,22 @@ default; `medium`; `strong`). All three were run on 2026-12-05 and pass.
   leaves an item validated, an INVALID branch taken as validated, a
   discriminator still tested after its IF) were each found by this test
   within the first ten programs.
+- **COPY.** A program is cut into copybooks: runs of its lines are taken
+  out at random and a COPY left in their place, twice over, so that
+  copybooks come to hold COPY statements; half of the copybooks have a
+  word changed for a stand-in that REPLACING puts back. The programs are
+  those of the three generators above and the written ones. Cut and
+  whole, a program must be translated to the same COBOL, with a source
+  map that leads to the same lines, the same findings at the same lines,
+  and the same run with the same events seen at the same lines; or be
+  refused for the same reason at the same line. (The message of a
+  generated subscript check names its line, and so differs: `44` whole,
+  `8 of CUT3` cut.) At strong, 20,000 programs were cut into 78,069
+  copybooks, 28,492 of them copied with REPLACING and 16,064 from inside
+  a copybook; 19,778 were translated alike, with 365,408 findings, and
+  222 refused alike. This shows that COPY changes nothing where the text
+  is the same. It says nothing of text that REPLACING makes differ in
+  more than one word, which the 12 phrases of `tests/copy.rs` cover.
 - **Scale.** The long program is checked and translated in about 10
   seconds at strong (153,462 lines), and run in about 1.
 
@@ -496,8 +583,12 @@ got a finding but no check; a loop with nothing in it never reached the
 interpreter's limit; nesting had no limit; the sixth difference from
 GnuCOBOL below; a FILE STATUS left unread inside a loop was hidden by
 one left unread before the loop; a VALIDATE of a record never set was
-not reported as reading it; and a numeric item of an unvalidated record
-could be compared, and the run then took for a number what was not one.
+not reported as reading it; a numeric item of an unvalidated record
+could be compared, and the run then took for a number what was not one;
+and a paragraph that performs itself from inside many nested statements
+ran the interpreter out of stack before the limit on PERFORM stopped it
+(the interpreter now counts statements one inside the other, and runs on
+a stack of its own).
 
 ### Three systems
 
@@ -599,6 +690,10 @@ items carries a sign of F from an unsigned source into a signed receiver.
   that size fares. Speed has been measured on that program only.
 - GnuCOBOL versions other than 3.2.0, and `-std` settings other than
   `default`.
+- COPY as the IBM compiler carries it out. The rules were taken from its
+  Language Reference; what was compared is GnuCOBOL's own COPY, on the
+  programs of `tests/copy.rs`. Copybooks in a z/OS library, and names
+  told apart by their first eight characters only, have not been tried.
 - The interpreter does not define MOVE of data that is not numeric into a
   numeric item, nor a subscript out of range with no generated check: it
   stops and says so.
@@ -616,9 +711,9 @@ items carries a sign of F from an unsigned source into a signed receiver.
   theorem about all programs (that the analysis is sound), which needs
   the semantics written out in it first; that is not started, and is not
   planned before the language stops moving.
-- **1.1.** First, what real programs cannot do without: COPY, sections
-  in the PROCEDURE DIVISION, USAGE COMP and BINARY, CALL and the LINKAGE
-  SECTION. Then: procedures with typed arguments and local variables;
+- **1.1.** First, what real programs cannot do without: COPY (done, see
+  above), then sections in the PROCEDURE DIVISION, USAGE COMP and BINARY,
+  CALL and the LINKAGE SECTION. Then: procedures with typed arguments and local variables;
   typed module imports in place of COPY; free-format source; a date type;
   a CRYPTO statement switched by policy, with a key-handle type, expanding
   to ICSF and PKCS #11; a unit-test facility.

@@ -395,6 +395,9 @@ pub struct Program {
     pub comments: Vec<(Line, String)>,
     /// Lines with text after column 72 that is not a sequence number, and is not read.
     pub cut: Vec<Line>,
+    /// Where each line was written, when COPY brought copybooks in: the
+    /// lines of a program are then numbered through the text put together.
+    pub sources: crate::copy::Sources,
     /// Bytes of storage: file records, then WORKING-STORAGE.
     pub storage: usize,
     pub next_stmt_id: usize,

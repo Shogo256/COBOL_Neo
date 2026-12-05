@@ -80,12 +80,31 @@ fn seed(dir: &Path, inputs: &[(&str, &[u8])]) {
 
 /// Compile COBOL with GnuCOBOL and run it in `dir`.
 pub fn run_cobol(cobol: &str, dir: &Path, inputs: &[(&str, &[u8])]) -> Ran {
+    run_cobol_with(cobol, dir, inputs, &[])
+}
+
+/// The same for COBOL that has COPY statements, which GnuCOBOL carries out
+/// itself: the copybooks are put where it looks for them.
+pub fn run_cobol_with(
+    cobol: &str,
+    dir: &Path,
+    inputs: &[(&str, &[u8])],
+    books: &[(&str, &str)],
+) -> Ran {
     let c = cobc();
     seed(dir, inputs);
     std::fs::write(dir.join("prog.cob"), cobol).expect("write the COBOL");
     let mut cmd = Command::new(&c.bin);
     cmd.current_dir(dir)
         .args(["-x", "-std=default", "-o", "prog", "prog.cob"]);
+    if !books.is_empty() {
+        let lib = dir.join("prog-books");
+        std::fs::create_dir_all(&lib).expect("create a directory for the copybooks");
+        for (name, text) in books {
+            std::fs::write(lib.join(format!("{}.cpy", name)), text).expect("write a copybook");
+        }
+        cmd.args(["-I", "prog-books"]);
+    }
     if let Some(l) = &c.libdir {
         cmd.arg("-Q").arg(format!("-Wl,-rpath,{}", l));
     }
@@ -253,5 +272,64 @@ pub fn differential_at(name: &str, src: &str, inputs: &[(&str, &[u8])], level: L
     let reference = run_reference(&built.lowered, &rd, inputs);
     let gnu = run_cobol(&built.output.cobol, &gd, inputs);
     assert_same(name, &reference, &gnu);
+    reference
+}
+
+/// The copybooks of a test as a library.
+pub fn library(books: &[(&str, &str)]) -> cobol_neo::copy::Books {
+    cobol_neo::copy::Books(
+        books
+            .iter()
+            .map(|(n, t)| (n.to_string(), t.to_string()))
+            .collect(),
+    )
+}
+
+/// A source with COPY statements, in plain COBOL: translated with its
+/// copybooks, then run three ways, which must agree. The translation runs
+/// in the reference interpreter and under GnuCOBOL; and the source as it
+/// stands is compiled by GnuCOBOL, which carries out the COPY statements
+/// itself.
+pub fn differential_books(
+    name: &str,
+    src: &str,
+    books: &[(&str, &str)],
+    inputs: &[(&str, &[u8])],
+) -> Ran {
+    let options = cobol_neo::diag::Options::new(Level::Warn);
+    let built = match cobol_neo::build_in(src, name, &library(books), &options) {
+        Ok(b) => b,
+        Err(d) => panic!(
+            "{}: not translated:\n{}",
+            name,
+            d.iter()
+                .map(|d| d.render(name))
+                .collect::<Vec<_>>()
+                .join("\n")
+        ),
+    };
+    assert!(
+        !built.output.cobol.to_ascii_uppercase().contains(" COPY "),
+        "{}: a COPY is left in the translation",
+        name
+    );
+    let dir = workdir(name);
+    let (rd, gd, od) = (
+        dir.join("reference"),
+        dir.join("gnucobol"),
+        dir.join("original"),
+    );
+    for d in [&rd, &gd, &od] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let reference = run_reference(&built.lowered, &rd, inputs);
+    let gnu = run_cobol(&built.output.cobol, &gd, inputs);
+    assert_same(name, &reference, &gnu);
+    let original = run_cobol_with(src, &od, inputs, books);
+    assert_same(
+        &format!("{} (the source, with GnuCOBOL's own COPY)", name),
+        &reference,
+        &original,
+    );
     reference
 }

@@ -828,3 +828,168 @@ fn the_rounding_gnucobol_skips_is_reported_and_can_be_kept() {
     let o = cobneo(&dir, &["check", &repo("tests/programs/rounding.cbl")]);
     assert!(!err(&o).contains("NEO-GNUCOBOL"), "{}", err(&o));
 }
+
+// ---- COPY ----
+
+const COPY_MAIN: &str = "\
+\x20      IDENTIFICATION DIVISION.
+       PROGRAM-ID. COPYCLI.
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       COPY ACCT REPLACING ==:P:== BY ==WS==.
+       COPY limits OF SHARED.
+       PROCEDURE DIVISION.
+       MAIN-PARA.
+           MOVE 12 TO WS-ID.
+           COPY \"show.txt\".
+           STOP RUN.
+";
+
+/// The source in `src/`, ACCT beside it, the rest in two other places.
+fn copy_tree(dir: &Path) {
+    for d in ["src", "books/SHARED", "more"] {
+        std::fs::create_dir_all(dir.join(d)).unwrap();
+    }
+    std::fs::write(dir.join("src/main.cbl"), COPY_MAIN).unwrap();
+    std::fs::write(
+        dir.join("src/ACCT.cpy"),
+        "       01  :P:-ID              PIC 9(4).\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("books/SHARED/LIMITS.cbl"),
+        "       01  LIMIT-TOP           PIC 9(2) VALUE 50.\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("more/show.txt"),
+        "           DISPLAY WS-ID \" \" LIMIT-TOP.\n           ADD 60 TO LIMIT-TOP.\n",
+    )
+    .unwrap();
+}
+
+#[test]
+fn copybooks_are_found_beside_the_source_and_where_i_says() {
+    let dir = common::workdir("cli-copy");
+    copy_tree(&dir);
+    let o = cobneo(
+        &dir,
+        &["run", "src/main.cbl", "-I", "books", "--copy-dir", "more"],
+    );
+    assert!(o.status.success(), "{}", err(&o));
+    assert_eq!(out(&o), "0012 50\n");
+    // The finding is in the copybook, under its path, with the COPY named.
+    let e = err(&o);
+    assert!(
+        e.contains("more/show.txt:2: warning[NEO1]: ")
+            && e.contains("\n    copied by src/main.cbl:10\n")
+            && e.contains("src/main.cbl: 0 errors, 1 warning, 0 notes"),
+        "{}",
+        e
+    );
+    // -IDIR in one word; and the map names the file of each line.
+    let o = cobneo(
+        &dir,
+        &[
+            "build",
+            "src/main.cbl",
+            "-Ibooks",
+            "-I",
+            "more",
+            "-o",
+            "out.cob",
+        ],
+    );
+    assert!(o.status.success(), "{}", err(&o));
+    let cobol = std::fs::read_to_string(dir.join("out.cob")).unwrap();
+    assert!(!cobol.contains(" COPY "), "{}", cobol);
+    let map = json(&std::fs::read_to_string(dir.join("out.cob.map.json")).unwrap());
+    let lines = map.get("lines").arr();
+    let at = |needle: &str| {
+        let i = cobol
+            .lines()
+            .position(|l| l.contains(needle))
+            .unwrap_or_else(|| panic!("{} is not in the translation", needle));
+        &lines[i]
+    };
+    assert_eq!(at("01  WS-ID").get("file").str(), "src/ACCT.cpy");
+    assert_eq!(at("01  WS-ID").get("source").num(), 1.0);
+    assert_eq!(
+        at("01  LIMIT-TOP").get("file").str(),
+        "books/SHARED/LIMITS.cbl"
+    );
+    assert_eq!(at("ADD 60 TO LIMIT-TOP").get("file").str(), "more/show.txt");
+    assert_eq!(at("ADD 60 TO LIMIT-TOP").get("source").num(), 2.0);
+    assert_eq!(at("STOP RUN").get("source").num(), 11.0);
+    // What GnuCOBOL makes of the translation is what the interpreter did.
+    let ran = common::run_cobol(&cobol, &common::workdir("cli-copy-run"), &[]);
+    assert_eq!(String::from_utf8_lossy(&ran.stdout), "0012 50\n");
+}
+
+#[test]
+fn a_copybook_that_is_not_found_stops_every_command() {
+    let dir = common::workdir("cli-copy-missing");
+    copy_tree(&dir);
+    for cmd in ["check", "build", "run", "cbom"] {
+        // LIMITS is in books/SHARED, and books was not given.
+        let o = cobneo(&dir, &[cmd, "src/main.cbl", "-I", "more"]);
+        assert_eq!(o.status.code(), Some(1), "{}", cmd);
+        let e = err(&o);
+        assert!(
+            e.contains(
+                "src/main.cbl:6: error[NEO-SYNTAX]: COPY limits OF SHARED: the copybook was not found (looked in src, more, "
+            ) && e.contains("\n    fix: say where the copybooks are with -I DIR"),
+            "{}: {}",
+            cmd,
+            e
+        );
+        assert_eq!(out(&o), "", "{}", cmd);
+    }
+    assert!(!dir.join("src/main.cob").exists());
+    let o = cobneo(&dir, &["check", "src/main.cbl", "-I"]);
+    assert_eq!(o.status.code(), Some(2));
+}
+
+#[test]
+fn cbom_reads_the_copybooks_too() {
+    let dir = common::workdir("cli-copy-cbom");
+    std::fs::create_dir_all(dir.join("books")).unwrap();
+    for name in ["one.cbl", "two.cbl"] {
+        std::fs::write(
+            dir.join(name),
+            "       IDENTIFICATION DIVISION.\n       PROGRAM-ID. HASHES.\n       PROCEDURE DIVISION.\n       MAIN-PARA.\n           CALL 'CSNBSAE' USING A B.\n           COPY HASHING.\n           STOP RUN.\n",
+        )
+        .unwrap();
+    }
+    std::fs::write(
+        dir.join("books/HASHING.cpy"),
+        "      * One-way hash.\n           CALL \"CSNBOWH\" USING A B.\n",
+    )
+    .unwrap();
+    let o = cobneo(&dir, &["cbom", "one.cbl", "two.cbl", "-I", "books"]);
+    assert!(o.status.success(), "{}", err(&o));
+    let bom = json(&out(&o));
+    let comps = bom.get("components").arr();
+    let names: Vec<&str> = comps.iter().map(|c| c.get("name").str()).collect();
+    assert_eq!(names, ["CSNBOWH", "CSNBSAE"]);
+    let places = |c: &Json| -> Vec<(String, f64)> {
+        c.get("evidence")
+            .get("occurrences")
+            .arr()
+            .iter()
+            .map(|o| (o.get("location").str().to_string(), o.get("line").num()))
+            .collect()
+    };
+    // The call in the copybook is listed once, at the copybook, though
+    // two sources copy it; the call in the sources once for each.
+    assert_eq!(places(&comps[0]), [("books/HASHING.cpy".to_string(), 2.0)]);
+    assert_eq!(
+        places(&comps[1]),
+        [("one.cbl".to_string(), 5.0), ("two.cbl".to_string(), 5.0)]
+    );
+    let (ok, said) = cyclonedx_validates(&dir, &{
+        std::fs::write(dir.join("bom.json"), out(&o)).unwrap();
+        "bom.json".to_string()
+    });
+    assert!(ok, "{}", said);
+}

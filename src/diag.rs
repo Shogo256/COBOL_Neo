@@ -94,6 +94,11 @@ pub struct Diag {
     pub msg: String,
     /// How to put it right. Empty when there is nothing to suggest.
     pub fix: String,
+    /// The copybook the line is in. None: the line is in the source itself.
+    pub file: Option<String>,
+    /// For a line in a copybook, the line of the source whose COPY brought
+    /// the copybook in.
+    pub copied_at: Option<u32>,
 }
 
 impl Diag {
@@ -104,6 +109,8 @@ impl Diag {
             code: SYNTAX,
             msg: msg.into(),
             fix: String::new(),
+            file: None,
+            copied_at: None,
         }
     }
 
@@ -114,6 +121,8 @@ impl Diag {
             code: UNSUPPORTED,
             msg: format!("unsupported in COBOL Neo 1.0: {}", what.into()),
             fix: String::new(),
+            file: None,
+            copied_at: None,
         }
     }
 
@@ -134,8 +143,15 @@ impl Diag {
         };
         let mut s = format!(
             "{}:{}: {}[{}]: {}",
-            file, self.line, sev, self.code, self.msg
+            self.file.as_deref().unwrap_or(file),
+            self.line,
+            sev,
+            self.code,
+            self.msg
         );
+        if let (Some(_), Some(at)) = (&self.file, self.copied_at) {
+            s.push_str(&format!("\n    copied by {}:{}", file, at));
+        }
         if !self.fix.is_empty() {
             s.push_str(&format!("\n    fix: {}", self.fix));
         }

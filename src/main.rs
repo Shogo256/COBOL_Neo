@@ -4,8 +4,9 @@
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use cobol_neo::copy::Dirs;
 use cobol_neo::diag::{Diag, Level, Options, Sev};
-use cobol_neo::{build_with, cbom, check_source_with, emit, interp};
+use cobol_neo::{build_in, cbom, check_source_in, emit, interp};
 
 const HELP: &str = "\
 cobneo: COBOL Neo, a superset of COBOL that compiles to plain COBOL
@@ -27,6 +28,13 @@ LEVEL is one of:
   strict-new  findings are errors in a program marked NEO, warnings elsewhere
   strict      every finding is an error
 
+-I DIR (every command; may be given more than once)
+  Where the copybooks that COPY names are. The directory of the source is
+  looked in first, then each DIR in the order given, for the name as
+  written, in upper case and in lower case, alone and with .cpy, .cbl or
+  .cob. With COPY name OF library, library is a directory inside those. A
+  copybook that is not found is an error.
+
 --keep-gnucobol-behaviour (check, build, run)
   GnuCOBOL 3.2 gets two things wrong that COBOL Neo knows of: it does not
   round ADD or SUBTRACT into a COMP-3 item with ROUNDED and no MODE, and it
@@ -43,7 +51,18 @@ struct Args {
     files: Vec<String>,
     out: Option<String>,
     map: Option<String>,
+    copy_dirs: Vec<PathBuf>,
     options: Options,
+}
+
+/// Where the copybooks of a source are looked for.
+fn library(a: &Args, file: &str) -> Dirs {
+    let mut dirs = vec![Path::new(file)
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_default()];
+    dirs.extend(a.copy_dirs.iter().cloned());
+    Dirs(dirs)
 }
 
 fn parse_args(args: &[String]) -> Result<Args, String> {
@@ -51,6 +70,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
         files: Vec::new(),
         out: None,
         map: None,
+        copy_dirs: Vec::new(),
         options: Options::new(Level::Warn),
     };
     let mut it = args.iter();
@@ -63,6 +83,8 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
         match arg.as_str() {
             "-o" | "--output" => a.out = Some(value("-o")?),
             "--map" => a.map = Some(value("--map")?),
+            "-I" | "--copy-dir" => a.copy_dirs.push(PathBuf::from(value("-I")?)),
+            s if s.starts_with("-I") && s.len() > 2 => a.copy_dirs.push(PathBuf::from(&s[2..])),
             "--level" => {
                 let v = value("--level")?;
                 a.options.level = Level::parse(&v)
@@ -124,7 +146,7 @@ fn run(cmd: &str, a: &Args) -> Result<bool, String> {
     match cmd {
         "check" => {
             let file = one_file(a)?;
-            match check_source_with(&read(file)?, &a.options) {
+            match check_source_in(&read(file)?, &library(a, file), &a.options) {
                 Ok(c) => Ok(report(file, &c.analysis.diags)),
                 Err(d) => Ok(report(file, &[d])),
             }
@@ -140,7 +162,7 @@ fn run(cmd: &str, a: &Args) -> Result<bool, String> {
                 }
             });
             let map = a.map.clone().unwrap_or_else(|| format!("{}.map.json", out));
-            match build_with(&read(file)?, file, &a.options) {
+            match build_in(&read(file)?, file, &library(a, file), &a.options) {
                 Ok(b) => {
                     report(file, &b.diags);
                     std::fs::write(&out, &b.output.cobol).map_err(|e| format!("{}: {}", out, e))?;
@@ -158,7 +180,7 @@ fn run(cmd: &str, a: &Args) -> Result<bool, String> {
         }
         "run" => {
             let file = one_file(a)?;
-            match build_with(&read(file)?, file, &a.options) {
+            match build_in(&read(file)?, file, &library(a, file), &a.options) {
                 Ok(b) => {
                     report(file, &b.diags);
                     let dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
@@ -186,7 +208,7 @@ fn run(cmd: &str, a: &Args) -> Result<bool, String> {
             let mut sources = Vec::new();
             let mut failed = false;
             for f in &a.files {
-                match cbom::scan(&read(f)?) {
+                match cbom::scan_in(&read(f)?, &library(a, f)) {
                     Ok(found) => sources.push((f.clone(), found)),
                     Err(d) => failed |= report(f, &[d]),
                 }

@@ -29,6 +29,8 @@ pub struct Token {
     /// Upper case, for words and pictures.
     pub up: String,
     pub line: u32,
+    /// Written with nothing between it and the token before it.
+    pub glued: bool,
 }
 
 #[derive(Debug)]
@@ -49,9 +51,31 @@ struct OpenLit {
     quote: char,
     text: String,
     line: u32,
+    glued: bool,
 }
 
 pub fn lex(src: &str) -> Result<Lexed, Diag> {
+    lex_cols(src, Some(72))
+}
+
+/// The same, with no limit at column 72: for the text COPY ... REPLACING
+/// puts together, whose lines may have grown.
+pub fn lex_wide(src: &str) -> Result<Lexed, Diag> {
+    lex_cols(src, None)
+}
+
+/// Give the tokens read since `from` their place: the first touches the
+/// token before it or not, the others (a period after a picture) do.
+fn settle(toks: &mut [Token], from: &mut usize, glued: bool) -> bool {
+    let pushed = *from < toks.len();
+    for (k, t) in toks.iter_mut().enumerate().skip(*from) {
+        t.glued = k > *from || glued;
+    }
+    *from = toks.len();
+    pushed
+}
+
+fn lex_cols(src: &str, limit: Option<usize>) -> Result<Lexed, Diag> {
     let mut toks: Vec<Token> = Vec::new();
     let mut comments = Vec::new();
     let mut cut = Vec::new();
@@ -77,7 +101,7 @@ pub fn lex(src: &str) -> Result<Lexed, Diag> {
             continue;
         }
         let ind = chars[6];
-        if chars.len() > 72 && ind != '*' && ind != '/' {
+        if limit.is_some() && chars.len() > 72 && ind != '*' && ind != '/' {
             // Columns 73 to 80 are for a sequence number or a name: one
             // word of up to eight characters. Anything else there is text
             // of the program that will not be read.
@@ -95,7 +119,7 @@ pub fn lex(src: &str) -> Result<Lexed, Diag> {
                 cut.push(ln);
             }
         }
-        let end = chars.len().min(72);
+        let end = chars.len().min(limit.unwrap_or(usize::MAX));
         let area: Vec<char> = chars[7.min(end)..end].to_vec();
         let mut i = 0usize;
         match ind {
@@ -143,8 +167,16 @@ pub fn lex(src: &str) -> Result<Lexed, Diag> {
             }
         }
 
+        let mut from = toks.len();
+        let mut glued = false;
+        // Where the last token of this line ended.
+        let mut tok_end: Option<usize> = None;
         loop {
+            if settle(&mut toks, &mut from, glued) {
+                tok_end = Some(i);
+            }
             if let Some(mut o) = open.take() {
+                glued = o.glued;
                 // Inside a literal.
                 let mut closed = false;
                 while i < area.len() {
@@ -168,6 +200,7 @@ pub fn lex(src: &str) -> Result<Lexed, Diag> {
                         up: String::new(),
                         text: o.text,
                         line: o.line,
+                        glued: false,
                     });
                 } else {
                     // The literal runs to column 72 and goes on in the next line.
@@ -185,10 +218,18 @@ pub fn lex(src: &str) -> Result<Lexed, Diag> {
             if i >= area.len() {
                 break;
             }
+            glued = tok_end == Some(i);
             let c = area[i];
+            if expect_pic && c == '=' && i + 1 < area.len() && area[i + 1] == '=' {
+                // PIC as the last word of pseudo-text: no picture follows.
+                expect_pic = false;
+            }
             if expect_pic {
                 let start = i;
-                while i < area.len() && area[i] != ' ' {
+                while i < area.len()
+                    && area[i] != ' '
+                    && !(area[i] == '=' && i + 1 < area.len() && area[i + 1] == '=')
+                {
                     i += 1;
                 }
                 let mut s: String = area[start..i].iter().collect();
@@ -199,6 +240,7 @@ pub fn lex(src: &str) -> Result<Lexed, Diag> {
                         text: s,
                         up,
                         line: ln,
+                        glued: false,
                     });
                     continue;
                 }
@@ -216,6 +258,7 @@ pub fn lex(src: &str) -> Result<Lexed, Diag> {
                     text: s,
                     up,
                     line: ln,
+                    glued: false,
                 });
                 if dot {
                     toks.push(Token {
@@ -223,6 +266,7 @@ pub fn lex(src: &str) -> Result<Lexed, Diag> {
                         text: ".".into(),
                         up: String::new(),
                         line: ln,
+                        glued: false,
                     });
                 }
                 continue;
@@ -237,6 +281,7 @@ pub fn lex(src: &str) -> Result<Lexed, Diag> {
                     quote: c,
                     text: String::new(),
                     line: ln,
+                    glued: tok_end == Some(i),
                 });
                 i += 1;
                 continue;
@@ -261,6 +306,7 @@ pub fn lex(src: &str) -> Result<Lexed, Diag> {
                         up: s.clone(),
                         text: s,
                         line: ln,
+                        glued: false,
                     });
                     continue;
                 }
@@ -285,6 +331,7 @@ pub fn lex(src: &str) -> Result<Lexed, Diag> {
                     text: s,
                     up,
                     line: ln,
+                    glued: false,
                 });
                 continue;
             }
@@ -303,6 +350,7 @@ pub fn lex(src: &str) -> Result<Lexed, Diag> {
                             up: s.clone(),
                             text: s,
                             line: ln,
+                            glued: false,
                         });
                         continue;
                     }
@@ -318,6 +366,8 @@ pub fn lex(src: &str) -> Result<Lexed, Diag> {
                 '*' if two == "**" => (Tk::Op, 2),
                 '<' if two == "<=" || two == "<>" => (Tk::Op, 2),
                 '>' if two == ">=" => (Tk::Op, 2),
+                // The delimiter of pseudo-text in COPY ... REPLACING.
+                '=' if two == "==" => (Tk::Op, 2),
                 '=' | '+' | '-' | '*' | '/' | '<' | '>' => (Tk::Op, 1),
                 _ => (Tk::Other, 1),
             };
@@ -328,8 +378,10 @@ pub fn lex(src: &str) -> Result<Lexed, Diag> {
                 up: text.clone(),
                 text,
                 line: ln,
+                glued: false,
             });
         }
+        settle(&mut toks, &mut from, glued);
     }
     if let Some(o) = open {
         return Err(Diag::syntax(o.line, "a literal is not closed"));
@@ -339,6 +391,7 @@ pub fn lex(src: &str) -> Result<Lexed, Diag> {
         text: String::new(),
         up: String::new(),
         line: last_line,
+        glued: false,
     });
     Ok(Lexed {
         toks,
@@ -409,6 +462,71 @@ mod tests {
         assert_eq!(l.toks[1].kind, Tk::Str);
         assert_eq!(l.toks[1].text, format!("{}{}", "A".repeat(52), "TAIL"));
         assert!(lex("           DISPLAY \"open\n           STOP RUN.\n").is_err());
+    }
+
+    #[test]
+    fn tokens_know_whether_they_touch_the_one_before() {
+        // What COPY ... REPLACING needs to put parts of words together.
+        let l = lex("       01  :T:-A, B PIC X(5). MOVE (\"x\") TO C").unwrap();
+        let got: Vec<(&str, bool)> = l.toks.iter().map(|t| (t.text.as_str(), t.glued)).collect();
+        assert_eq!(
+            got,
+            [
+                ("01", false),
+                (":", false),
+                ("T", true),
+                (":", true),
+                ("-", true),
+                ("A", true),
+                ("B", false),
+                ("PIC", false),
+                ("X(5)", false),
+                (".", true),
+                ("MOVE", false),
+                ("(", false),
+                ("x", true),
+                (")", true),
+                ("TO", false),
+                ("C", false),
+                ("", false),
+            ]
+        );
+    }
+
+    #[test]
+    fn pseudo_text_delimiters() {
+        let k = kinds("       COPY B REPLACING ==PIC== BY ==PIC X(2)== ==A== BY ====.");
+        let texts: Vec<&str> = k.iter().map(|(_, t)| t.as_str()).collect();
+        assert_eq!(
+            texts,
+            [
+                "COPY",
+                "B",
+                "REPLACING",
+                "==",
+                "PIC",
+                "==",
+                "BY",
+                "==",
+                "PIC",
+                "X(2)",
+                "==",
+                "==",
+                "A",
+                "==",
+                "BY",
+                "==",
+                "==",
+                ".",
+                ""
+            ]
+        );
+        assert_eq!(k[9].0, Tk::Pic);
+        // Text that REPLACING put together has no column 72.
+        let wide = format!("       MOVE A TO B.{}MOVE C TO D.", " ".repeat(80));
+        assert_eq!(lex(&wide).unwrap().toks.len(), 6);
+        assert_eq!(lex_wide(&wide).unwrap().toks.len(), 11);
+        assert!(lex_wide(&wide).unwrap().cut.is_empty());
     }
 
     #[test]

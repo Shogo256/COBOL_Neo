@@ -10,8 +10,11 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct MapLine {
-    /// The line of the source this came from; 0 for a line with no origin.
+    /// The line this came from, in the file it was written in; 0 for a
+    /// line with no origin.
     pub source: u32,
+    /// The copybook that line is in. None: the source itself.
+    pub file: Option<String>,
     /// "source": carried over. "generated": written by COBOL Neo for a Neo
     /// construct on that line. "comment": a comment carried over.
     /// "structure": a header COBOL Neo writes around the program.
@@ -372,7 +375,12 @@ pub fn emit(p: &Program, source_name: &str) -> Output {
 impl<'a> E<'a> {
     fn raw(&mut self, line: String, source: u32, kind: &'static str) {
         self.lines.push(line);
-        self.map.push(MapLine { source, kind });
+        let at = self.p.sources.locate(source);
+        self.map.push(MapLine {
+            source: at.line,
+            file: at.file,
+            kind,
+        });
     }
 
     /// Comments of the source that come before `upto`.
@@ -893,10 +901,15 @@ pub fn map_json(o: &Output, source: &str, generated: &str) -> String {
     s.push_str(&format!("  \"generated\": {},\n", json_string(generated)));
     s.push_str("  \"lines\": [\n");
     for (i, m) in o.map.iter().enumerate() {
+        let file = match &m.file {
+            Some(f) => format!("\"file\": {}, ", json_string(f)),
+            None => String::new(),
+        };
         s.push_str(&format!(
-            "    {{\"generated\": {}, \"source\": {}, \"kind\": {}}}{}\n",
+            "    {{\"generated\": {}, \"source\": {}, {}\"kind\": {}}}{}\n",
             i + 1,
             m.source,
+            file,
             json_string(m.kind),
             if i + 1 == o.map.len() { "" } else { "," }
         ));

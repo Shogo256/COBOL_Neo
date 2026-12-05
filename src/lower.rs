@@ -367,7 +367,7 @@ fn plain(ts: Vec<Target>) -> Vec<Target> {
 }
 
 /// The text a generated check displays before it stops the program.
-pub fn guard_message(g: &Guard, line: Line) -> String {
+pub fn guard_message(g: &Guard, line: &str) -> String {
     let sub = if g.off == 0 {
         g.var.text.clone()
     } else {
@@ -419,7 +419,10 @@ fn guard(p: &mut Program, g: &Guard, line: Line) -> Stmt {
     let body = vec![
         p.new_stmt(
             line,
-            S::Display(message_parts(&guard_message(g, line)), false),
+            S::Display(
+                message_parts(&guard_message(g, &p.sources.show(line))),
+                false,
+            ),
         ),
         p.new_stmt(line, S::ReturnCode(GUARD_RETURN_CODE)),
         p.new_stmt(line, S::StopRun),

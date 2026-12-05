@@ -381,9 +381,13 @@ pub fn check_with(p: &Program, options: &Options) -> Analysis {
             code: crate::diag::SYNTAX,
             msg: "this line has text after column 72 that does not look like a sequence number (it runs on from column 72, or is more than one word of eight characters, or ends in a period or has a quotation mark). Columns 73 and after are not read, in COBOL Neo as in any fixed-format COBOL, so the line was cut at column 72".into(),
             fix: "break the line before column 73; if what starts in column 73 is a sequence number, this warning can be ignored".into(),
+            file: None,
+            copied_at: None,
         });
     }
     diags.sort_by(|a, b| (a.line, a.code, &a.msg).cmp(&(b.line, b.code, &b.msg)));
+    // Until here a line is a line of the text COPY put together.
+    let diags = diags.into_iter().map(|d| p.sources.place(d)).collect();
     Analysis {
         diags,
         guards: c.guards,
@@ -409,6 +413,8 @@ impl<'a> C<'a> {
             code: CHECKS[check - 1].0,
             msg,
             fix,
+            file: None,
+            copied_at: None,
         };
         if !self.diags.contains(&d) {
             self.diags.push(d);
@@ -422,6 +428,8 @@ impl<'a> C<'a> {
             code: CHECKS[check - 1].0,
             msg,
             fix: String::new(),
+            file: None,
+            copied_at: None,
         };
         if !self.diags.contains(&d) {
             self.diags.push(d);
@@ -517,6 +525,8 @@ impl<'a> C<'a> {
                         code: GNUCOBOL,
                         msg,
                         fix,
+                        file: None,
+                        copied_at: None,
                     };
                     if !self.diags.contains(&d) {
                         self.diags.push(d);
@@ -678,6 +688,8 @@ impl<'a> C<'a> {
                         code: GNUCOBOL,
                         msg,
                         fix,
+                        file: None,
+                        copied_at: None,
                     };
                     if !self.diags.contains(&d) {
                         self.diags.push(d);
@@ -2026,7 +2038,10 @@ impl<'a> C<'a> {
                 l0,
                 format!(
                     "{}: {} is not looked at before {} at line {} sets it again",
-                    w0, sn, what, line
+                    w0,
+                    sn,
+                    what,
+                    self.p.sources.show(line)
                 ),
                 format!(
                     "test {} after the statement (IF {} NOT = \"00\" ...)",
