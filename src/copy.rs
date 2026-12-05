@@ -10,8 +10,9 @@ use std::path::PathBuf;
 use crate::diag::Diag;
 use crate::lexer::{lex, lex_wide, Tk, Token};
 
-/// Where copybooks are found.
-pub trait Library {
+/// Where copybooks are found. (Sync: a source is read on a thread of its
+/// own, for the stack.)
+pub trait Library: Sync {
     /// The copybook of a name (and, with OF or IN, of a library): the name
     /// to report it under, and its text.
     fn find(&self, name: &str, library: Option<&str>) -> Option<(String, String)>;

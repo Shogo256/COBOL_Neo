@@ -43,15 +43,46 @@ pub fn check_source_with(src: &str, options: &Options) -> Result<Checked, Diag> 
     check_source_in(src, &copy::NoLibrary, options)
 }
 
+/// The stack a source is read, checked and translated on: room for
+/// statements nested as deep as the reader takes them
+/// (`parser::NEST_LIMIT`), whatever stack the caller has left.
+const STACK: usize = 512 * 1024 * 1024;
+
+/// Run on a stack of that size; on the caller's if there is no room for
+/// one.
+fn on_a_deep_stack<T: Send>(work: impl FnOnce() -> T + Send) -> T {
+    let mut work = Some(work);
+    let done = std::thread::scope(|s| {
+        match std::thread::Builder::new()
+            .stack_size(STACK)
+            .spawn_scoped(s, || {
+                let work = work.take().expect("not yet run");
+                work()
+            }) {
+            Ok(h) => match h.join() {
+                Ok(v) => Some(v),
+                Err(panic) => std::panic::resume_unwind(panic),
+            },
+            Err(_) => None,
+        }
+    });
+    match done {
+        Some(v) => v,
+        None => (work.take().expect("not yet run"))(),
+    }
+}
+
 /// The same, with the copybooks that COPY names found in a library.
 pub fn check_source_in(
     src: &str,
     library: &dyn copy::Library,
     options: &Options,
 ) -> Result<Checked, Diag> {
-    let program = parser::parse_in(src, library)?;
-    let analysis = check::check_with(&program, options);
-    Ok(Checked { program, analysis })
+    on_a_deep_stack(|| {
+        let program = parser::parse_in(src, library)?;
+        let analysis = check::check_with(&program, options);
+        Ok(Checked { program, analysis })
+    })
 }
 
 /// Translate a source to plain COBOL. With any error, the errors and
@@ -75,11 +106,13 @@ pub fn build_in(
     if checked.analysis.diags.iter().any(|d| d.sev == Sev::Error) {
         return Err(checked.analysis.diags);
     }
-    let lowered = lower::lower_with(&checked.program, &checked.analysis, options.keep_gnucobol);
-    let output = emit::emit(&lowered, source_name);
-    Ok(Built {
-        lowered,
-        output,
-        diags: checked.analysis.diags,
+    on_a_deep_stack(|| {
+        let lowered = lower::lower_with(&checked.program, &checked.analysis, options.keep_gnucobol);
+        let output = emit::emit(&lowered, source_name);
+        Ok(Built {
+            lowered,
+            output,
+            diags: checked.analysis.diags,
+        })
     })
 }

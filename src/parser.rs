@@ -13,8 +13,9 @@ use crate::reserved::is_reserved;
 
 type R<T> = Result<T, Diag>;
 
-const VERBS: [&str; 25] = [
+const VERBS: [&str; 26] = [
     "ACCEPT",
+    "DELETE",
     "MOVE",
     "COMPUTE",
     "ADD",
@@ -41,8 +42,7 @@ const VERBS: [&str; 25] = [
     "INITIALIZE",
 ];
 const NEO_VERBS: [&str; 2] = ["SET", "VALIDATE"];
-const UNSUPPORTED_VERBS: [&str; 25] = [
-    "DELETE",
+const UNSUPPORTED_VERBS: [&str; 24] = [
     "ENTRY",
     "EXEC",
     "EXECUTE",
@@ -94,6 +94,8 @@ struct P {
     file_names: HashMap<String, usize>,
     /// FILE STATUS names, resolved once the data division is read.
     status_names: Vec<(usize, String, Line)>,
+    /// RECORD KEY names with their qualifiers, resolved the same way.
+    key_names: Vec<(usize, String, Vec<String>, Line)>,
     /// DISCRIMINATED BY names, resolved the same way.
     disc_names: Vec<(ItemId, String, Line)>,
     /// The subject and operator of the last relation, for abbreviated ones.
@@ -129,6 +131,7 @@ pub fn parse_in(src: &str, library: &dyn Library) -> Result<Program, Diag> {
         cond_names: HashMap::new(),
         file_names: HashMap::new(),
         status_names: Vec::new(),
+        key_names: Vec::new(),
         disc_names: Vec::new(),
         abbrev: Vec::new(),
         nest: 0,
@@ -465,6 +468,9 @@ impl P {
             name: name.text.clone(),
             assign,
             line_sequential: false,
+            indexed: false,
+            random: false,
+            key: None,
             clauses: Vec::new(),
             status: None,
             fd_line: 0,
@@ -477,12 +483,17 @@ impl P {
         while self.tok().kind != Tk::Dot {
             if self.eat("ORGANIZATION") {
                 self.eat("IS");
+                if self.eat("INDEXED") {
+                    f.indexed = true;
+                    f.clauses.push("ORGANIZATION IS INDEXED".to_string());
+                    continue;
+                }
                 if self.eat("LINE") {
                     f.line_sequential = true;
                 }
                 if !self.eat("SEQUENTIAL") {
                     return self.unsupported(format!(
-                        "ORGANIZATION {} (only SEQUENTIAL and LINE SEQUENTIAL)",
+                        "ORGANIZATION {} (only SEQUENTIAL, LINE SEQUENTIAL and INDEXED)",
                         self.tok().up
                     ));
                 }
@@ -493,11 +504,37 @@ impl P {
             } else if self.eat("ACCESS") {
                 self.eat("MODE");
                 self.eat("IS");
+                if self.eat("RANDOM") {
+                    f.random = true;
+                    f.clauses.push("ACCESS MODE IS RANDOM".to_string());
+                    continue;
+                }
                 if !self.eat("SEQUENTIAL") {
-                    return self
-                        .unsupported(format!("ACCESS MODE {} (only SEQUENTIAL)", self.tok().up));
+                    return self.unsupported(format!(
+                        "ACCESS MODE {} (only SEQUENTIAL and RANDOM)",
+                        self.tok().up
+                    ));
                 }
                 f.clauses.push("ACCESS MODE IS SEQUENTIAL".to_string());
+            } else if self.is("RECORD") && (self.is_at(1, "KEY") || self.is_at(1, "IS")) {
+                self.i += 1;
+                self.eat("KEY");
+                self.eat("IS");
+                let l = self.line();
+                let n = self.word("the RECORD KEY item")?;
+                let mut quals = Vec::new();
+                while self.is_any(&["OF", "IN"]) {
+                    self.i += 1;
+                    quals.push(self.word("a qualifying name")?.text);
+                }
+                let mut written = format!("RECORD KEY IS {}", n.text);
+                for q in &quals {
+                    written.push_str(&format!(" OF {}", q));
+                }
+                f.clauses.push(written);
+                self.key_names.push((idx, n.text, quals, l));
+            } else if self.is("ALTERNATE") {
+                return self.unsupported("ALTERNATE RECORD KEY");
             } else if self.is("STATUS") || (self.is("FILE") && self.is_at(1, "STATUS")) {
                 self.eat("FILE");
                 self.i += 1;
@@ -512,6 +549,25 @@ impl P {
             }
         }
         self.expect_dot()?;
+        let has_key = self.key_names.iter().any(|k| k.0 == idx);
+        if f.indexed && !has_key {
+            return Err(Diag::syntax(
+                line,
+                format!(
+                    "{} is ORGANIZATION INDEXED and has no RECORD KEY",
+                    name.text
+                ),
+            ));
+        }
+        if !f.indexed && (has_key || f.random) {
+            return Err(Diag::syntax(
+                line,
+                format!(
+                    "{} has a RECORD KEY or ACCESS MODE RANDOM, which need ORGANIZATION INDEXED",
+                    name.text
+                ),
+            ));
+        }
         if self.file_names.insert(name.up.clone(), idx).is_some() {
             return Err(Diag::syntax(
                 line,
@@ -1257,6 +1313,15 @@ impl P {
             let it = &self.prog.items[id];
             let two = match it.kind {
                 Kind::Alnum => it.size == 2,
+                // Two characters under one name, each with its own too.
+                Kind::Group => {
+                    it.size == 2
+                        && self
+                            .prog
+                            .validate_set(id)
+                            .iter()
+                            .all(|&c| self.prog.items[c].usage == Usage::Display)
+                }
                 Kind::Num {
                     digits: 2,
                     scale: 0,
@@ -1277,6 +1342,51 @@ impl P {
                 item: id,
                 text: name,
                 quals: Vec::new(),
+                subs: Vec::new(),
+                line,
+                refmod: None,
+            });
+        }
+        for (f, name, quals, line) in std::mem::take(&mut self.key_names) {
+            let id = match self.lookup(&name, &quals, line)? {
+                Found::Item(id) => id,
+                Found::Cond(_) => {
+                    return Err(Diag::syntax(
+                        line,
+                        format!("{} is a condition name, not a RECORD KEY item", name),
+                    ))
+                }
+            };
+            let it = &self.prog.items[id];
+            // The key is taken as characters, whatever it is described
+            // as: only an item that is characters can be one here.
+            let characters = it.kind == Kind::Group || it.usage == Usage::Display;
+            if it.section != Section::File(f)
+                || !self.prog.dims(id).is_empty()
+                || !characters
+                || self.prog.in_redefinition(id)
+            {
+                return Err(Diag::syntax(
+                    line,
+                    format!(
+                        "the RECORD KEY {} must be an item of a record of {}, of USAGE DISPLAY, not in a table and not redefined",
+                        name, self.prog.files[f].name
+                    ),
+                ));
+            }
+            if self.prog.files[f].records.len() > 1 {
+                return Err(Diag::unsupported(
+                    line,
+                    format!(
+                        "more than one record description for the indexed file {}",
+                        self.prog.files[f].name
+                    ),
+                ));
+            }
+            self.prog.files[f].key = Some(Ref {
+                item: id,
+                text: name,
+                quals,
                 subs: Vec::new(),
                 line,
                 refmod: None,
@@ -2505,6 +2615,23 @@ impl P {
         matches!(o, Operand::Ref(r) if Some(r.item) == self.prog.return_code)
     }
 
+    /// INVALID KEY statements and NOT INVALID KEY statements, either or
+    /// both.
+    #[allow(clippy::type_complexity)]
+    fn invalid_key(&mut self) -> R<(Option<Vec<Stmt>>, Option<Vec<Stmt>>)> {
+        let (mut on, mut not) = (None, None);
+        if self.eat("INVALID") {
+            self.eat("KEY");
+            on = Some(self.block()?);
+        }
+        if self.is("NOT") && self.is_at(1, "INVALID") {
+            self.i += 2;
+            self.eat("KEY");
+            not = Some(self.block()?);
+        }
+        Ok((on, not))
+    }
+
     /// The program a CALL or CANCEL names: a literal, or an alphanumeric
     /// item that holds the name.
     fn call_target(&mut self, verb: &str) -> R<CallTarget> {
@@ -2764,13 +2891,39 @@ impl P {
                 } else {
                     None
                 };
-                if self.is_any(&["KEY", "INVALID"]) {
-                    return self
-                        .unsupported("READ with KEY or INVALID KEY (indexed and relative files)");
+                let (random, fname) = (
+                    self.prog.files[file].random,
+                    self.prog.files[file].name.clone(),
+                );
+                let mut key = None;
+                if self.is("KEY") {
+                    self.i += 1;
+                    self.eat("IS");
+                    let k = self.item_ref()?;
+                    let prime = self.prog.files[file].key.as_ref().map(|r| r.item);
+                    if !random || prime != Some(k.item) {
+                        return Err(Diag::syntax(
+                            line,
+                            format!(
+                                "READ {} KEY IS {}: KEY IS names the RECORD KEY of a file with ACCESS MODE RANDOM",
+                                fname, k.text
+                            ),
+                        ));
+                    }
+                    key = Some(k);
                 }
                 let mut at_end = None;
                 let mut not_at_end = None;
                 if self.is("END") || (self.is("AT") && self.is_at(1, "END")) {
+                    if random {
+                        return Err(Diag::syntax(
+                            line,
+                            format!(
+                                "READ {} ... AT END: with ACCESS MODE RANDOM a record is not found (INVALID KEY), not the end met",
+                                fname
+                            ),
+                        ));
+                    }
                     self.eat("AT");
                     self.i += 1;
                     at_end = Some(self.block()?);
@@ -2783,10 +2936,25 @@ impl P {
                     self.i += 1;
                     not_at_end = Some(self.block()?);
                 }
+                if self.is("INVALID") || (self.is("NOT") && self.is_at(1, "INVALID")) {
+                    if !random {
+                        return Err(Diag::syntax(
+                            line,
+                            format!(
+                                "READ {} ... INVALID KEY: only a file with ACCESS MODE RANDOM is read by its key",
+                                fname
+                            ),
+                        ));
+                    }
+                    let (on, not) = self.invalid_key()?;
+                    at_end = on;
+                    not_at_end = not;
+                }
                 self.eat("END-READ");
                 S::Read {
                     file,
                     into,
+                    key,
                     at_end,
                     not_at_end,
                 }
@@ -2798,12 +2966,34 @@ impl P {
                 } else {
                     None
                 };
-                if self.is_any(&["AFTER", "BEFORE", "INVALID", "AT", "END-OF-PAGE", "EOP"]) {
+                if self.is_any(&["AFTER", "BEFORE", "AT", "END-OF-PAGE", "EOP"]) {
                     return self.unsupported(format!("{} ... {}", verb, self.tok().up));
+                }
+                let indexed = match self.prog.items[rec.item].section {
+                    Section::File(f) => self.prog.files[f].indexed,
+                    _ => false,
+                };
+                let (mut invalid, mut not_invalid) = (None, None);
+                if self.is("INVALID") || (self.is("NOT") && self.is_at(1, "INVALID")) {
+                    if !indexed {
+                        return Err(Diag::syntax(
+                            line,
+                            format!(
+                                "{} {} ... INVALID KEY: the file is not ORGANIZATION INDEXED and has no key",
+                                verb, rec.text
+                            ),
+                        ));
+                    }
+                    (invalid, not_invalid) = self.invalid_key()?;
                 }
                 if verb == "WRITE" {
                     self.eat("END-WRITE");
-                    S::Write { rec, from }
+                    S::Write {
+                        rec,
+                        from,
+                        invalid,
+                        not_invalid,
+                    }
                 } else {
                     if let Section::File(f) = self.prog.items[rec.item].section {
                         if self.prog.files[f].line_sequential {
@@ -2814,7 +3004,49 @@ impl P {
                         }
                     }
                     self.eat("END-REWRITE");
-                    S::Rewrite { rec, from }
+                    S::Rewrite {
+                        rec,
+                        from,
+                        invalid,
+                        not_invalid,
+                    }
+                }
+            }
+            "DELETE" => {
+                if self.is("FILE") {
+                    return self.unsupported("DELETE FILE");
+                }
+                let file = self.file()?;
+                self.eat("RECORD");
+                let f = &self.prog.files[file];
+                let (indexed, random, fname) = (f.indexed, f.random, f.name.clone());
+                if !indexed {
+                    return Err(Diag::syntax(
+                        line,
+                        format!(
+                            "DELETE {}: only a record of an ORGANIZATION INDEXED file can be deleted",
+                            fname
+                        ),
+                    ));
+                }
+                let (mut invalid, mut not_invalid) = (None, None);
+                if self.is("INVALID") || (self.is("NOT") && self.is_at(1, "INVALID")) {
+                    if !random {
+                        return Err(Diag::syntax(
+                            line,
+                            format!(
+                                "DELETE {} ... INVALID KEY: with ACCESS MODE SEQUENTIAL the record deleted is the one last read, and no key is looked for",
+                                fname
+                            ),
+                        ));
+                    }
+                    (invalid, not_invalid) = self.invalid_key()?;
+                }
+                self.eat("END-DELETE");
+                S::Delete {
+                    file,
+                    invalid,
+                    not_invalid,
                 }
             }
             "CALL" => {

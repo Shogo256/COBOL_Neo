@@ -1408,16 +1408,16 @@ fn unsupported_program_structure() {
     }
     let files = Src {
         neo: false,
-        files: vec!["SELECT F ASSIGN TO \"f\" ORGANIZATION IS INDEXED RECORD KEY IS K."],
+        files: vec!["SELECT F ASSIGN TO \"f\" ORGANIZATION IS RELATIVE."],
         fd: vec!["FD  F.", "01  REC PIC X(10)."],
         data: vec!["01  A PIC 9."],
         body: vec!["STOP RUN."],
     };
     let d = check_source(&files.text(), Level::Warn)
         .err()
-        .expect("indexed files are refused");
+        .expect("relative files are refused");
     assert_eq!(d.code, UNSUPPORTED);
-    assert!(d.msg.contains("INDEXED"), "{}", d.msg);
+    assert!(d.msg.contains("ORGANIZATION RELATIVE"), "{}", d.msg);
 }
 
 #[test]

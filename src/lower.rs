@@ -293,13 +293,46 @@ impl<'a> L<'a> {
                 S::Read {
                     file,
                     into,
+                    key,
                     at_end,
                     not_at_end,
                 } => S::Read {
                     file,
                     into,
+                    key,
                     at_end: self.opt(p, at_end),
                     not_at_end: self.opt(p, not_at_end),
+                },
+                S::Write {
+                    rec,
+                    from,
+                    invalid,
+                    not_invalid,
+                } => S::Write {
+                    rec,
+                    from,
+                    invalid: self.opt(p, invalid),
+                    not_invalid: self.opt(p, not_invalid),
+                },
+                S::Rewrite {
+                    rec,
+                    from,
+                    invalid,
+                    not_invalid,
+                } => S::Rewrite {
+                    rec,
+                    from,
+                    invalid: self.opt(p, invalid),
+                    not_invalid: self.opt(p, not_invalid),
+                },
+                S::Delete {
+                    file,
+                    invalid,
+                    not_invalid,
+                } => S::Delete {
+                    file,
+                    invalid: self.opt(p, invalid),
+                    not_invalid: self.opt(p, not_invalid),
                 },
                 S::Call {
                     target,

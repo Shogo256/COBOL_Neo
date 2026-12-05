@@ -2177,6 +2177,38 @@ impl<'a> C<'a> {
         self.jumps.add(t, st);
     }
 
+    /// After a WRITE, REWRITE or DELETE: the statements of INVALID KEY run
+    /// with the status an error, those of NOT INVALID KEY with it "00".
+    fn keyed(
+        &mut self,
+        f: usize,
+        st: State,
+        invalid: &Option<Vec<Stmt>>,
+        not_invalid: &Option<Vec<Stmt>>,
+    ) -> State {
+        if invalid.is_none() && not_invalid.is_none() {
+            return st;
+        }
+        let status = self.p.files[f].status.as_ref().map(|r| r.item);
+        let mut done = st.clone();
+        let mut failed = st;
+        if let Some(si) = status {
+            done.status.insert(si, OK);
+            failed.status.insert(si, ERR);
+        }
+        let done = self.branch(not_invalid, &done);
+        let failed = match invalid {
+            Some(b) => self.walk_block(b, failed),
+            None if status.is_some() => failed,
+            // No INVALID KEY and no FILE STATUS: the run stops there.
+            None => State {
+                dead: true,
+                ..failed
+            },
+        };
+        join(&failed, &done)
+    }
+
     fn io(&mut self, f: usize, line: Line, what: String, st: &mut State) {
         self.io_sets(f, line, what, st, OK | ERR)
     }
@@ -2435,7 +2467,12 @@ impl<'a> C<'a> {
                 S::Close(l) => l
                     .iter()
                     .any(|f| self.p.files[*f].status.as_ref().map(hits).unwrap_or(false)),
-                S::Write { rec, from } | S::Rewrite { rec, from } => {
+                S::Delete { file, .. } => self.p.files[*file]
+                    .status
+                    .as_ref()
+                    .map(hits)
+                    .unwrap_or(false),
+                S::Write { rec, from, .. } | S::Rewrite { rec, from, .. } => {
                     (from.is_some() && hits(rec))
                         || match self.p.items[rec.item].section {
                             Section::File(f) => {
@@ -2884,17 +2921,44 @@ impl<'a> C<'a> {
                 into,
                 at_end,
                 not_at_end,
+                ..
             } => {
+                let random = self.p.files[*file].random;
+                // Read by key, the key is read out of the record area.
+                let key = self.p.files[*file]
+                    .key
+                    .clone()
+                    .filter(|_| random)
+                    .map(|k| Ref { line: s.line, ..k });
+                if let Some(k) = &key {
+                    self.read(k, &st, sid, true, Use::Other);
+                }
                 let what = format!("READ {}", self.p.files[*file].name);
-                self.io_sets(*file, s.line, what, &mut st, OK | END | ERR);
+                // By key there is no end to meet: a record is found, or it
+                // is not (an invalid key, which is one of the errors).
+                let can_be = if random { OK | ERR } else { OK | END | ERR };
+                self.io_sets(*file, s.line, what, &mut st, can_be);
                 let status = self.p.files[*file].status.as_ref().map(|r| r.item);
                 // Until the READ is known to have found a record, the
                 // record area holds nothing that can be counted on: at the
                 // end of the file, or after an error, it was not filled.
+                // (Of a record that was not found by its key, the key is
+                // what the program put there.)
+                let kept = key.as_ref().map(|k| {
+                    let it = &self.p.items[k.item];
+                    (
+                        it.offset,
+                        it.total(),
+                        st.assigned.all(it.offset, it.total()),
+                    )
+                });
                 for r in self.p.files[*file].records.clone() {
                     self.forget(r, &mut st);
                     let it = &self.p.items[r];
                     st.assigned.clear_range(it.offset, it.total());
+                }
+                if let Some((off, len, true)) = kept {
+                    st.assigned.set_range(off, len);
                 }
                 if let Some(r) = into {
                     self.subscripts(r, &st, sid, true);
@@ -2917,11 +2981,12 @@ impl<'a> C<'a> {
                     self.store(r, &mut found, sid);
                 }
                 let found = self.branch(not_at_end, &found);
-                // The end of the file. With no FILE STATUS and no AT END,
-                // the run stops there.
+                // The end of the file, or no record of that key. With no
+                // FILE STATUS and no AT END or INVALID KEY, the run stops
+                // there.
                 let mut ended = st.clone();
                 if let Some(si) = status {
-                    ended.status.insert(si, END);
+                    ended.status.insert(si, if random { ERR } else { END });
                 }
                 let ended = match at_end {
                     Some(b) => self.walk_block(b, ended),
@@ -2960,7 +3025,34 @@ impl<'a> C<'a> {
                 }
                 out
             }
-            S::Write { rec, from } | S::Rewrite { rec, from } => {
+            S::Delete {
+                file,
+                invalid,
+                not_invalid,
+            } => {
+                // By key, the key in the record area says which record.
+                if self.p.files[*file].random {
+                    if let Some(k) = self.p.files[*file].key.clone() {
+                        let k = Ref { line: s.line, ..k };
+                        self.read(&k, &st, sid, true, Use::Other);
+                    }
+                }
+                let what = format!("DELETE {}", self.p.files[*file].name);
+                self.io(*file, s.line, what, &mut st);
+                self.keyed(*file, st, invalid, not_invalid)
+            }
+            S::Write {
+                rec,
+                from,
+                invalid,
+                not_invalid,
+            }
+            | S::Rewrite {
+                rec,
+                from,
+                invalid,
+                not_invalid,
+            } => {
                 match from {
                     Some(o) => {
                         // Not a use that NEO3 reports: a record that failed
@@ -2978,6 +3070,7 @@ impl<'a> C<'a> {
                         "REWRITE"
                     };
                     self.io(f, s.line, format!("{} {}", verb, rec.text), &mut st);
+                    return self.keyed(f, st, invalid, not_invalid);
                 }
                 st
             }
@@ -3550,6 +3643,24 @@ pub fn blocks(k: &S) -> Vec<&Vec<Stmt>> {
         } => {
             some(at_end, &mut out);
             some(not_at_end, &mut out);
+        }
+        S::Write {
+            invalid,
+            not_invalid,
+            ..
+        }
+        | S::Rewrite {
+            invalid,
+            not_invalid,
+            ..
+        }
+        | S::Delete {
+            invalid,
+            not_invalid,
+            ..
+        } => {
+            some(invalid, &mut out);
+            some(not_invalid, &mut out);
         }
         S::Validate {
             invalid,

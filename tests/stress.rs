@@ -1587,6 +1587,394 @@ fn what_a_run_does_with_files_the_checks_have_reported() {
     );
 }
 
+// ---- soundness: indexed files ----
+
+/// A program that makes an indexed file of none to three records and then
+/// reads it by key, writes to it, rewrites or deletes in it, or reads it
+/// through; with the key set or not, the record whole or not, the status
+/// looked at or not, INVALID KEY written or not.
+fn indexed_program(seed: u64) -> String {
+    let mut r = Rng::new(seed);
+    let mut l: Vec<String> = Vec::new();
+    let a = |l: &mut Vec<String>, t: &str| l.push(format!("       {}", t));
+    let b = |l: &mut Vec<String>, t: &str| l.push(format!("           {}", t));
+    // Some programs give the file they read by key no FILE STATUS: only
+    // INVALID KEY answers a record that is not there.
+    let plain = r.chance(25);
+    for t in [
+        "IDENTIFICATION DIVISION.",
+        "PROGRAM-ID. KEYED.",
+        "ENVIRONMENT DIVISION.",
+        "INPUT-OUTPUT SECTION.",
+        "FILE-CONTROL.",
+        "    SELECT SEQ-F ASSIGN TO \"prog-stress.idx\"",
+        "        ORGANIZATION IS INDEXED",
+        "        ACCESS MODE IS SEQUENTIAL",
+        "        RECORD KEY IS S-KEY",
+        "        FILE STATUS IS FS1.",
+        "    SELECT RND-F ASSIGN TO \"prog-stress.idx\"",
+        "        ORGANIZATION IS INDEXED",
+        "        ACCESS MODE IS RANDOM",
+        if plain {
+            "        RECORD KEY IS R-KEY."
+        } else {
+            "        RECORD KEY IS R-KEY FILE STATUS IS FS2."
+        },
+        "DATA DIVISION.",
+        "FILE SECTION.",
+        "FD  SEQ-F.",
+        "01  SEQ-REC.",
+        "    05  S-KEY PIC 9(3).",
+        "    05  S-VAL PIC 9(3).",
+        "    05  S-X PIC X(2).",
+        "FD  RND-F.",
+        "01  RND-REC.",
+        "    05  R-KEY PIC 9(3).",
+        "    05  R-VAL PIC 9(3).",
+        "    05  R-X PIC X(2).",
+        "WORKING-STORAGE SECTION.",
+    ] {
+        a(&mut l, t);
+    }
+    for fs in ["FS1", "FS2"] {
+        a(
+            &mut l,
+            &format!(
+                "01  {} PIC XX{}.",
+                fs,
+                if r.chance(50) { " VALUE SPACES" } else { "" }
+            ),
+        );
+    }
+    a(
+        &mut l,
+        if r.chance(60) {
+            "01  W-N PIC 9(5) VALUE 0."
+        } else {
+            "01  W-N PIC 9(5)."
+        },
+    );
+    a(&mut l, "01  W-X PIC X(8) VALUE SPACES.");
+    a(&mut l, "PROCEDURE DIVISION.");
+    a(&mut l, "MAIN-PARA.");
+
+    // A test of a status, or none.
+    let look = |l: &mut Vec<String>, r: &mut Rng, fs: &str, plain: bool| {
+        if plain && fs == "FS2" {
+            return;
+        }
+        match r.below(4) {
+            0 => {}
+            1 => b(
+                l,
+                &format!("IF {} NOT = \"00\" DISPLAY \"ST \" {} END-IF", fs, fs),
+            ),
+            _ => {
+                b(l, &format!("IF {} NOT = \"00\"", fs));
+                b(l, &format!("    DISPLAY \"STOP \" {}", fs));
+                b(l, "    STOP RUN");
+                b(l, "END-IF");
+            }
+        }
+    };
+
+    // The file is made: keys 010, 020, 030, in order or (seldom) not.
+    b(&mut l, "OPEN OUTPUT SEQ-F");
+    look(&mut l, &mut r, "FS1", plain);
+    let count = r.below(4);
+    let mut keys: Vec<u64> = (1..=count).map(|k| k * 10).collect();
+    if count >= 2 && r.chance(12) {
+        keys.swap(0, 1);
+    }
+    for k in &keys {
+        b(&mut l, &format!("MOVE {} TO S-KEY", k));
+        if r.chance(85) {
+            b(&mut l, &format!("MOVE {} TO S-VAL", k * 3));
+        }
+        if r.chance(85) {
+            b(&mut l, "MOVE \"AB\" TO S-X");
+        }
+        b(&mut l, "WRITE SEQ-REC");
+        look(&mut l, &mut r, "FS1", plain);
+    }
+    b(&mut l, "CLOSE SEQ-F");
+    look(&mut l, &mut r, "FS1", plain);
+
+    // Then it is used.
+    let pattern = r.below(8);
+    let key = *r.pick(&[10u64, 10, 20, 30, 40, 55]);
+    let open = if (3..=6).contains(&pattern) {
+        "I-O"
+    } else {
+        "INPUT"
+    };
+    if pattern < 7 {
+        b(&mut l, &format!("OPEN {} RND-F", open));
+        look(&mut l, &mut r, "FS2", plain);
+        // The key the statement looks for: set, most of the time.
+        if r.chance(88) {
+            b(&mut l, &format!("MOVE {} TO R-KEY", key));
+        }
+    }
+    // What is done when a record was found, and when it was not.
+    let found = "ADD R-VAL TO W-N ON SIZE ERROR CONTINUE END-ADD";
+    match pattern {
+        // READ by key, the record used without a look at anything.
+        0 => {
+            b(&mut l, "READ RND-F");
+            if plain || r.chance(50) {
+                b(&mut l, "    INVALID KEY DISPLAY \"NOT THERE\"");
+                b(&mut l, "END-READ");
+            }
+            b(&mut l, found);
+            b(&mut l, "MOVE R-X TO W-X");
+        }
+        // READ by key with both phrases.
+        1 => {
+            b(&mut l, "READ RND-F");
+            b(&mut l, "    INVALID KEY");
+            b(&mut l, "        DISPLAY \"NO \" R-KEY");
+            if r.chance(30) {
+                b(&mut l, "        MOVE R-X TO W-X");
+            }
+            b(&mut l, "    NOT INVALID KEY");
+            b(&mut l, &format!("        {}", found));
+            b(
+                &mut l,
+                "        DISPLAY \"GOT \" R-KEY \" \" R-VAL \" \" R-X",
+            );
+            b(&mut l, "END-READ");
+        }
+        // READ by key, then the status says whether a record is there.
+        2 => {
+            b(&mut l, "READ RND-F");
+            if plain {
+                b(&mut l, "    INVALID KEY DISPLAY \"NOT THERE\"");
+                b(&mut l, "    NOT INVALID KEY DISPLAY \"GOT \" RND-REC");
+                b(&mut l, "END-READ");
+            } else if r.chance(70) {
+                b(&mut l, "IF FS2 = \"00\"");
+                b(&mut l, &format!("    {}", found));
+                b(&mut l, "    DISPLAY \"GOT \" RND-REC");
+                b(&mut l, "ELSE");
+                b(&mut l, "    DISPLAY \"NO \" R-KEY \" \" FS2");
+                b(&mut l, "END-IF");
+            } else {
+                // The wrong way round: the record is used where the
+                // status says there is none.
+                b(&mut l, "IF FS2 NOT = \"00\"");
+                b(&mut l, "    DISPLAY \"GOT \" R-VAL");
+                b(&mut l, "END-IF");
+            }
+        }
+        // A record found is changed and put back.
+        3 => {
+            b(&mut l, "READ RND-F");
+            b(&mut l, "    INVALID KEY DISPLAY \"NOT THERE\"");
+            b(&mut l, "    NOT INVALID KEY");
+            b(
+                &mut l,
+                "        ADD 1 TO R-VAL ON SIZE ERROR CONTINUE END-ADD",
+            );
+            b(&mut l, "        REWRITE RND-REC");
+            if r.chance(50) {
+                b(&mut l, "            INVALID KEY DISPLAY \"GONE\"");
+                b(&mut l, "        END-REWRITE");
+            }
+            b(&mut l, "END-READ");
+            look(&mut l, &mut r, "FS2", plain);
+        }
+        // A record is written by key: new, or there already.
+        4 => {
+            if r.chance(85) {
+                b(&mut l, "MOVE 777 TO R-VAL");
+            }
+            if r.chance(85) {
+                b(&mut l, "MOVE \"ZZ\" TO R-X");
+            }
+            b(&mut l, "WRITE RND-REC");
+            if plain || r.chance(60) {
+                b(&mut l, "    INVALID KEY DISPLAY \"THERE ALREADY\"");
+                b(&mut l, "    NOT INVALID KEY DISPLAY \"WRITTEN\"");
+                b(&mut l, "END-WRITE");
+            }
+            look(&mut l, &mut r, "FS2", plain);
+        }
+        // A record is deleted by key.
+        5 => {
+            b(&mut l, "DELETE RND-F");
+            if plain || r.chance(60) {
+                b(&mut l, "    INVALID KEY DISPLAY \"NOTHING TO DELETE\"");
+                b(&mut l, "    NOT INVALID KEY DISPLAY \"DELETED\"");
+                b(&mut l, "END-DELETE");
+            }
+            look(&mut l, &mut r, "FS2", plain);
+        }
+        // Two keys one after the other, the second status hiding the first.
+        6 => {
+            b(&mut l, "READ RND-F");
+            b(&mut l, "    INVALID KEY CONTINUE");
+            b(&mut l, "END-READ");
+            b(&mut l, "MOVE 20 TO R-KEY");
+            b(&mut l, "READ RND-F");
+            b(&mut l, "    INVALID KEY DISPLAY \"NO 20\"");
+            b(&mut l, "    NOT INVALID KEY DISPLAY \"20 IS \" R-VAL");
+            b(&mut l, "END-READ");
+            look(&mut l, &mut r, "FS2", plain);
+        }
+        // Read through, in the order of the keys.
+        _ => {
+            b(&mut l, "OPEN INPUT SEQ-F");
+            look(&mut l, &mut r, "FS1", plain);
+            b(&mut l, "PERFORM 4 TIMES");
+            b(&mut l, "    READ SEQ-F");
+            b(&mut l, "        AT END DISPLAY \"END\"");
+            b(&mut l, "        NOT AT END");
+            b(
+                &mut l,
+                "            DISPLAY \"REC \" S-KEY \" \" S-VAL \" \" S-X",
+            );
+            b(&mut l, "    END-READ");
+            if r.chance(40) {
+                b(
+                    &mut l,
+                    "    IF FS1 = \"46\" DISPLAY \"PAST THE END\" END-IF",
+                );
+            }
+            b(&mut l, "END-PERFORM");
+            if r.chance(30) {
+                b(&mut l, "DISPLAY \"LAST \" S-KEY");
+            }
+            b(&mut l, "CLOSE SEQ-F");
+            look(&mut l, &mut r, "FS1", plain);
+        }
+    }
+    if pattern < 7 {
+        b(&mut l, "CLOSE RND-F");
+        look(&mut l, &mut r, "FS2", plain);
+        // What is in the file now.
+        if r.chance(60) {
+            b(&mut l, "OPEN INPUT SEQ-F");
+            b(&mut l, "IF FS1 = \"00\"");
+            b(&mut l, "    PERFORM 5 TIMES");
+            b(&mut l, "        READ SEQ-F");
+            b(&mut l, "            AT END CONTINUE");
+            b(
+                &mut l,
+                "            NOT AT END DISPLAY \"IN FILE \" SEQ-REC",
+            );
+            b(&mut l, "        END-READ");
+            b(&mut l, "    END-PERFORM");
+            b(&mut l, "    CLOSE SEQ-F");
+            b(&mut l, "END-IF");
+        }
+    }
+    b(&mut l, "DISPLAY \"DONE \" W-N \" \" W-X");
+    b(&mut l, "STOP RUN.");
+    for line in &l {
+        assert!(
+            line.len() <= 72,
+            "the generator wrote a line past column 72: {}",
+            line
+        );
+    }
+    let mut out = l.join("\n");
+    out.push('\n');
+    out
+}
+
+#[test]
+fn what_a_run_does_with_indexed_files_the_checks_have_reported() {
+    let s = strength();
+    let only: Option<u64> = std::env::var("COBNEO_STRESS_SEED")
+        .ok()
+        .and_then(|v| v.parse().ok());
+    let (mut unset, mut unread, mut compiled, mut clean) = (0u64, 0u64, 0u64, 0u64);
+    let start = Instant::now();
+    let programs = s.programs / 2;
+    for k in 0..programs {
+        let seed = 21_000_000 + k;
+        if only.is_some_and(|o| o != seed) {
+            continue;
+        }
+        let src = indexed_program(seed);
+        let fail = |what: String| -> ! {
+            panic!("seed {}: {}\n---- the program ----\n{}", seed, what, src)
+        };
+        let built = match cobol_neo::build(&src, "keyed.cbl", Level::Warn) {
+            Ok(b) => b,
+            Err(d) => fail(format!("not translated: {:#?}", d)),
+        };
+        let dir = common::workdir("stress-indexed");
+        let run = cobol_neo::interp::run_limited(&built.lowered, &dir, 200_000);
+        let stopped = match &run.error {
+            Some(e) if e.contains("has no FILE STATUS") => true,
+            Some(e) => fail(format!("the reference interpreter stopped: {}", e)),
+            None => false,
+        };
+        unset += run.trace.uninitialised.len() as u64;
+        unread += run.trace.unchecked_status.len() as u64;
+        for (seen, code, what) in [
+            (&run.trace.truncations, "NEO1", "digits were dropped"),
+            (
+                &run.trace.uninitialised,
+                "NEO5",
+                "storage never set, or a record no READ had found, was read",
+            ),
+            (
+                &run.trace.unchecked_status,
+                "NEO6",
+                "a FILE STATUS was left unread",
+            ),
+        ] {
+            let lost = missed(seen, &built.diags, code);
+            if !lost.is_empty() {
+                fail(format!(
+                    "{} on line(s) {:?} and {} said nothing there",
+                    what, lost, code
+                ));
+            }
+        }
+        // With GnuCOBOL too, where the run read nothing unset and was not
+        // stopped. The file itself is not compared: each keeps an indexed
+        // file in a form of its own.
+        let quiet = run.trace.uninitialised.is_empty() && !stopped;
+        clean += quiet as u64;
+        if quiet && (compiled < s.compiled / 2 || only.is_some()) {
+            let wd = common::workdir(&format!("stress-indexed-{}", k));
+            std::fs::write(wd.join("prog.source.cbl"), &src).unwrap();
+            let reference = common::Ran {
+                stdout: run.stdout.clone(),
+                code: run.code,
+                files: Default::default(),
+            };
+            let gnu = common::run_cobol(&built.output.cobol, &wd, &[]);
+            if reference != gnu {
+                common::assert_same(&format!("seed {}", seed), &reference, &gnu);
+            }
+            compiled += 1;
+        }
+    }
+    if only.is_some() {
+        return;
+    }
+    println!(
+        "stress ({}): {} generated programs with indexed files in {:.1} s: {} reads of unset storage or of a record not found and \
+         {} FILE STATUS left unread were seen, all reported; {} runs read nothing unset; {} also agreed with GnuCOBOL",
+        s.name,
+        programs,
+        start.elapsed().as_secs_f64(),
+        unset,
+        unread,
+        clean,
+        compiled
+    );
+    assert!(
+        unset > 0 && unread > 0 && clean > 0 && compiled > 0,
+        "the generator should reach every kind of run"
+    );
+}
+
 // ---- soundness: VALIDATE and discriminated REDEFINES ----
 
 /// A program with an UNTRUSTED record and storage under a discriminator,

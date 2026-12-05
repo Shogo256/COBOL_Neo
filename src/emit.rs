@@ -824,6 +824,7 @@ impl<'a> E<'a> {
             S::Read {
                 file,
                 into,
+                key,
                 at_end,
                 not_at_end,
             } => {
@@ -833,19 +834,51 @@ impl<'a> E<'a> {
                     t.push("INTO".into());
                     t.push(ref_text(r));
                 }
+                if let Some(k) = key {
+                    t.extend(words("KEY IS"));
+                    t.push(ref_text(k));
+                }
+                self.put(col, t, line, kind);
+                // Read by key, a record is not found; read one after the
+                // other, the end is met.
+                let (on, not) = if self.p.files[*file].random {
+                    ("INVALID KEY", "NOT INVALID KEY")
+                } else {
+                    ("AT END", "NOT AT END")
+                };
+                self.handlers(at_end, not_at_end, on, not, "END-READ", col, s, kind);
+            }
+            S::Delete {
+                file,
+                invalid,
+                not_invalid,
+            } => {
+                t.push("DELETE".into());
+                t.push(self.p.files[*file].name.clone());
                 self.put(col, t, line, kind);
                 self.handlers(
-                    at_end,
-                    not_at_end,
-                    "AT END",
-                    "NOT AT END",
-                    "END-READ",
+                    invalid,
+                    not_invalid,
+                    "INVALID KEY",
+                    "NOT INVALID KEY",
+                    "END-DELETE",
                     col,
                     s,
                     kind,
                 );
             }
-            S::Write { rec, from } | S::Rewrite { rec, from } => {
+            S::Write {
+                rec,
+                from,
+                invalid,
+                not_invalid,
+            }
+            | S::Rewrite {
+                rec,
+                from,
+                invalid,
+                not_invalid,
+            } => {
                 t.push(
                     if matches!(s.kind, S::Write { .. }) {
                         "WRITE"
@@ -860,6 +893,21 @@ impl<'a> E<'a> {
                     t.extend(operand(o));
                 }
                 self.put(col, t, line, kind);
+                let end = if matches!(s.kind, S::Write { .. }) {
+                    "END-WRITE"
+                } else {
+                    "END-REWRITE"
+                };
+                self.handlers(
+                    invalid,
+                    not_invalid,
+                    "INVALID KEY",
+                    "NOT INVALID KEY",
+                    end,
+                    col,
+                    s,
+                    kind,
+                );
             }
             S::Close(list) => {
                 t.push("CLOSE".into());

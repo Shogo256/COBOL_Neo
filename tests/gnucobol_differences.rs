@@ -471,3 +471,152 @@ fn a_half_is_not_rounded_to_even_adding_one_operand_to_comp_3() {
         kept.output.cobol
     );
 }
+
+/// A program with one indexed file under two names, as in
+/// tests/indexed.rs: one record after the other as SEQ-F, by key as RND-F.
+fn keyed(body: &[&str]) -> String {
+    let mut src = String::from(
+        "       IDENTIFICATION DIVISION.
+       PROGRAM-ID. DIFFERS.
+       ENVIRONMENT DIVISION.
+       INPUT-OUTPUT SECTION.
+       FILE-CONTROL.
+           SELECT SEQ-F ASSIGN TO \"prog-differs.idx\"
+               ORGANIZATION IS INDEXED
+               ACCESS MODE IS SEQUENTIAL
+               RECORD KEY IS S-KEY
+               FILE STATUS IS ST.
+           SELECT RND-F ASSIGN TO \"prog-differs.idx\"
+               ORGANIZATION IS INDEXED
+               ACCESS MODE IS RANDOM
+               RECORD KEY IS R-KEY
+               FILE STATUS IS ST.
+       DATA DIVISION.
+       FILE SECTION.
+       FD  SEQ-F.
+       01  SEQ-REC.
+           05  S-KEY           PIC 9(2).
+           05  S-VAL           PIC X(3).
+       FD  RND-F.
+       01  RND-REC.
+           05  R-KEY           PIC 9(2).
+           05  R-VAL           PIC X(3).
+       WORKING-STORAGE SECTION.
+       01  ST                  PIC X(2).
+       PROCEDURE DIVISION.
+       MAIN-PARA.
+           OPEN OUTPUT SEQ-F.
+           MOVE 10 TO S-KEY. MOVE \"TEN\" TO S-VAL. WRITE SEQ-REC.
+           MOVE 30 TO S-KEY. MOVE \"THR\" TO S-VAL. WRITE SEQ-REC.
+           CLOSE SEQ-F.
+",
+    );
+    for l in body {
+        src.push_str(&format!("           {}\n", l));
+    }
+    src.push_str(
+        "           OPEN INPUT SEQ-F.
+           PERFORM 4 TIMES
+               READ SEQ-F
+                   AT END CONTINUE
+                   NOT AT END DISPLAY \"IN FILE \" SEQ-REC
+               END-READ
+           END-PERFORM.
+           CLOSE SEQ-F.
+           STOP RUN.
+",
+    );
+    src
+}
+
+/// What a keyed program displays in the reference interpreter and,
+/// translated, under GnuCOBOL.
+fn both_keyed(name: &str, body: &[&str]) -> (String, String) {
+    let src = keyed(body);
+    let built = cobol_neo::build(&src, name, Level::Warn).unwrap_or_else(|d| panic!("{:#?}", d));
+    let dir = common::workdir(name);
+    let (rd, gd) = (dir.join("reference"), dir.join("gnucobol"));
+    std::fs::create_dir_all(&rd).unwrap();
+    std::fs::create_dir_all(&gd).unwrap();
+    let r = common::run_reference(&built.lowered, &rd, &[]);
+    let g = common::run_cobol(&built.output.cobol, &gd, &[]);
+    (
+        String::from_utf8_lossy(&r.stdout).into_owned(),
+        String::from_utf8_lossy(&g.stdout).into_owned(),
+    )
+}
+
+/// REWRITE by key of a record that is not in the file: the Language
+/// Reference has status 23 for a record that does not exist; GnuCOBOL 3.2
+/// gives 21. Neither changes the file. Translated as written.
+#[test]
+fn rewrite_of_a_key_that_is_not_there_is_a_sequence_error_to_gnucobol() {
+    let body = [
+        "OPEN I-O RND-F.",
+        "MOVE 20 TO R-KEY. MOVE \"NEW\" TO R-VAL.",
+        "REWRITE RND-REC",
+        "    INVALID KEY DISPLAY \"INVALID KEY \" ST",
+        "    NOT INVALID KEY DISPLAY \"REWRITTEN \" ST",
+        "END-REWRITE.",
+        "CLOSE RND-F.",
+    ];
+    let (r, g) = both_keyed("differs-rewrite-missing", &body);
+    let in_file = "IN FILE 10TEN\nIN FILE 30THR\n";
+    assert_eq!(r, format!("INVALID KEY 23\n{}", in_file));
+    assert_eq!(
+        g,
+        format!("INVALID KEY 21\n{}", in_file),
+        "GnuCOBOL gives this as it did in 3.2"
+    );
+}
+
+/// REWRITE of the record last read, in a file read one record after the
+/// other, with the key changed in between: the Language Reference has
+/// status 21 and the file left as it was. GnuCOBOL 3.2 gives 00 and puts
+/// the record under the new key. Translated as written.
+#[test]
+fn rewrite_with_the_key_changed_moves_the_record_under_gnucobol() {
+    let body = [
+        "OPEN I-O SEQ-F.",
+        "READ SEQ-F.",
+        "MOVE 20 TO S-KEY.",
+        "REWRITE SEQ-REC.",
+        "DISPLAY \"REWRITE \" ST.",
+        "CLOSE SEQ-F.",
+    ];
+    let (r, g) = both_keyed("differs-rewrite-key", &body);
+    assert_eq!(r, "REWRITE 21\nIN FILE 10TEN\nIN FILE 30THR\n");
+    assert_eq!(
+        g, "REWRITE 00\nIN FILE 20TEN\nIN FILE 30THR\n",
+        "GnuCOBOL does this as it did in 3.2"
+    );
+}
+
+/// OPEN EXTEND of an indexed file, then a WRITE with a key below the
+/// highest in the file. The Language Reference puts the file after the
+/// record with the highest key and has WRITE add records as if the file
+/// were opened OUTPUT, in ascending order: the interpreter takes the lower
+/// key for a sequence error (21). GnuCOBOL 3.2 writes the record where
+/// its key puts it. Translated as written.
+#[test]
+fn a_key_below_the_last_is_written_after_open_extend_under_gnucobol() {
+    let body = [
+        "OPEN EXTEND SEQ-F.",
+        "MOVE 20 TO S-KEY. MOVE \"LOW\" TO S-VAL.",
+        "WRITE SEQ-REC.",
+        "DISPLAY \"WRITE 20 \" ST.",
+        "MOVE 40 TO S-KEY. MOVE \"FOR\" TO S-VAL.",
+        "WRITE SEQ-REC.",
+        "DISPLAY \"WRITE 40 \" ST.",
+        "CLOSE SEQ-F.",
+    ];
+    let (r, g) = both_keyed("differs-extend", &body);
+    assert_eq!(
+        r,
+        "WRITE 20 21\nWRITE 40 00\nIN FILE 10TEN\nIN FILE 30THR\nIN FILE 40FOR\n"
+    );
+    assert_eq!(
+        g, "WRITE 20 00\nWRITE 40 00\nIN FILE 10TEN\nIN FILE 20LOW\nIN FILE 30THR\nIN FILE 40FOR\n",
+        "GnuCOBOL does this as it did in 3.2"
+    );
+}

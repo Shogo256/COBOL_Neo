@@ -390,19 +390,37 @@ pub enum S {
     ExitTo(usize, bool),
     Alter(usize, usize),
     Open(Vec<(OpenMode, usize)>),
+    /// For a file read one record after the other, `at_end` and
+    /// `not_at_end` are AT END and NOT AT END. For a file read by key
+    /// (ACCESS RANDOM) they are INVALID KEY and NOT INVALID KEY: what is
+    /// done when no record was found, and when one was.
     Read {
         file: usize,
         into: Option<Ref>,
+        /// KEY IS, as written.
+        key: Option<Ref>,
         at_end: Option<Vec<Stmt>>,
         not_at_end: Option<Vec<Stmt>>,
     },
     Write {
         rec: Ref,
         from: Option<Operand>,
+        /// INVALID KEY and NOT INVALID KEY, for an indexed file.
+        invalid: Option<Vec<Stmt>>,
+        not_invalid: Option<Vec<Stmt>>,
     },
     Rewrite {
         rec: Ref,
         from: Option<Operand>,
+        invalid: Option<Vec<Stmt>>,
+        not_invalid: Option<Vec<Stmt>>,
+    },
+    /// DELETE of a record of an indexed file: the one last read, or with
+    /// ACCESS RANDOM the one whose key is in the record area.
+    Delete {
+        file: usize,
+        invalid: Option<Vec<Stmt>>,
+        not_invalid: Option<Vec<Stmt>>,
     },
     Close(Vec<usize>),
     Call {
@@ -490,7 +508,16 @@ pub struct FileDef {
     pub name: String,
     pub assign: Assign,
     pub line_sequential: bool,
-    /// ORGANIZATION and ACCESS clauses as written, for the output.
+    /// ORGANIZATION IS INDEXED: records are found by their key, and read
+    /// one after the other in the order of their keys.
+    pub indexed: bool,
+    /// ACCESS MODE IS RANDOM: a READ, REWRITE or DELETE names its record
+    /// by the key in the record area.
+    pub random: bool,
+    /// RECORD KEY: an item of the record, for an indexed file.
+    pub key: Option<Ref>,
+    /// ORGANIZATION, ACCESS and RECORD KEY clauses as written, for the
+    /// output.
     pub clauses: Vec<String>,
     pub status: Option<Ref>,
     pub fd_line: Line,

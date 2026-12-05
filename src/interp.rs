@@ -9,7 +9,7 @@
 //! item, a subscript out of range) it stops with an error rather than guess.
 
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 use crate::ast::*;
@@ -176,6 +176,23 @@ enum Mode {
         pos: usize,
         last: Option<usize>,
         at_end: bool,
+    },
+    /// An indexed file, whatever it was opened for: its records by their
+    /// keys. On disk it is those records in the order of their keys, one
+    /// after the other, which is no format a COBOL runtime reads.
+    Indexed {
+        path: PathBuf,
+        recs: BTreeMap<Vec<u8>, Vec<u8>>,
+        open: OpenMode,
+        /// Read one after the other: the key of the record last read.
+        after: Option<Vec<u8>>,
+        at_end: bool,
+        /// The record a REWRITE or a DELETE acts on when the file is not
+        /// read by key: the one the statement before, a READ, found.
+        last: Option<Vec<u8>>,
+        /// Written one after the other: the key last written, which the
+        /// next must be greater than.
+        high: Option<Vec<u8>>,
     },
 }
 
@@ -1179,7 +1196,208 @@ impl<'a> I<'a> {
                 std::fs::write(&path, data)
                     .map_err(|e| format!("writing {}: {}", path.display(), e))
             }
+            Mode::Indexed {
+                path, recs, open, ..
+            } if open != OpenMode::Input => {
+                let data: Vec<u8> = recs.into_values().flatten().collect();
+                std::fs::write(&path, data)
+                    .map_err(|e| format!("writing {}: {}", path.display(), e))
+            }
             _ => Ok(()),
+        }
+    }
+
+    /// Where the key lies in a record of an indexed file, and how long.
+    fn key_span(&self, f: usize) -> (usize, usize) {
+        let fd = &self.p.files[f];
+        let k = &self.p.items[fd.key.as_ref().expect("an indexed file has a key").item];
+        (k.offset - fd.offset, k.size)
+    }
+
+    /// The key as it stands in the record area.
+    fn key_now(&self, f: usize) -> Vec<u8> {
+        let (at, len) = self.key_span(f);
+        let base = self.p.files[f].offset + at;
+        self.mem[base..base + len].to_vec()
+    }
+
+    fn open_indexed(&mut self, mode: OpenMode, f: usize, path: PathBuf) -> &'static str {
+        let size = self.p.files[f].rec_size;
+        let (at, len) = self.key_span(f);
+        let mut recs = BTreeMap::new();
+        if mode != OpenMode::Output {
+            let data = match std::fs::read(&path) {
+                Ok(d) => d,
+                Err(_) => return "35",
+            };
+            // What is there must be records of this length, in the order
+            // of their keys and no key twice: else it is not this file.
+            if size == 0 || data.len() % size != 0 {
+                return "39";
+            }
+            let mut before: Option<Vec<u8>> = None;
+            for rec in data.chunks(size) {
+                let key = rec[at..at + len].to_vec();
+                if before.as_ref().is_some_and(|b| *b >= key) {
+                    return "39";
+                }
+                before = Some(key.clone());
+                recs.insert(key, rec.to_vec());
+            }
+        }
+        let high = recs.keys().next_back().cloned();
+        self.files[f] = Mode::Indexed {
+            path,
+            recs,
+            open: mode,
+            after: None,
+            at_end: false,
+            last: None,
+            high,
+        };
+        "00"
+    }
+
+    /// READ of an indexed file: by the key in the record area, or the
+    /// next record in the order of the keys.
+    fn read_indexed(&mut self, f: usize) -> &'static str {
+        let (random, base) = (self.p.files[f].random, self.p.files[f].offset);
+        let key = self.key_now(f);
+        let Mode::Indexed {
+            recs,
+            open,
+            after,
+            at_end,
+            last,
+            ..
+        } = &mut self.files[f]
+        else {
+            return "47";
+        };
+        if !matches!(open, OpenMode::Input | OpenMode::IO) {
+            return "47";
+        }
+        *last = None;
+        let rec = if random {
+            match recs.get(&key) {
+                Some(r) => r.clone(),
+                None => return "23",
+            }
+        } else {
+            if *at_end {
+                return "46";
+            }
+            use std::ops::Bound::{Excluded, Unbounded};
+            let from = match after {
+                Some(k) => Excluded(k.clone()),
+                None => Unbounded,
+            };
+            match recs.range((from, Unbounded)).next() {
+                Some((k, r)) => {
+                    *after = Some(k.clone());
+                    *last = Some(k.clone());
+                    r.clone()
+                }
+                None => {
+                    *at_end = true;
+                    return "10";
+                }
+            }
+        };
+        self.mem[base..base + rec.len()].copy_from_slice(&rec);
+        "00"
+    }
+
+    /// WRITE or REWRITE of a record of an indexed file.
+    fn write_indexed(&mut self, f: usize, rewrite: bool) -> &'static str {
+        let fd = &self.p.files[f];
+        let (random, rec) = (
+            fd.random,
+            self.mem[fd.offset..fd.offset + fd.rec_size].to_vec(),
+        );
+        let key = self.key_now(f);
+        let Mode::Indexed {
+            recs,
+            open,
+            last,
+            high,
+            ..
+        } = &mut self.files[f]
+        else {
+            return if rewrite { "49" } else { "48" };
+        };
+        let was = last.take();
+        if rewrite {
+            if *open != OpenMode::IO {
+                return "49";
+            }
+            if random {
+                // The record of that key, which must be there.
+                return match recs.get_mut(&key) {
+                    Some(r) => {
+                        *r = rec;
+                        "00"
+                    }
+                    None => "23",
+                };
+            }
+            // The record last read, whose key must not have been changed.
+            return match was {
+                None => "43",
+                Some(k) if k != key => "21",
+                Some(k) => {
+                    recs.insert(k, rec);
+                    "00"
+                }
+            };
+        }
+        if random {
+            if !matches!(open, OpenMode::Output | OpenMode::IO) {
+                return "48";
+            }
+            if recs.contains_key(&key) {
+                return "22";
+            }
+        } else {
+            // One after the other: only into a file being made or added
+            // to, and in the order of the keys.
+            if !matches!(open, OpenMode::Output | OpenMode::Extend) {
+                return "48";
+            }
+            if high.as_ref().is_some_and(|h| *h >= key) {
+                return "21";
+            }
+            *high = Some(key.clone());
+        }
+        recs.insert(key, rec);
+        "00"
+    }
+
+    /// DELETE of a record of an indexed file.
+    fn delete_indexed(&mut self, f: usize) -> &'static str {
+        let random = self.p.files[f].random;
+        let key = self.key_now(f);
+        let Mode::Indexed {
+            recs, open, last, ..
+        } = &mut self.files[f]
+        else {
+            return "49";
+        };
+        let was = last.take();
+        if *open != OpenMode::IO {
+            return "49";
+        }
+        let gone = if random {
+            key
+        } else {
+            match was {
+                Some(k) => k,
+                None => return "43",
+            }
+        };
+        match recs.remove(&gone) {
+            Some(_) => "00",
+            None => "23",
         }
     }
 
@@ -1195,6 +1413,10 @@ impl<'a> I<'a> {
             return self.status(f, "41", line, false);
         }
         let path = self.path(f);
+        if self.p.files[f].indexed {
+            let st = self.open_indexed(mode, f, path);
+            return self.status(f, st, line, false);
+        }
         match mode {
             OpenMode::Output => {
                 self.files[f] = Mode::Output {
@@ -1232,6 +1454,9 @@ impl<'a> I<'a> {
 
     /// The status of the READ: "00", "10" at the end, or an error.
     fn read(&mut self, f: usize) -> &'static str {
+        if self.p.files[f].indexed {
+            return self.read_indexed(f);
+        }
         let fd = &self.p.files[f];
         let (size, base, line_seq) = (fd.rec_size, fd.offset, fd.line_sequential);
         let (data, pos, at_end, last) = match &mut self.files[f] {
@@ -1281,6 +1506,9 @@ impl<'a> I<'a> {
     }
 
     fn write(&mut self, f: usize, rewrite: bool) -> &'static str {
+        if self.p.files[f].indexed {
+            return self.write_indexed(f, rewrite);
+        }
         let fd = &self.p.files[f];
         let rec = self.mem[fd.offset..fd.offset + fd.rec_size].to_vec();
         match (&mut self.files[f], rewrite) {
@@ -1887,20 +2115,42 @@ impl<'a> I<'a> {
                 into,
                 at_end,
                 not_at_end,
+                ..
             } => {
+                let random = self.p.files[*file].random;
+                let (base, size) = (self.p.files[*file].offset, self.p.files[*file].rec_size);
+                // Read by key, the key is read out of the record area.
+                let key = if random {
+                    let (at, len) = self.key_span(*file);
+                    self.rd(base + at, len);
+                    let set = self.written[base + at..base + at + len].iter().all(|w| *w);
+                    Some((base + at, len, set))
+                } else {
+                    None
+                };
                 let st = self.read(*file);
                 // A READ that finds a record fills the record area. One
-                // that does not (the end, an error) leaves nothing there
-                // that can be counted on, whatever was read before.
-                let (base, size) = (self.p.files[*file].offset, self.p.files[*file].rec_size);
+                // that does not (the end, an error, no record of that
+                // key) leaves nothing there that can be counted on,
+                // whatever was read before; but for the key it looked for.
                 if st == "00" {
                     self.wr(base, size);
                 } else {
                     for w in &mut self.written[base..base + size] {
                         *w = false;
                     }
+                    if let Some((at, len, true)) = key {
+                        self.written[at..at + len].fill(true);
+                    }
                 }
-                self.status(*file, st, line, st == "10" && at_end.is_some())?;
+                // AT END answers the end, INVALID KEY a record not found.
+                let answered = at_end.is_some()
+                    && if random {
+                        st.starts_with('2')
+                    } else {
+                        st == "10"
+                    };
+                self.status(*file, st, line, answered)?;
                 if st == "00" {
                     if let Some(r) = into {
                         let rec = self.p.files[*file].records[0];
@@ -1916,11 +2166,41 @@ impl<'a> I<'a> {
                     }
                     return self.opt(not_at_end);
                 }
-                if st == "10" {
+                if answered {
                     return self.opt(at_end);
                 }
             }
-            S::Write { rec, from } | S::Rewrite { rec, from } => {
+            S::Delete {
+                file,
+                invalid,
+                not_invalid,
+            } => {
+                if self.p.files[*file].random {
+                    let (at, len) = self.key_span(*file);
+                    self.rd(self.p.files[*file].offset + at, len);
+                }
+                let st = self.delete_indexed(*file);
+                let answered = st.starts_with('2') && invalid.is_some();
+                self.status(*file, st, line, answered)?;
+                if answered {
+                    return self.opt(invalid);
+                }
+                if st == "00" {
+                    return self.opt(not_invalid);
+                }
+            }
+            S::Write {
+                rec,
+                from,
+                invalid,
+                not_invalid,
+            }
+            | S::Rewrite {
+                rec,
+                from,
+                invalid,
+                not_invalid,
+            } => {
                 if let Some(o) = from {
                     self.do_move(o, rec, line)?;
                 }
@@ -1938,7 +2218,14 @@ impl<'a> I<'a> {
                 debug_assert_eq!(base, own);
                 self.rd(base, self.p.files[f].rec_size);
                 let st = self.write(f, matches!(s.kind, S::Rewrite { .. }));
-                self.status(f, st, line, false)?;
+                let answered = st.starts_with('2') && invalid.is_some();
+                self.status(f, st, line, answered)?;
+                if answered {
+                    return self.opt(invalid);
+                }
+                if st == "00" {
+                    return self.opt(not_invalid);
+                }
             }
             S::Display(ops, no_adv) => {
                 for o in ops {
