@@ -9,13 +9,13 @@ ADD/SUBTRACT into COMP-3: ROUNDED MODE IS NEAREST-EVEN rounds a half away from z
 
 When ADD or SUBTRACT (without GIVING) has one operand, or literals only, and the receiving item is COMP-3, `ROUNDED MODE IS NEAREST-EVEN` rounds an exact half away from zero instead of to the even digit: 0.25 becomes 0.3 in an item with one decimal place, and 0.45 becomes 0.5. Results that are not an exact half are rounded rightly, and so is a half whose even neighbour is the one away from zero (0.35 becomes 0.4).
 
-This looks like a relative of bug #934 ("BCD ADD/SUBTRACT does not apply default ROUNDED mode"): the same statements, the same kind of receiving item. There the default mode was not applied; here a mode that is written out is taken for NEAREST-AWAY-FROM-ZERO.
+This is in the same code as bug #934 ("BCD ADD/SUBTRACT does not apply default ROUNDED mode"), `cob_add_bcd`, but it is another fault, and the change made for #934 (r5289) does not touch it. There the default mode was not applied; here a mode that is written out is carried out as NEAREST-AWAY-FROM-ZERO.
 
 ### Version
 
     cobc (GnuCOBOL) 3.2.0, x86_64-pc-linux-gnu, GMP, -std=default
 
-I have only built and run 3.2.0, and have not checked whether the change made for #934 in the development branch covers this.
+I have only built and run 3.2.0. The code in question reads the same in the 3.2 release, in branches/gnucobol-3.x and in trunk (read at r5794 on 2026-12-05).
 
 ### Program
 
@@ -76,3 +76,31 @@ I have only built and run 3.2.0, and have not checked whether the change made fo
     8: ADD 0.05 TO P (0.35)            +0.4
 
 0.25 lies halfway between 0.2 and 0.3, and NEAREST-EVEN takes the one whose last digit is even. Lines 2, 4, 5 and 6 are the same subtraction with a DISPLAY receiver, with a second operand, with GIVING and as COMPUTE, and all give 0.2. Lines 1, 3 and 7 are wrong; `-fno-constant-folding` does not change them. The other rounding modes give the expected results in these statements.
+
+### Where
+
+`cob_add_bcd` in libcob/numeric.c (line 3099 in the 3.2 release, 3191 in branches/gnucobol-3.x, 3065 in trunk), where it decides which rounding modes need to know whether the digits being dropped are exactly a half:
+
+    /* for all those rounding options we need we need a check for
+       the result being exactly between the two nearest values */
+    if (opt
+      & ( COB_STORE_AWAY_FROM_ZERO | COB_STORE_PROHIBITED
+        | COB_STORE_TOWARD_GREATER | COB_STORE_TOWARD_LESSER
+        | COB_STORE_NEAR_TOWARD_ZERO)) {
+        check_all_zeros = 1;
+        all_zeros = 1;
+    }
+
+`COB_STORE_NEAR_EVEN` is not in the list, so `all_zeros` stays 0 for it. `handle_bcd_rounding` does have a case for NEAR_EVEN, but its test for a half depends on that flag (line 2861 in 3.2, and the same at line 2907):
+
+    case COB_STORE_NEAR_EVEN:
+        if (all_zeros && (round & 0x0F) == 0x05) {
+            if (round & 0x10) {
+                *byte += 5;
+            }
+        } else {
+            *byte += 5;
+        }
+        break;
+
+With `all_zeros` 0 the first branch is never taken, and what is left is the `*byte += 5` of NEAREST-AWAY-FROM-ZERO. Adding `COB_STORE_NEAR_EVEN` to the list in `cob_add_bcd` looks like the fix; I have not built it.
