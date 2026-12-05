@@ -95,8 +95,16 @@ pub fn run_cobol_with(
     seed(dir, inputs);
     std::fs::write(dir.join("prog.cob"), cobol).expect("write the COBOL");
     let mut cmd = Command::new(&c.bin);
-    cmd.current_dir(dir)
-        .args(["-x", "-std=default", "-o", "prog", "prog.cob"]);
+    cmd.current_dir(dir).args([
+        "-x",
+        "-std=default",
+        // Binary items of one and two digits as IBM lays them out, in
+        // two bytes; GnuCOBOL's own default gives them one.
+        "-fbinary-size=2-4-8",
+        "-o",
+        "prog",
+        "prog.cob",
+    ]);
     if !books.is_empty() {
         let lib = dir.join("prog-books");
         std::fs::create_dir_all(&lib).expect("create a directory for the copybooks");

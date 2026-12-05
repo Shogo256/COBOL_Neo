@@ -443,9 +443,8 @@ fn what_is_not_supported_is_an_error_with_its_line() {
     let o = cobneo(&dir, &["build", &crypto, "-o", "keysvc.cob"]);
     assert_eq!(o.status.code(), Some(1));
     assert!(
-        err(&o).contains(
-            "keysvc.cbl:8: error[NEO-UNSUPPORTED]: unsupported in COBOL Neo 1.0: USAGE COMP"
-        ),
+        err(&o)
+            .contains("keysvc.cbl:18: error[NEO-UNSUPPORTED]: unsupported in COBOL Neo 1.0: the CALL statement"),
         "{}",
         err(&o)
     );

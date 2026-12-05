@@ -254,6 +254,15 @@ pub fn emit(p: &Program, source_name: &str) -> Output {
         0,
         "structure",
     );
+    if p.short_binary().is_some() {
+        for l in [
+            "      * It has binary items of one or two digits: compile it with",
+            "      * -fbinary-size=2-4-8 under GnuCOBOL, which otherwise gives",
+            "      * them one byte where IBM gives two.",
+        ] {
+            e.raw(l.into(), 0, "structure");
+        }
+    }
     e.put(AREA_A, words("IDENTIFICATION DIVISION."), 0, "structure");
     let plain = p
         .name

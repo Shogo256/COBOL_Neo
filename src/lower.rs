@@ -323,7 +323,46 @@ impl<'a> L<'a> {
         let mut out = vec![set(p, "Y")];
         for &f in &fields {
             let no = set(p, "N");
-            let test = Cond::Numeric(name_ref(p, f, line), true);
+            let test = match (p.items[f].usage, &p.items[f].kind) {
+                // Every value of the bytes of a binary item is a number,
+                // but not every one is a number its PICTURE has digits
+                // for: that is what is tested.
+                (
+                    Usage::Binary,
+                    Kind::Num {
+                        digits,
+                        scale,
+                        signed,
+                    },
+                ) => {
+                    let (int, frac) = ((digits - scale) as usize, *scale as usize);
+                    let mut top = "9".repeat(int.max(1));
+                    if int == 0 {
+                        top = "0".to_string();
+                    }
+                    if frac > 0 {
+                        top.push('.');
+                        top.push_str(&"9".repeat(frac));
+                    }
+                    let lit = |text: String| {
+                        Expr::Op(Operand::Num(NumLit {
+                            val: crate::num::Dec::parse(&text).expect("a number"),
+                            text,
+                        }))
+                    };
+                    let r = || Expr::Op(Operand::Ref(name_ref(p, f, line)));
+                    let above = Cond::Rel(r(), RelOp::Gt, lit(top.clone()));
+                    if *signed {
+                        Cond::Or(
+                            Box::new(Cond::Rel(r(), RelOp::Lt, lit(format!("-{}", top)))),
+                            Box::new(above),
+                        )
+                    } else {
+                        above
+                    }
+                }
+                _ => Cond::Numeric(name_ref(p, f, line), true),
+            };
             out.push(p.new_stmt(line, S::If(test, vec![no], None)));
         }
         let mut ranges = Vec::new();

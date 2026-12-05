@@ -370,12 +370,12 @@ struct Gen {
 
 const NUMS: [(&str, &str, bool); 8] = [
     ("N1", "9(3)", true),
-    ("N2", "S9(4)", true),
+    ("N2", "S9(4) BINARY", true),
     ("N3", "9(2)V9", true),
     ("N4", "S9(3)V99 COMP-3", true),
     ("N5", "9(5) COMP-3", false),
     ("N6", "S9(2)", false),
-    ("N7", "9(1)", true),
+    ("N7", "9(1) COMP", true),
     ("N8", "9(6)V99", false),
 ];
 /// Two loop counters for each paragraph, so that a paragraph performed

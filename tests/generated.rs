@@ -31,6 +31,7 @@ struct Field {
     scale: u32,
     signed: bool,
     packed: bool,
+    binary: bool,
 }
 
 impl Field {
@@ -48,6 +49,9 @@ impl Field {
         }
         if self.packed {
             s.push_str(" COMP-3");
+        }
+        if self.binary {
+            s.push_str(" BINARY");
         }
         s
     }
@@ -165,12 +169,16 @@ fn program(seed: u64, count: usize) -> String {
             2 => digits,
             _ => r.below(digits as u64 + 1) as u32,
         };
+        let signed = r.chance(60);
+        // A third of the items zoned, a third packed, a third binary.
+        let usage = r.below(3);
         fs.push(Field {
             name: format!("F{}", k + 1),
             digits,
             scale,
-            signed: r.chance(60),
-            packed: r.chance(50),
+            signed,
+            packed: usage == 1,
+            binary: usage == 2,
         });
     }
     let mut s = String::new();

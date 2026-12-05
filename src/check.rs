@@ -385,6 +385,20 @@ pub fn check_with(p: &Program, options: &Options) -> Analysis {
             copied_at: None,
         });
     }
+    if let Some(id) = p.short_binary() {
+        diags.push(Diag {
+            line: p.items[id].line,
+            sev: Sev::Note,
+            code: GNUCOBOL,
+            msg: format!(
+                "{} is a binary item of one or two digits: two bytes, as IBM lays it out. GnuCOBOL gives such an item one byte unless it is compiled with -fbinary-size=2-4-8 (or -std=ibm), so compile the translation with that option; without it, records and groups that hold such items are shorter",
+                p.items[id].name
+            ),
+            fix: String::new(),
+            file: None,
+            copied_at: None,
+        });
+    }
     diags.sort_by(|a, b| (a.line, a.code, &a.msg).cmp(&(b.line, b.code, &b.msg)));
     // Until here a line is a line of the text COPY put together.
     let diags = diags.into_iter().map(|d| p.sources.place(d)).collect();
@@ -446,10 +460,10 @@ impl<'a> C<'a> {
             Some(p) => format!(
                 "PIC {}{}",
                 p,
-                if it.usage == Usage::Comp3 {
-                    " COMP-3"
-                } else {
-                    ""
+                match it.usage {
+                    Usage::Comp3 => " COMP-3",
+                    Usage::Binary => " BINARY",
+                    Usage::Display => "",
                 }
             ),
             None => "a group".to_string(),
@@ -1878,6 +1892,9 @@ impl<'a> C<'a> {
                     }
                     if s.usage == Usage::Comp3 {
                         how.push("the packed digits are converted to characters");
+                    }
+                    if s.usage == Usage::Binary {
+                        how.push("the binary value is converted to characters");
                     }
                     if how.is_empty() {
                         how.push("the digits are copied as characters, left-justified");

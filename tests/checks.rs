@@ -1311,8 +1311,8 @@ fn every_check_switches_with_the_level() {
 #[test]
 fn unsupported_constructs_are_errors_with_their_line() {
     let data: [(&str, &str); 11] = [
-        ("01  A PIC 9(4) COMP.", "COMP"),
-        ("01  A PIC S9(4) BINARY.", "BINARY"),
+        ("01  A PIC 9(4) COMP-5.", "COMP-5"),
+        ("01  A COMP-1.", "COMP-1"),
         ("01  A PIC ZZ9.", "PICTURE ZZ9"),
         ("01  A PIC 9(3)V99 SIGN IS LEADING SEPARATE.", "SIGN"),
         ("01  A PIC X(3) JUSTIFIED RIGHT.", "JUSTIFIED"),

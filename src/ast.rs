@@ -12,6 +12,18 @@ pub type ItemId = usize;
 pub enum Usage {
     Display,
     Comp3,
+    /// BINARY, COMP and COMP-4: a halfword, a fullword or a doubleword,
+    /// by the number of digits, as IBM lays them out.
+    Binary,
+}
+
+/// The bytes of a binary item of so many digits.
+pub fn binary_size(digits: u32) -> usize {
+    match digits {
+        0..=4 => 2,
+        5..=9 => 4,
+        _ => 8,
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -510,6 +522,17 @@ impl Program {
         self.paras
             .iter()
             .position(|p| !p.name.is_empty() && p.name.eq_ignore_ascii_case(name))
+    }
+
+    /// The first binary item of one or two digits: GnuCOBOL gives such an
+    /// item one byte unless told otherwise, IBM two.
+    pub fn short_binary(&self) -> Option<ItemId> {
+        (0..self.items.len()).find(|&id| {
+            let it = &self.items[id];
+            it.usage == Usage::Binary
+                && !it.generated
+                && matches!(it.kind, Kind::Num { digits, .. } if digits <= 2)
+        })
     }
 
     /// A paragraph or a section as a statement names it: with OF and its

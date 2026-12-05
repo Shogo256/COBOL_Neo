@@ -15,9 +15,9 @@ plain COBOL: the same names, laid out to be read, with nothing of COBOL
 Neo's needed to run it.
 
 This is version 1.0, the first release, with the first steps towards 1.1:
-COPY and sections are read. It covers a part of COBOL, named below, and
-that part is narrower than most COBOL in use: COMP and BINARY items and
-CALL are not read yet. Anything outside it is refused with its line, never
+COPY, sections and binary items are read. It covers a part of COBOL,
+named below, and that part is narrower than most COBOL in use: CALL is
+not read yet. Anything outside it is refused with its line, never
 passed through unread.
 It has been verified with GnuCOBOL 3.2 only. **It has not been run against
 IBM Enterprise COBOL, nor against the Fujitsu or Hitachi compilers.**
@@ -266,9 +266,20 @@ since the statement on it was cut.
   under it. A copybook that copies itself is refused. See "Copybooks"
   below for where they are looked for and how their lines are named.
 - **Data.** Levels 01 to 49 and 77, and 88 (condition names, with THRU).
-  PIC 9, S, V and X, up to 18 digits. USAGE DISPLAY and COMP-3
-  (PACKED-DECIMAL), also on a group. VALUE. OCCURS n TIMES, nested.
-  REDEFINES. Qualification with OF and IN.
+  PIC 9, S, V and X, up to 18 digits. USAGE DISPLAY, COMP-3
+  (PACKED-DECIMAL) and BINARY (COMP, COMP-4), also on a group. VALUE.
+  OCCURS n TIMES, nested. REDEFINES. Qualification with OF and IN.
+- **Binary items.** BINARY, COMP, COMPUTATIONAL, COMP-4 and
+  COMPUTATIONAL-4 are one usage. An item of 1 to 4 digits is two bytes,
+  of 5 to 9 four, of 10 to 18 eight, the high-order byte first, negative
+  numbers in two's complement, with no bytes added to align it: the
+  layout of the Language Reference. A store is cut to the digits of the
+  PICTURE, as the compiler does under its default TRUNC(STD), so the
+  checks treat a binary item as any other numeric item: NEO1 reports the
+  store that drops digits. `VALIDATE` tests that the value of a binary
+  item is one its PICTURE has digits for (every pattern of its bytes is
+  a number, but not every number fits), and then its RANGE. See "The
+  COBOL it writes" for what GnuCOBOL needs to be told.
 - **Files.** SELECT ... ASSIGN TO a literal or a name; ORGANIZATION
   SEQUENTIAL or LINE SEQUENTIAL; ACCESS MODE SEQUENTIAL; FILE STATUS.
   FD with RECORD CONTAINS n CHARACTERS, BLOCK CONTAINS, LABEL RECORDS,
@@ -308,7 +319,12 @@ Each of these is an error naming the line; nothing is skipped silently.
   CICS; CALL and parameters (LINKAGE SECTION, PROCEDURE DIVISION USING);
   nested or several programs; DECLARATIVES, and sections with a segment
   number (`SECTION 50.`); EXIT SECTION and EXIT PARAGRAPH.
-- USAGE COMP, BINARY, COMP-1, COMP-2, COMP-5, INDEX, POINTER; edited
+- USAGE COMP-1, COMP-2, COMP-5, INDEX, POINTER; IS NUMERIC of a binary
+  item; an alphanumeric item in a group that is BINARY; the compiler
+  options TRUNC(BIN) and TRUNC(OPT), under which a binary item holds
+  more than its PICTURE says (a program that relies on them is read as
+  if under TRUNC(STD), with no warning: COBOL Neo does not see compiler
+  options); edited
   pictures and PIC A; SIGN, JUSTIFIED, BLANK WHEN ZERO, SYNCHRONIZED;
   level 66; OCCURS DEPENDING ON and INDEXED BY; more than 18 digits;
   VALUE on a group; hexadecimal and national literals.
@@ -408,6 +424,14 @@ takes it for part of the comment.
   stand (and the note says what GnuCOBOL will then do), for a
   translation that does under GnuCOBOL 3.2 exactly what the original
   does.
+- Binary items are written as they stand. GnuCOBOL with `-std=default`
+  gives a binary item of one or two digits one byte, where IBM (and
+  COBOL Neo's interpreter) gives two: a translation that has such an
+  item must be compiled with `-fbinary-size=2-4-8` (or `-std=ibm`), or
+  its records and groups come out shorter. COBOL Neo says so in a note,
+  `NEO-GNUCOBOL`, at the first such item, and in a comment at the top of
+  the COBOL it writes. Items of three digits and more are the same size
+  either way.
 - A source map (JSON) beside it: for each line written, the line of the
   source it came from and whether it was carried over (`source`),
   generated for a Neo construct on that line (`generated`), a comment
@@ -468,12 +492,13 @@ expansion to ICSF and PKCS #11 are planned for 1.1.
 ## Verification
 
 Measured on 2026-12-05, Linux x86-64, rustc 1.99.1, `cobc (GnuCOBOL) 3.2.0`
-with `-std=default`, cyclonedx-cli 0.30.0. `cargo test` runs 185 tests; all
+with `-std=default -fbinary-size=2-4-8`, cyclonedx-cli 0.30.0. `cargo test` runs 192 tests; all
 pass.
 
 | Suite | Tests | What it shows |
 |---|---|---|
 | `src` (unit) | 21 | decimal arithmetic against i128, rounding modes, the lexer, the numbering of lines through copybooks, the reserved words, the table of ICSF entry points |
+| `tests/binary.rs` | 7 | binary items: every spelling and size written to a file and compared byte for byte with what GnuCOBOL writes; stores cut to the PICTURE, and reported; group moves; VALIDATE of a binary item; a value past the PICTURE stopping the interpreter; seven things refused; the note for GnuCOBOL |
 | `tests/checks.rs` | 86 | each of the eight checks finds what it should and is quiet on sound code; the three levels; 35 unsupported constructs refused with their line |
 | `tests/copy.rs` | 13 | COPY and REPLACING: six programs with copybooks run three ways that agree (the translation in the reference interpreter and under GnuCOBOL, and the source as it stands under GnuCOBOL, which carries out the COPY itself); 12 REPLACING phrases against the text written out; findings, refusals, the source map and messages name the copybook and its line; 12 COPY statements that cannot be carried out, refused |
 | `tests/differential.rs` | 17 | 16 written programs and the README example: the reference interpreter and the generated COBOL under GnuCOBOL display the same, leave the same files, exit the same |
@@ -489,13 +514,14 @@ The **reference interpreter** ([src/interp.rs](src/interp.rs)) runs the
 lowered program with exact decimal arithmetic and keeps storage as bytes:
 zoned decimal with the sign in the zone of the last digit, packed decimal
 with the sign in the last half-byte, as GnuCOBOL lays them out on an ASCII
-machine. The generated programs take 12 items of 1 to 18 digits, zoned
-and packed, signed and unsigned, with values at the edges (zero, the
+machine, and binary with the high-order byte first. The generated
+programs take 12 items of 1 to 18 digits, zoned, packed and binary (a
+third each), signed and unsigned, with values at the edges (zero, the
 largest, one unit, a half), and run MOVE, COMPUTE and every form of the
 four arithmetic statements over them, with each rounding mode and with
 and without ON SIZE ERROR; every result is displayed and, at the end, the
-bytes of all items. Once, with `COBNEO_GEN_SCALE=15`, 1,560 such programs
-(54,000 statements) were run and agreed.
+bytes of all items. With `COBNEO_GEN_SCALE=15`, 1,560 such programs
+(54,000 statements) were run and agreed, binary items among them.
 
 Without GnuCOBOL on the path, or without `cyclonedx` for the one test
 that validates the CBOM, the tests that need them fail; they do not skip.
@@ -513,7 +539,7 @@ default; `medium`; `strong`). All three were run on 2026-12-05 and pass.
 | | weak | medium | strong |
 |---|---|---|---|
 | Sources damaged at random (lines dropped, swapped, words and characters changed, COPY statements put in) | 3,000 | 40,000 | 400,000 |
-| Generated programs with loops, tables, branches and paragraphs, run with the monitor | 150 | 2,000 | 20,000 |
+| Generated programs with loops, tables, branches and paragraphs, over zoned, packed and binary items, run with the monitor | 150 | 2,000 | 20,000 |
 | Of those, also compiled and run by GnuCOBOL | 12 | 80 | 400 |
 | Generated programs that write a file and read it back, run with the monitor | 75 | 1,000 | 10,000 |
 | Of those, also compiled and run by GnuCOBOL | 6 | 40 | 200 |
@@ -530,7 +556,7 @@ default; `medium`; `strong`). All three were run on 2026-12-05 and pass.
   a line; none makes COBOL Neo panic, and no translation makes the
   reference interpreter panic. The damage includes COPY statements,
   with and without REPLACING, of copybooks that are sound, damaged,
-  missing, or copy themselves. At strong: 44,226 translated, 355,774
+  missing, or copy themselves. At strong: 44,325 translated, 355,675
   refused, 0 panics.
 - **Soundness.** The reference interpreter records what a run does:
   stores that drop digits, reads of storage never set, FILE STATUS left
@@ -581,8 +607,8 @@ default; `medium`; `strong`). All three were run on 2026-12-05 and pass.
   refused for the same reason at the same line. (The message of a
   generated subscript check names its line, and so differs: `44` whole,
   `8 of CUT3` cut.) At strong, 20,000 programs were cut into 77,960
-  copybooks, 28,501 of them copied with REPLACING and 15,972 from inside
-  a copybook; 19,765 were translated alike, with 364,302 findings, and
+  copybooks, 28,505 of them copied with REPLACING and 15,971 from inside
+  a copybook; 19,765 were translated alike, with 369,213 findings, and
   235 refused alike. This shows that COPY changes nothing where the text
   is the same. It says nothing of text that REPLACING makes differ in
   more than one word, which the 12 phrases of `tests/copy.rs` cover.
@@ -595,7 +621,7 @@ default; `medium`; `strong`). All three were run on 2026-12-05 and pass.
   by GnuCOBOL as well, which must take the sections the same way. At
   strong, 20,000 programs were put into 38,108 sections and 14,895
   PERFORM and GO TO statements turned; 19,330 came out alike, with
-  358,637 findings, 208 were refused alike, and 400 agreed with
+  363,541 findings, 208 were refused alike, and 400 agreed with
   GnuCOBOL. This found one thing: a loop that performs a section did not
   see through the empty header to what the paragraph stores, and
   reported a read of a table the loop had filled.
@@ -718,6 +744,12 @@ items carries a sign of F from an unsigned source into a signed receiver.
   that size fares. Speed has been measured on that program only.
 - GnuCOBOL versions other than 3.2.0, and `-std` settings other than
   `default`.
+- Binary items on a machine that keeps the low-order byte first: the
+  bytes are those GnuCOBOL writes with its default `binary-byteorder`,
+  big-endian, which is also IBM's. And binary items in the UNTRUSTED
+  record of the generated programs for NEO3: those records are loaded
+  from literals, which cannot hold every byte, so VALIDATE of a binary
+  item is shown by one written test, not by the generator.
 - COPY as the IBM compiler carries it out. The rules were taken from its
   Language Reference; what was compared is GnuCOBOL's own COPY, on the
   programs of `tests/copy.rs`. Copybooks in a z/OS library, and names
@@ -740,9 +772,8 @@ items carries a sign of F from an unsigned source into a signed receiver.
   the semantics written out in it first; that is not started, and is not
   planned before the language stops moving.
 - **1.1.** First, what real programs cannot do without: COPY and
-  sections in the PROCEDURE DIVISION (both done, see above), then USAGE
-  COMP and BINARY,
-  CALL and the LINKAGE SECTION. Then: procedures with typed arguments and local variables;
+  sections in the PROCEDURE DIVISION, USAGE COMP and BINARY (all three
+  done, see above), then CALL and the LINKAGE SECTION. Then: procedures with typed arguments and local variables;
   typed module imports in place of COPY; free-format source; a date type;
   a CRYPTO statement switched by policy, with a key-handle type, expanding
   to ICSF and PKCS #11; a unit-test facility.

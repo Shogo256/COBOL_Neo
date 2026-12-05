@@ -548,7 +548,7 @@ fn what_is_wrong_in_a_copybook_is_reported_there() {
         ("       01  A PIC X(3) VALUE \"AB.\n", SYNTAX, 1),
         // Outside what is read.
         (
-            "       01  A PIC 9.\n       01  B PIC 9(4) COMP.\n",
+            "       01  A PIC 9.\n       01  B PIC 9(4) COMP-5.\n",
             UNSUPPORTED,
             2,
         ),
@@ -580,7 +580,7 @@ fn what_is_wrong_in_a_copybook_is_reported_there() {
     }
     // And what is wrong in the source after a COPY is on its own line.
     let src = program(
-        "       COPY BOOK.\n       01  N PIC 9 VALUE 1.\n       01  B PIC 9(4) COMP.\n",
+        "       COPY BOOK.\n       01  N PIC 9 VALUE 1.\n       01  B PIC 9(4) COMP-5.\n",
         "",
     );
     let d = refused(

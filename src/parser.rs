@@ -801,6 +801,11 @@ impl P {
                     "COMP-3",
                     "COMPUTATIONAL-3",
                     "PACKED-DECIMAL",
+                    "COMP",
+                    "COMPUTATIONAL",
+                    "BINARY",
+                    "COMP-4",
+                    "COMPUTATIONAL-4",
                 ]) {
                     if self.eat("USAGE") {
                         self.eat("IS");
@@ -809,32 +814,34 @@ impl P {
                     it.usage = match u.as_str() {
                         "DISPLAY" => Usage::Display,
                         "COMP-3" | "COMPUTATIONAL-3" | "PACKED-DECIMAL" => Usage::Comp3,
+                        "COMP" | "COMPUTATIONAL" | "BINARY" | "COMP-4" | "COMPUTATIONAL-4" => {
+                            Usage::Binary
+                        }
                         _ => {
-                            return self
-                                .unsupported(format!("USAGE {} (only DISPLAY and COMP-3)", u))
+                            return self.unsupported(format!(
+                                "USAGE {} (only DISPLAY, COMP-3 and BINARY)",
+                                u
+                            ))
                         }
                     };
                     it.usage_text = Some(u);
                     self.i += 1;
                 } else if self.is_any(&[
-                    "COMP",
-                    "COMPUTATIONAL",
-                    "BINARY",
                     "COMP-1",
                     "COMP-2",
-                    "COMP-4",
                     "COMP-5",
                     "COMPUTATIONAL-1",
                     "COMPUTATIONAL-2",
-                    "COMPUTATIONAL-4",
                     "COMPUTATIONAL-5",
                     "INDEX",
                     "POINTER",
                     "NATIONAL",
                     "DISPLAY-1",
                 ]) {
-                    return self
-                        .unsupported(format!("USAGE {} (only DISPLAY and COMP-3)", self.tok().up));
+                    return self.unsupported(format!(
+                        "USAGE {} (only DISPLAY, COMP-3 and BINARY)",
+                        self.tok().up
+                    ));
                 } else if self.eat_any(&["VALUE", "VALUES"]) {
                     self.eat_any(&["IS", "ARE"]);
                     it.value = Some(self.literal()?);
@@ -986,11 +993,19 @@ impl P {
                 (Some(p), false) => parse_pic(p, line)?,
             };
             let it = &mut self.prog.items[id];
-            if kind == Kind::Alnum && it.usage == Usage::Comp3 {
-                if it.usage_text.is_some() {
+            if kind == Kind::Alnum && it.usage != Usage::Display {
+                if let Some(u) = &it.usage_text {
                     return Err(Diag::syntax(
                         line,
-                        format!("{} is alphanumeric and cannot be COMP-3", name),
+                        format!("{} is alphanumeric and cannot be {}", name, u),
+                    ));
+                }
+                if it.usage == Usage::Binary {
+                    // COMP-3 on a group leaves its alphanumeric items as
+                    // they are; GnuCOBOL does not take that of BINARY.
+                    return Err(Diag::unsupported(
+                        line,
+                        format!("the alphanumeric item {} in a group that is BINARY", name),
                     ));
                 }
                 it.usage = Usage::Display;
@@ -1204,6 +1219,7 @@ impl P {
                 Kind::Num { digits, .. } => match it.usage {
                     Usage::Display => digits as usize,
                     Usage::Comp3 => digits as usize / 2 + 1,
+                    Usage::Binary => binary_size(digits),
                 },
                 Kind::Alnum => pic_len(it.pic.as_deref().unwrap_or("")),
                 Kind::Group => 0,
@@ -1722,7 +1738,20 @@ impl P {
         let not = self.eat("NOT");
         if self.eat("NUMERIC") {
             return match lhs {
-                Expr::Op(Operand::Ref(r)) => Ok(Cond::Numeric(r, not)),
+                Expr::Op(Operand::Ref(r)) => {
+                    if self.prog.items[r.item].usage == Usage::Binary
+                        && self.prog.items[r.item].is_num()
+                    {
+                        return Err(Diag::unsupported(
+                            line,
+                            format!(
+                                "IS NUMERIC of the binary item {}: every value of its bytes is a number",
+                                r.text
+                            ),
+                        ));
+                    }
+                    Ok(Cond::Numeric(r, not))
+                }
                 _ => Err(Diag::syntax(line, "IS NUMERIC needs a data item")),
             };
         }

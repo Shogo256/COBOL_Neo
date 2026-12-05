@@ -258,6 +258,15 @@ fn encode(kind: &Kind, usage: Usage, size: usize, mag: &BigInt, neg: bool) -> Ve
             });
             nibbles.chunks(2).map(|c| (c[0] << 4) | c[1]).collect()
         }
+        Usage::Binary => {
+            // Two's complement, the high-order byte first.
+            let text: String = d.iter().map(|&b| b as char).collect();
+            let mut v: i128 = text.parse().expect("digits");
+            if neg && signed {
+                v = -v;
+            }
+            v.to_be_bytes()[16 - size..].to_vec()
+        }
     }
 }
 
@@ -305,7 +314,37 @@ fn decode(kind: &Kind, usage: Usage, bytes: &[u8]) -> Option<(String, bool)> {
             }
             None
         }
+        Usage::Binary => {
+            let digits = match kind {
+                Kind::Num { digits, .. } => *digits as usize,
+                _ => return None,
+            };
+            let v = binary_value(signed, bytes);
+            // A value its PICTURE has no digits for: what COBOL does with
+            // it is not defined (the compiler may take the PICTURE at its
+            // word), so it is no number here.
+            if v.unsigned_abs() >= 10u128.pow(digits as u32) {
+                return None;
+            }
+            Some((
+                format!("{:0width$}", v.unsigned_abs(), width = digits),
+                v < 0,
+            ))
+        }
     }
+}
+
+/// The number in the bytes of a binary item, whatever its PICTURE says.
+fn binary_value(signed: bool, bytes: &[u8]) -> i128 {
+    let mut v: i128 = if signed && bytes[0] & 0x80 != 0 {
+        -1
+    } else {
+        0
+    };
+    for &b in bytes {
+        v = (v << 8) | b as i128;
+    }
+    v
 }
 
 enum Val {
@@ -481,6 +520,18 @@ impl<'a> I<'a> {
                 let v = BigInt::parse(&digits).expect("digits");
                 Ok(Dec {
                     v: if neg { v.neg() } else { v },
+                    scale,
+                })
+            }
+            // The test VALIDATE makes of a binary item is whether its
+            // value is one its PICTURE has digits for: that test reads
+            // the value as it is.
+            None if it.usage == Usage::Binary && self.generated => {
+                let signed = matches!(it.kind, Kind::Num { signed: true, .. });
+                let v = binary_value(signed, &self.mem[off..off + it.size]);
+                let mag = BigInt::parse(&v.unsigned_abs().to_string()).expect("digits");
+                Ok(Dec {
+                    v: if v < 0 { mag.neg() } else { mag },
                     scale,
                 })
             }
