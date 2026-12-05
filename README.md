@@ -25,6 +25,8 @@ IBM Enterprise COBOL, nor against the Fujitsu or Hitachi compilers.**
 This page is a summary. The whole of it is in the documents under
 [docs/](docs/), listed [below](#documents); what each version changed is
 in the [release notes](https://github.com/Shogo256/COBOL_Neo/releases).
+The same repository is on
+[SourceForge](https://sourceforge.net/projects/cobol-neo/).
 
 ## What it looks like
 
