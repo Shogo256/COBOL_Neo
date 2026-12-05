@@ -300,18 +300,99 @@ fn fuzz_library() -> cobol_neo::copy::Books {
     ])
 }
 
+/// The translation of a damaged source that was translated, read again
+/// as a source of its own: it must be read, and run as the source runs.
+/// Each of the two runs has a directory of its own, so that neither finds
+/// what another left. None where the run of the source is cut off for
+/// not ending: there is nothing to hold the other against.
+fn fuzz_read_again(
+    b: &cobol_neo::Built,
+    world: &cobol_neo::interp::World,
+) -> Option<Result<(), String>> {
+    let first_dir = common::workdir("stress-fuzz-first");
+    let first = cobol_neo::interp::run_in(&b.lowered, &[], &first_dir, 3_000, world);
+    let endless = |e: &Option<String>| {
+        e.as_ref()
+            .is_some_and(|e| e.contains("does not seem to end"))
+    };
+    if endless(&first.error) {
+        return None;
+    }
+    let again = match cobol_neo::build(&b.output.cobol, "fuzz-again.cbl", Level::Warn) {
+        Ok(a) => a,
+        Err(d) => {
+            return Some(Err(format!(
+                "the translation is not read again: {}\n---- the translation ----\n{}",
+                d.iter()
+                    .map(|d| d.render("fuzz-again.cbl"))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                b.output.cobol
+            )))
+        }
+    };
+    let again_dir = common::workdir("stress-fuzz-again");
+    // Ten times the statements: what is generated runs again as written.
+    let second = cobol_neo::interp::run_in(&again.lowered, &[], &again_dir, 30_000, world);
+    let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+    let same = first.stdout == second.stdout
+        && first.code == second.code
+        && first.error.is_some() == second.error.is_some()
+        && common::files_in(&first_dir) == common::files_in(&again_dir);
+    if same {
+        return Some(Ok(()));
+    }
+    Some(Err(format!(
+        "read again, the translation does something else\n---- the source displays (exit {}, {:?}) ----\n{}---- its translation, read again (exit {}, {:?}) ----\n{}---- the translation ----\n{}",
+        first.code,
+        first.error,
+        text(&first.stdout),
+        second.code,
+        second.error,
+        text(&second.stdout),
+        b.output.cobol
+    )))
+}
+
 #[test]
 fn damaged_sources_get_an_answer_not_a_panic() {
     let s = strength();
     let corpus = corpus();
     let dir = common::workdir("stress-fuzz");
-    let quiet = std::panic::take_hook();
-    std::panic::set_hook(Box::new(|_| {}));
+    // A panic on this thread is caught and counted below, and is not
+    // shown; one on any other thread (another test, running beside this
+    // one) is shown as ever.
+    let this = std::thread::current().id();
+    let shown = std::sync::Arc::new(std::panic::take_hook());
+    let other = shown.clone();
+    std::panic::set_hook(Box::new(move |info| {
+        if std::thread::current().id() != this {
+            other(info);
+        }
+    }));
     let mut r = Rng::new(20261205);
     let library = fuzz_library();
     let options = cobol_neo::diag::Options::new(Level::Warn);
     let (mut built, mut refused, mut ran) = (0u64, 0u64, 0u64);
     let mut crashes: Vec<String> = Vec::new();
+    // Translations read again as sources and run, and those that then did
+    // something else than the source they were written from.
+    let (mut reread, mut parted) = (0u64, 0u64);
+    let mut partings: Vec<String> = Vec::new();
+    // The same date, time and (empty) input for both runs of a pair.
+    let world = cobol_neo::interp::World {
+        now: Some(cobol_neo::interp::Now {
+            year: 2026,
+            month: 12,
+            day: 6,
+            hour: 9,
+            minute: 30,
+            second: 15,
+            hundredths: 42,
+        }),
+        input: Some(Vec::new()),
+        stdin: false,
+    };
     let start = Instant::now();
     for n in 0..s.mutants {
         let src = mutate(r.pick(&corpus), &mut r);
@@ -326,7 +407,7 @@ fn damaged_sources_get_an_answer_not_a_panic() {
                     // No file is opened for output outside the scratch
                     // directory: the names are those of the corpus.
                     let run = cobol_neo::interp::run_limited(&b.lowered, &dir, 3_000);
-                    (true, run.error.is_none())
+                    (true, run.error.is_none(), fuzz_read_again(&b, &world))
                 }
                 Err(d) => {
                     assert!(
@@ -335,16 +416,37 @@ fn damaged_sources_get_an_answer_not_a_panic() {
                         "a refusal without an error: {:?}",
                         d
                     );
-                    (false, false)
+                    (false, false, None)
                 }
             }
         }));
         match outcome {
-            Ok((true, finished)) => {
+            Ok((true, finished, again)) => {
                 built += 1;
                 ran += finished as u64;
+                match again {
+                    Some(Ok(())) => reread += 1,
+                    Some(Err(what)) => {
+                        reread += 1;
+                        parted += 1;
+                        // Each one is named as it is met, so that a run
+                        // shows how many kinds there are.
+                        println!(
+                            "mutant {}: {}",
+                            n,
+                            what.lines().take(2).collect::<Vec<_>>().join(" | ")
+                        );
+                        if partings.len() < 3 {
+                            partings.push(format!(
+                                "mutant {}: {}\n---- the source ----\n{}",
+                                n, what, src
+                            ));
+                        }
+                    }
+                    None => {}
+                }
             }
-            Ok((false, _)) => refused += 1,
+            Ok((false, ..)) => refused += 1,
             Err(_) => {
                 if crashes.len() < 3 {
                     crashes.push(format!("mutant {}:\n{}", n, src));
@@ -352,16 +454,25 @@ fn damaged_sources_get_an_answer_not_a_panic() {
             }
         }
     }
-    std::panic::set_hook(quiet);
+    std::panic::set_hook(Box::new(move |info| shown(info)));
     println!(
-        "stress ({}): {} damaged sources in {:.1} s: {} translated ({} ran to an end), {} refused, {} panics",
+        "stress ({}): {} damaged sources in {:.1} s: {} translated ({} ran to an end), {} refused, {} panics; \
+         {} translations were read again and run, and {} did something else than their source",
         s.name,
         s.mutants,
         start.elapsed().as_secs_f64(),
         built,
         ran,
         refused,
-        s.mutants - built - refused
+        s.mutants - built - refused,
+        reread,
+        parted
+    );
+    assert!(
+        partings.is_empty(),
+        "{} translations, read again, did something else than their source; the first:\n{}",
+        parted,
+        partings[0]
     );
     assert!(
         crashes.is_empty(),
@@ -519,6 +630,32 @@ impl Gen {
         }
     }
 
+    /// ON SIZE ERROR whose last statement is closed by its END- word and
+    /// has no phrase of its own, and then NOT ON SIZE ERROR: the NOT
+    /// phrase is the outer statement's, and a translation that leaves the
+    /// inner one open gives it to that one (as 1.0.0 did).
+    fn closed_before_not(&mut self, depth: usize, end: &str) {
+        self.put(depth + 1, "ON SIZE ERROR".to_string());
+        if self.r.chance(30) {
+            self.put(depth + 2, "DISPLAY \"SIZE\"".to_string());
+        }
+        let t = self.target();
+        let inner = match self.r.below(5) {
+            0 => format!("ADD 1 TO {} END-ADD", t),
+            1 => format!("SUBTRACT 1 FROM {} END-SUBTRACT", t),
+            2 => {
+                let o = self.operand();
+                format!("COMPUTE {} = {} END-COMPUTE", t, o)
+            }
+            3 => format!("MULTIPLY 2 BY {} END-MULTIPLY", t),
+            _ => format!("DIVIDE 2 INTO {} END-DIVIDE", t),
+        };
+        self.put(depth + 2, inner);
+        self.put(depth + 1, "NOT ON SIZE ERROR".to_string());
+        self.put(depth + 2, "DISPLAY \"FITS\"".to_string());
+        self.put(depth, end.to_string());
+    }
+
     fn block(&mut self, depth: usize, count: u64, para: usize) {
         for _ in 0..count {
             self.stmt(depth, para);
@@ -541,18 +678,26 @@ impl Gen {
                     _ => "",
                 };
                 self.put(depth, format!("COMPUTE {}{} = {}", t, mark, e));
-                if self.r.chance(30) {
-                    self.put(depth + 1, "ON SIZE ERROR DISPLAY \"SIZE\"".to_string());
-                    self.put(depth, "END-COMPUTE".to_string());
+                match self.r.below(10) {
+                    0..=2 => {
+                        self.put(depth + 1, "ON SIZE ERROR DISPLAY \"SIZE\"".to_string());
+                        self.put(depth, "END-COMPUTE".to_string());
+                    }
+                    3 => self.closed_before_not(depth, "END-COMPUTE"),
+                    _ => {}
                 }
             }
             4 => {
                 let (verb, link) = *self.r.pick(&[("ADD", "TO"), ("SUBTRACT", "FROM")]);
                 let (o, t) = (self.operand(), self.target());
                 self.put(depth, format!("{} {} {} {}", verb, o, link, t));
-                if self.r.chance(40) {
-                    self.put(depth + 1, "ON SIZE ERROR CONTINUE".to_string());
-                    self.put(depth, format!("END-{}", verb));
+                match self.r.below(10) {
+                    0..=3 => {
+                        self.put(depth + 1, "ON SIZE ERROR CONTINUE".to_string());
+                        self.put(depth, format!("END-{}", verb));
+                    }
+                    4 => self.closed_before_not(depth, &format!("END-{}", verb)),
+                    _ => {}
                 }
             }
             5 => {
@@ -848,6 +993,44 @@ fn program(seed: u64) -> String {
     out
 }
 
+/// The translation of a generated program read again as a source of its
+/// own and run (see `common::read_again`): what parts that run from the
+/// run of the program, if anything does. This is asked of every generated
+/// program, where GnuCOBOL is given only some.
+fn read_again(
+    what: &str,
+    built: &cobol_neo::Built,
+    run: &cobol_neo::interp::RunResult,
+    ran_in: &std::path::Path,
+    name: &str,
+    max_steps: u64,
+) -> Option<String> {
+    let dir = common::workdir(name);
+    let (again, stopped) = common::read_again(what, &built.output.cobol, &[], &dir, &[], max_steps);
+    let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+    if again.stdout != run.stdout {
+        return Some(format!(
+            "read again, the translation displays something else\n---- the program displays ----\n{}---- its translation, read again ----\n{}---- the translation ----\n{}",
+            text(&run.stdout),
+            text(&again.stdout),
+            built.output.cobol
+        ));
+    }
+    if (again.code, stopped) != (run.code, run.error.is_some()) {
+        return Some(format!(
+            "read again, the translation ends otherwise: exit status {} (stopped by the interpreter: {}), and the program {} ({})",
+            again.code,
+            stopped,
+            run.code,
+            run.error.is_some()
+        ));
+    }
+    if again.files != common::files_in(ran_in) {
+        return Some("read again, the translation leaves other files".to_string());
+    }
+    None
+}
+
 /// Every line of the trace must carry a finding of the check, on that line
 /// (the statement may run over the two after it).
 fn missed(seen: &[u32], diags: &[Diag], code: &str) -> Vec<u32> {
@@ -895,6 +1078,16 @@ fn what_a_run_does_the_checks_have_reported() {
             stopped += 1;
         } else {
             ended += 1;
+        }
+        if let Some(d) = read_again(
+            &format!("seed {}", seed),
+            &built,
+            &run,
+            &dir,
+            "stress-sound-again",
+            4_000_000,
+        ) {
+            fail(d);
         }
         truncations += run.trace.truncations.len() as u64;
         unset += run.trace.uninitialised.len() as u64;
@@ -1436,8 +1629,18 @@ fn file_program(seed: u64) -> String {
                     "MOVE \"N\" TO SW",
                     "DISPLAY \"END\"",
                 ]);
-                b(&mut l, &format!("    AT END {}", set));
-                if r.chance(30) {
+                // Seldom with a READ closed by END-READ as the last
+                // statement of AT END: the NOT AT END after it is the
+                // outer READ's.
+                let closed = r.chance(15);
+                if closed {
+                    b(&mut l, "    AT END");
+                    b(&mut l, &format!("        {}", set));
+                    b(&mut l, "        READ IN-F END-READ");
+                } else {
+                    b(&mut l, &format!("    AT END {}", set));
+                }
+                if closed || r.chance(30) {
                     b(&mut l, "    NOT AT END");
                     for u in uses(&mut r, "        ") {
                         b(&mut l, &u);
@@ -1860,6 +2063,16 @@ fn what_a_run_does_with_files_the_checks_have_reported() {
             Some(e) => fail(format!("the reference interpreter stopped: {}", e)),
             None => false,
         };
+        if let Some(d) = read_again(
+            &format!("seed {}", seed),
+            &built,
+            &run,
+            &dir,
+            "stress-files-again",
+            400_000,
+        ) {
+            fail(d);
+        }
         unset += run.trace.uninitialised.len() as u64;
         unread += run.trace.unchecked_status.len() as u64;
         for (seen, code, what) in [
@@ -2159,7 +2372,14 @@ fn indexed_program(seed: u64) -> String {
                 b(&mut l, "MOVE \"ZZ\" TO R-X");
             }
             b(&mut l, "WRITE RND-REC");
-            if plain || r.chance(60) {
+            if r.chance(20) {
+                // A statement closed by its END- word before the NOT
+                // phrase, which is the WRITE's.
+                b(&mut l, "    INVALID KEY");
+                b(&mut l, "        REWRITE RND-REC END-REWRITE");
+                b(&mut l, "    NOT INVALID KEY DISPLAY \"WRITTEN\"");
+                b(&mut l, "END-WRITE");
+            } else if plain || r.chance(60) {
                 b(&mut l, "    INVALID KEY DISPLAY \"THERE ALREADY\"");
                 b(&mut l, "    NOT INVALID KEY DISPLAY \"WRITTEN\"");
                 b(&mut l, "END-WRITE");
@@ -2169,7 +2389,13 @@ fn indexed_program(seed: u64) -> String {
         // A record is deleted by key.
         5 => {
             b(&mut l, "DELETE RND-F");
-            if plain || r.chance(60) {
+            if r.chance(25) {
+                b(&mut l, "    INVALID KEY");
+                b(&mut l, "        MOVE 10 TO R-KEY");
+                b(&mut l, "        READ RND-F END-READ");
+                b(&mut l, "    NOT INVALID KEY DISPLAY \"DELETED\"");
+                b(&mut l, "END-DELETE");
+            } else if plain || r.chance(60) {
                 b(&mut l, "    INVALID KEY DISPLAY \"NOTHING TO DELETE\"");
                 b(&mut l, "    NOT INVALID KEY DISPLAY \"DELETED\"");
                 b(&mut l, "END-DELETE");
@@ -2301,6 +2527,16 @@ fn what_a_run_does_with_indexed_files_the_checks_have_reported() {
             Some(e) => fail(format!("the reference interpreter stopped: {}", e)),
             None => false,
         };
+        if let Some(d) = read_again(
+            &format!("seed {}", seed),
+            &built,
+            &run,
+            &dir,
+            "stress-indexed-again",
+            400_000,
+        ) {
+            fail(d);
+        }
         unset += run.trace.uninitialised.len() as u64;
         unread += run.trace.unchecked_status.len() as u64;
         for (seen, code, what) in [
@@ -2660,6 +2896,16 @@ fn what_a_run_uses_unvalidated_or_untested_the_checks_have_reported() {
                 }
                 _ => fail(format!("the reference interpreter stopped: {}", e)),
             }
+        }
+        if let Some(d) = read_again(
+            &format!("seed {}", seed),
+            &built,
+            &run,
+            &dir,
+            "stress-guarded-again",
+            400_000,
+        ) {
+            fail(d);
         }
         unvalidated += run.trace.unvalidated.len() as u64;
         untested += run.trace.undiscriminated.len() as u64;

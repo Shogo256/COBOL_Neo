@@ -729,6 +729,37 @@ impl Program {
         out
     }
 
+    /// True when a reference can name this item and no other: no other
+    /// item, and no condition name, has its name under the names this one
+    /// has above it. COBOL lets two items share a name and what is above
+    /// them, as long as no statement names either.
+    pub fn nameable(&self, id: ItemId) -> bool {
+        let above = |i: ItemId| -> Vec<String> {
+            self.ancestors(i)
+                .into_iter()
+                .filter(|&a| !self.items[a].is_filler())
+                .map(|a| self.items[a].name.to_ascii_uppercase())
+                .collect()
+        };
+        let name = &self.items[id].name;
+        let mine = above(id);
+        // The qualifiers of a reference are found in order among the
+        // names above an item, and need not be all of them.
+        let fits = |theirs: &[String]| {
+            let mut left = theirs.iter();
+            mine.iter().all(|q| left.any(|t| t == q))
+        };
+        let another = self.items.iter().enumerate().any(|(j, it)| {
+            j != id && !it.generated && it.name.eq_ignore_ascii_case(name) && fits(&above(j))
+        });
+        let a_condition = self.conds.iter().any(|c| {
+            let mut theirs = vec![self.items[c.parent].name.to_ascii_uppercase()];
+            theirs.extend(above(c.parent));
+            c.name.eq_ignore_ascii_case(name) && fits(&theirs)
+        });
+        !another && !a_condition
+    }
+
     /// True for what FUNCTION CURRENT-DATE gives, or some characters of it.
     pub fn is_current_date(&self, id: ItemId) -> bool {
         self.current_date.is_some()

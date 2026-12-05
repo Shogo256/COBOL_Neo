@@ -340,3 +340,9 @@ fn a_statement_closed_before_a_not_phrase_stays_closed() {
         "A 8 B 3\nCALL: ON EXCEPTION\nREAD 00 ONE \nWRITE 00\nREWRITE 00\nDELETE 00\n"
     );
 }
+
+#[test]
+fn validate_names_items_of_one_name_by_their_groups() {
+    let t = text(&run_neo("samename.neo.cbl", &[]));
+    assert_eq!(t, "INVALID\nINVALID\nVALID 123 456 7\n007\n");
+}

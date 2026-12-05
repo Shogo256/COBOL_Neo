@@ -77,9 +77,11 @@ recheck = 2027-06-04
 files = src/lower.rs
 files = src/emit.rs
 standard = COBOL that GnuCOBOL 3.2 compiles with -std=default, with no runtime library of COBOL Neo's
+standard = a translation read again as a source runs in the reference interpreter as the program it was written from, but for a VALIDATE of a binary item (README.md)
 standard = the source map (README.md)
 verify = command -v cobc
 verify = cargo test --release --offline --test differential
+verify = cargo test --release --offline --test stress -- damaged what_a_run
 verify = cargo test --release --offline --test legacy
 verify = cargo test --release --offline --test systems
 verify = cargo test --release --offline --test cli -- build levels

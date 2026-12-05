@@ -222,7 +222,7 @@ fn validate_tests_that_a_binary_item_is_within_its_picture() {
         ));
     }
     let src = src.replace("       01  RAW                 PIC X(6).\n", &data);
-    let r = common::differential_at("binary_validate", &src, &[], Level::Strict);
+    let r = common::differential_not_read_again("binary_validate", &src, &[], Level::Strict);
     assert_eq!(
         String::from_utf8_lossy(&r.stdout),
         "VALID 33 +321\nINVALID\nINVALID\nINVALID\n+00354\n"

@@ -58,7 +58,9 @@ pub struct Ran {
     pub files: BTreeMap<String, Vec<u8>>,
 }
 
-fn files_in(dir: &Path) -> BTreeMap<String, Vec<u8>> {
+/// The files a run left in `dir`, the program and what is kept beside it
+/// aside.
+pub fn files_in(dir: &Path) -> BTreeMap<String, Vec<u8>> {
     let mut out = BTreeMap::new();
     for e in std::fs::read_dir(dir).expect("read the scratch directory") {
         let e = e.expect("a directory entry");
@@ -264,6 +266,10 @@ fn show(b: &[u8]) -> String {
 
 /// The first line where two outputs part, each side shown.
 fn first_difference(a: &[u8], b: &[u8]) -> String {
+    first_difference_of(a, b, ("reference interpreter", "GnuCOBOL"))
+}
+
+fn first_difference_of(a: &[u8], b: &[u8], sides: (&str, &str)) -> String {
     let (la, lb): (Vec<&[u8]>, Vec<&[u8]>) = (
         a.split(|c| *c == b'\n').collect(),
         b.split(|c| *c == b'\n').collect(),
@@ -274,11 +280,15 @@ fn first_difference(a: &[u8], b: &[u8]) -> String {
             lb.get(i).copied().unwrap_or(b"<nothing>"),
         );
         if x != y {
+            let w = sides.0.len().max(sides.1.len()) + 1;
             return format!(
-                "line {} of the output:\n  reference interpreter: {}\n  GnuCOBOL:              {}",
+                "line {} of the output:\n  {:<w$} {}\n  {:<w$} {}",
                 i + 1,
+                format!("{}:", sides.0),
                 show(x),
-                show(y)
+                format!("{}:", sides.1),
+                show(y),
+                w = w
             );
         }
     }
@@ -312,6 +322,91 @@ pub fn assert_same(what: &str, reference: &Ran, gnucobol: &Ran) {
     }
 }
 
+/// The translation read again, as a source of its own, and run in the
+/// reference interpreter in `dir`: what it displays, how it ends and what
+/// it leaves. COBOL Neo wrote it, so COBOL Neo reads it; and what it reads
+/// there must be the program it was written from. A statement written so
+/// that it says something else (left open where the source had closed it,
+/// a phrase now taken for another statement's) runs otherwise here, in
+/// every program this is asked of, not only in those GnuCOBOL is given.
+/// The second value is true when the interpreter refused to go on.
+pub fn read_again(
+    what: &str,
+    cobol: &str,
+    called: &[&cobol_neo::ast::Program],
+    dir: &Path,
+    inputs: &[(&str, &[u8])],
+    max_steps: u64,
+) -> (Ran, bool) {
+    read_again_in(
+        what,
+        cobol,
+        called,
+        dir,
+        inputs,
+        max_steps,
+        &cobol_neo::interp::World::default(),
+    )
+}
+
+/// The same, in a world that is given.
+pub fn read_again_in(
+    what: &str,
+    cobol: &str,
+    called: &[&cobol_neo::ast::Program],
+    dir: &Path,
+    inputs: &[(&str, &[u8])],
+    max_steps: u64,
+    world: &cobol_neo::interp::World,
+) -> (Ran, bool) {
+    let again = match cobol_neo::build(cobol, what, Level::Warn) {
+        Ok(b) => b,
+        Err(d) => panic!(
+            "{}: the translation is not read again:\n{}\n---- the translation ----\n{}",
+            what,
+            d.iter()
+                .map(|d| d.render(what))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            cobol
+        ),
+    };
+    std::fs::create_dir_all(dir).expect("create a scratch directory");
+    seed(dir, inputs);
+    let r = cobol_neo::interp::run_in(&again.lowered, called, dir, max_steps, world);
+    (
+        Ran {
+            stdout: r.stdout,
+            code: r.code,
+            files: files_in(dir),
+        },
+        r.error.is_some(),
+    )
+}
+
+/// The run of a translation read again, held against the run of the
+/// program it was written from.
+pub fn assert_read_alike(what: &str, first: &Ran, first_stopped: bool, again: &Ran, stopped: bool) {
+    let sides = ("the program", "its translation, read again");
+    assert!(
+        first.stdout == again.stdout,
+        "{}: read again, the translation displays something else, at {}",
+        what,
+        first_difference_of(&first.stdout, &again.stdout, sides)
+    );
+    assert_eq!(
+        (first.code, first_stopped),
+        (again.code, stopped),
+        "{}: read again, the translation ends otherwise (exit status, and whether the interpreter stopped it)",
+        what
+    );
+    assert!(
+        first.files == again.files,
+        "{}: read again, the translation leaves other files",
+        what
+    );
+}
+
 /// Translate a source at `warn`, then run the result both ways and compare.
 /// Returns what the program displayed.
 pub fn differential(name: &str, src: &str, inputs: &[(&str, &[u8])]) -> Ran {
@@ -321,6 +416,31 @@ pub fn differential(name: &str, src: &str, inputs: &[(&str, &[u8])]) -> Ran {
 /// The same at a given level. At `strict` the source must be free of
 /// findings (notes of generated checks aside).
 pub fn differential_at(name: &str, src: &str, inputs: &[(&str, &[u8])], level: Level) -> Ran {
+    differential_how(name, src, inputs, level, true)
+}
+
+/// The same for the one kind of translation that is not read again
+/// alike: of a VALIDATE of a binary item. The test it becomes (is the
+/// value one the PICTURE has digits for?) reads the item as it is, which
+/// in the interpreter only a generated statement may; read again it is a
+/// statement like any other, and where the item holds more than its
+/// PICTURE the interpreter stops, as it does for any such read.
+pub fn differential_not_read_again(
+    name: &str,
+    src: &str,
+    inputs: &[(&str, &[u8])],
+    level: Level,
+) -> Ran {
+    differential_how(name, src, inputs, level, false)
+}
+
+fn differential_how(
+    name: &str,
+    src: &str,
+    inputs: &[(&str, &[u8])],
+    level: Level,
+    again: bool,
+) -> Ran {
     let built = match cobol_neo::build(src, name, level) {
         Ok(b) => b,
         Err(d) => panic!(
@@ -348,6 +468,17 @@ pub fn differential_at(name: &str, src: &str, inputs: &[(&str, &[u8])], level: L
     let reference = run_reference(&built.lowered, &rd, inputs);
     let gnu = run_cobol(&built.output.cobol, &gd, inputs);
     assert_same(name, &reference, &gnu);
+    if again {
+        let (again, stopped) = read_again(
+            name,
+            &built.output.cobol,
+            &[],
+            &dir.join("again"),
+            inputs,
+            cobol_neo::interp::MAX_STEPS,
+        );
+        assert_read_alike(name, &reference, false, &again, stopped);
+    }
     reference
 }
 
@@ -401,6 +532,15 @@ pub fn differential_books(
     let reference = run_reference(&built.lowered, &rd, inputs);
     let gnu = run_cobol(&built.output.cobol, &gd, inputs);
     assert_same(name, &reference, &gnu);
+    let (again, stopped) = read_again(
+        name,
+        &built.output.cobol,
+        &[],
+        &dir.join("again"),
+        inputs,
+        cobol_neo::interp::MAX_STEPS,
+    );
+    assert_read_alike(name, &reference, false, &again, stopped);
     let original = run_cobol_with(src, &od, inputs, books);
     assert_same(
         &format!("{} (the source, with GnuCOBOL's own COPY)", name),
@@ -469,6 +609,23 @@ pub fn differential_calls_how(
     let texts: Vec<String> = subs.iter().map(|b| b.output.cobol.clone()).collect();
     let gnu = run_cobol_all(&main.output.cobol, &texts, &gd, inputs, &[]);
     assert_same(name, &reference, &gnu);
+    // Read again: each called program from its translation, and then the
+    // first program from its own.
+    let reread: Vec<cobol_neo::Built> = texts
+        .iter()
+        .enumerate()
+        .map(|(n, text)| translate(text, &format!("{}-called-{}-again", name, n + 1)))
+        .collect();
+    let reread: Vec<&cobol_neo::ast::Program> = reread.iter().map(|b| &b.lowered).collect();
+    let (again, stopped) = read_again(
+        name,
+        &main.output.cobol,
+        &reread,
+        &dir.join("again"),
+        inputs,
+        cobol_neo::interp::MAX_STEPS,
+    );
+    assert_read_alike(name, &reference, false, &again, stopped);
     if !as_they_stand {
         return reference;
     }
@@ -522,6 +679,16 @@ pub fn differential_outside(name: &str, src: &str, outside: &Outside) -> Ran {
     };
     let gnu = run_cobol_outside(&built.output.cobol, &[], &gd, &[], &[], outside);
     assert_same(name, &reference, &gnu);
+    let (again, stopped) = read_again_in(
+        name,
+        &built.output.cobol,
+        &[],
+        &dir.join("again"),
+        &[],
+        cobol_neo::interp::MAX_STEPS,
+        &outside.world(),
+    );
+    assert_read_alike(name, &reference, false, &again, stopped);
     let original = run_cobol_outside(src, &[], &od, &[], &[], outside);
     assert_same(
         &format!("{} (the source as it stands)", name),

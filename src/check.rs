@@ -633,6 +633,47 @@ fn walk_program<'a>(p: &'a Program, options: &Options, fresh: bool) -> C<'a> {
     c
 }
 
+/// True when an expression divides by what is not written out as a number
+/// other than zero. What an item holds is not looked at: this is asked
+/// where no state is at hand, and errs to the side of "may".
+fn may_divide_by_zero(e: &Expr) -> bool {
+    match e {
+        Expr::Op(_) => false,
+        Expr::Neg(e) | Expr::Paren(e) => may_divide_by_zero(e),
+        Expr::Bin(a, op, b) => {
+            (*op == '/' && !nonzero_number(b)) || may_divide_by_zero(a) || may_divide_by_zero(b)
+        }
+    }
+}
+
+fn nonzero_number(e: &Expr) -> bool {
+    match e {
+        Expr::Op(Operand::Num(n)) => !n.val.is_zero(),
+        Expr::Neg(e) | Expr::Paren(e) => nonzero_number(e),
+        _ => false,
+    }
+}
+
+/// The same for DIVIDE: its divisor is what comes before INTO, or after
+/// BY, and before INTO there may be only one operand.
+fn divisor_may_be_zero(a: &Arith) -> bool {
+    if a.verb != Verb::Divide {
+        return false;
+    }
+    let number = |o: &Operand| matches!(o, Operand::Num(n) if !n.val.is_zero());
+    match (a.by, &a.second, a.ops.as_slice()) {
+        (true, Some(o), _) => !number(o),
+        (false, _, [o]) => !number(o),
+        _ => true,
+    }
+}
+
+fn prohibited(targets: &[Target]) -> bool {
+    targets
+        .iter()
+        .any(|t| t.rounded == Some(crate::num::Round::Prohibited))
+}
+
 /// How many characters a STRING moves into the first positions of its
 /// receiver whatever its fields hold: those of the fields DELIMITED BY
 /// SIZE that come before any other.
@@ -2171,12 +2212,23 @@ impl<'a> C<'a> {
             let mut stored: Vec<&Ref> = Vec::new();
             match &s.kind {
                 S::Move(_, dst) => stored.extend(dst.iter().map(|(r, _)| r)),
+                // Arithmetic stores every time round only if nothing can
+                // keep it from storing: no ON SIZE ERROR, no divisor that
+                // may be zero (the statement then stores nothing), no
+                // rounding that is PROHIBITED.
                 S::Compute {
                     targets,
+                    expr,
                     on_error: None,
                     ..
-                } => stored.extend(targets.iter().map(|t| &t.r)),
-                S::Arith(a) if a.on_error.is_none() => {
+                } if !may_divide_by_zero(expr) && !prohibited(targets) => {
+                    stored.extend(targets.iter().map(|t| &t.r))
+                }
+                S::Arith(a)
+                    if a.on_error.is_none()
+                        && !prohibited(&a.targets)
+                        && !divisor_may_be_zero(a) =>
+                {
                     stored.extend(a.targets.iter().map(|t| &t.r))
                 }
                 S::SetTrue(l) => stored.extend(l.iter().map(|(_, r)| r)),
