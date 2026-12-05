@@ -208,7 +208,10 @@ What they do not do, in 1.0:
   the same element again while its subscript has not changed; or every
   element, after a loop that goes FROM 1 BY 1 (or FROM n BY -1) through
   the whole table and stores into it on every round, not under a
-  condition. A loop bounded by a data item, or a table filled by
+  condition, by a statement that is sure to store: not by arithmetic
+  with ON SIZE ERROR, with a divisor that may be zero (the statement
+  then stores nothing) or with rounding that is PROHIBITED. A loop
+  bounded by a data item, or a table filled by
   statements scattered over paragraphs, is reported though it may be
   sound. A loop that may run no times is not taken to have assigned
   anything.
@@ -226,6 +229,9 @@ What they do not do, in 1.0:
   Alphanumeric items pass as they are. Storage that is redefined is not
   covered by VALIDATE of the record around it: validate each view under
   the test of its discriminator. VALIDATE of data in a table is refused.
+  So is VALIDATE of a record with two numeric items of one name that
+  the names of their groups do not tell apart: VALIDATE becomes a test
+  of each item by its name, and COBOL has no name for either.
 - A statement that stores into an item and uses it as a subscript further
   on in the same statement is checked with the value before the store.
 
@@ -409,14 +415,14 @@ expansion to ICSF and PKCS #11 are planned for 1.1.
 ## Verification
 
 Measured on 2026-12-06, Linux x86-64, rustc 1.99.1, `cobc (GnuCOBOL) 3.2.0`
-with `-std=default`, cyclonedx-cli 0.30.0. `cargo test` runs 153 tests; all
+with `-std=default`, cyclonedx-cli 0.30.0. `cargo test` runs 156 tests; all
 pass.
 
 | Suite | Tests | What it shows |
 |---|---|---|
 | `src` (unit) | 16 | decimal arithmetic against i128, rounding modes, the lexer, the reserved words, the table of ICSF entry points |
-| `tests/checks.rs` | 86 | each of the eight checks finds what it should and is quiet on sound code; the three levels; 36 unsupported constructs refused with their line |
-| `tests/differential.rs` | 17 | 16 written programs and the README example: the reference interpreter and the generated COBOL under GnuCOBOL display the same, leave the same files, exit the same |
+| `tests/checks.rs` | 88 | each of the eight checks finds what it should and is quiet on sound code; the three levels; 36 unsupported constructs refused with their line |
+| `tests/differential.rs` | 18 | 17 written programs and the README example: the reference interpreter and the generated COBOL under GnuCOBOL display the same, leave the same files, exit the same |
 | `tests/generated.rs` | 6 | 104 generated programs, 3,600 arithmetic statements, compared the same way |
 | `tests/gnucobol_differences.rs` | 7 | the six differences listed below, as they stand, and that the first and the sixth (in a comparison, and in a range of EVALUATE, of a level-88 name, of VALIDATE) do not reach a translated program |
 | `tests/stress.rs` | 5 | fuzzing, soundness against a monitored run (arithmetic and tables, files, VALIDATE and discriminators), and scale, at the weak strength (see below) |
@@ -464,7 +470,7 @@ default; `medium`; `strong`). All three were run on 2026-12-06 and pass.
 
 - **Fuzzing.** Every damaged source gets a translation or an error with
   a line; none makes COBOL Neo panic, and no translation makes the
-  reference interpreter panic. At strong: 49,237 translated, 350,763
+  reference interpreter panic. At strong: 49,049 translated, 350,951
   refused, 0 panics.
 - **Soundness.** The reference interpreter records what a run does:
   stores that drop digits, reads of storage never set, FILE STATUS left
@@ -525,6 +531,19 @@ do what its source does not. The generators write no statement closed
 by its END- word inside ON SIZE ERROR with a NOT phrase after it, so no
 generated program had the shape. It was found by reading the code that
 writes such statements, and a written program now holds it.
+
+Nor did they find the two things put right in 1.0.2. Those were found
+on 2026-12-06 by tests written for the next version, which give every
+translation back to COBOL Neo as a source and whose generators write
+more shapes; these tests are not in this version. A loop through a
+whole table was taken to have filled it by a COMPUTE or a DIVIDE whose
+divisor may be zero, a statement that then stores nothing: a later read
+of the table was not reported by NEO5. And VALIDATE of a record with
+two numeric items of one name wrote two tests that name neither, which
+GnuCOBOL refuses as ambiguous; such a VALIDATE is now refused where it
+stands. Each has a test here now (`tests/checks.rs`, and
+[tests/programs/samename.neo.cbl](tests/programs/samename.neo.cbl) for
+names that their groups do tell apart).
 
 ### Three systems
 

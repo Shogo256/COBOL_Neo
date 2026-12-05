@@ -2400,6 +2400,22 @@ impl P {
                         "VALIDATE of data in a table (OCCURS)",
                     ));
                 }
+                // VALIDATE becomes a test of each numeric item, by its
+                // name: an item that shares its name, and what is above
+                // it, with another cannot be named.
+                let unnamed = self.prog.validate_set(target.item).into_iter().find(|&f| {
+                    let it = &self.prog.items[f];
+                    it.is_num() && !it.is_filler() && !self.prog.nameable(f)
+                });
+                if let Some(f) = unnamed {
+                    return Err(Diag::syntax(
+                        line,
+                        format!(
+                            "VALIDATE {}: {} is the name of more than one item there, and nothing tells them apart; VALIDATE tests each numeric item by its name",
+                            target.text, self.prog.items[f].name
+                        ),
+                    ));
+                }
                 self.eat("ON");
                 self.expect("INVALID")?;
                 let invalid = self.block()?;

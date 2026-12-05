@@ -563,6 +563,100 @@ fn neo3_validate_reaches_performed_paragraphs() {
     s.finds("NEO3", "ADD QTY TO TOTAL.");
 }
 
+#[test]
+fn neo3_validate_must_be_able_to_name_each_number_it_tests() {
+    let refused = |data: &[&'static str], named: &str| {
+        let s = Src {
+            neo: true,
+            files: Vec::new(),
+            fd: Vec::new(),
+            data: data.to_vec(),
+            body: vec![
+                "VALIDATE REC",
+                "    INVALID DISPLAY \"BAD\"",
+                "END-VALIDATE",
+                "STOP RUN.",
+            ],
+        };
+        let d = check_source(&s.text(), Level::Warn)
+            .err()
+            .unwrap_or_else(|| panic!("read:\n{}", s.text()));
+        assert_eq!(d.code, cobol_neo::diag::SYNTAX, "{:?}", d);
+        assert_eq!(d.line, s.line_of("VALIDATE REC"));
+        assert!(
+            d.msg.contains(&format!(
+                "VALIDATE REC: {} is the name of more than one item there",
+                named
+            )),
+            "{}",
+            d.msg
+        );
+        s
+    };
+    // The same name twice in one group; under two groups with no name;
+    // and under a group and again under a group of that group, where the
+    // first cannot be named without naming the second too.
+    refused(
+        &[
+            "01  REC UNTRUSTED.",
+            "    05  QTY PIC 9(3).",
+            "    05  QTY PIC 9(3).",
+        ],
+        "QTY",
+    );
+    refused(
+        &[
+            "01  REC UNTRUSTED.",
+            "    05  FILLER.",
+            "        10  QTY PIC 9(3).",
+            "    05  FILLER.",
+            "        10  QTY PIC 9(3).",
+        ],
+        "QTY",
+    );
+    refused(
+        &[
+            "01  REC UNTRUSTED.",
+            "    05  PART.",
+            "        10  QTY PIC 9(3).",
+            "        10  INNER.",
+            "            15  QTY PIC 9(3).",
+        ],
+        "QTY",
+    );
+    // Told apart by the groups they are in, or not numbers at all, or
+    // outside the record: these are read, and each test names its item.
+    let s = Src {
+        neo: true,
+        files: Vec::new(),
+        fd: Vec::new(),
+        data: vec![
+            "01  REC UNTRUSTED.",
+            "    05  FIRST-HALF.",
+            "        10  QTY PIC 9(3).",
+            "    05  SECOND-HALF.",
+            "        10  QTY PIC 9(3).",
+            "    05  NOTE-X PIC X.",
+            "    05  NOTE-X PIC X.",
+            "01  ELSEWHERE.",
+            "    05  QTY PIC 9(3) VALUE 7.",
+        ],
+        body: vec![
+            "VALIDATE REC",
+            "    INVALID DISPLAY \"BAD\"",
+            "END-VALIDATE",
+            "STOP RUN.",
+        ],
+    };
+    let built = build(&s.text(), "named.cbl", Level::Warn).expect("translated");
+    for test in [
+        "IF QTY OF FIRST-HALF OF REC IS NOT NUMERIC",
+        "IF QTY OF SECOND-HALF OF REC IS NOT NUMERIC",
+    ] {
+        assert!(built.output.cobol.contains(test), "{}", built.output.cobol);
+    }
+}
+
 // ---- 4: discriminated REDEFINES ----
 
 fn tagged(body: &[&'static str]) -> Src {
@@ -1699,6 +1793,60 @@ fn neo5_a_loop_through_the_whole_table_sets_it() {
             .collect();
         assert!(about_e.is_empty(), "{}: {:#?}", head, about_e);
     }
+}
+
+#[test]
+fn neo5_a_loop_fills_a_table_only_by_stores_that_are_sure_to_happen() {
+    let data = [
+        "01  T.",
+        "    05  E PIC 9(3) OCCURS 5.",
+        "01  D PIC 9 VALUE 0.",
+        "01  I PIC 9(2).",
+        "01  W PIC 9(3).",
+    ];
+    let looped = |store: &[&'static str]| {
+        let mut body = vec!["PERFORM VARYING I FROM 1 BY 1 UNTIL I > 5"];
+        body.extend_from_slice(store);
+        body.extend_from_slice(&["END-PERFORM", "MOVE E(3) TO W", "STOP RUN."]);
+        src(&data, &body)
+    };
+    // A divisor that may be zero, with no ON SIZE ERROR: the statement
+    // then stores nothing, and the loop has not filled the table. So
+    // with rounding that is PROHIBITED, where the result is not exact.
+    for store in [
+        &["    COMPUTE E(I) = 9 / D"][..],
+        &["    COMPUTE E(I) = 1 + (9 / D)"],
+        &["    DIVIDE D INTO 9 GIVING E(I)"],
+        &["    DIVIDE 9 BY D GIVING E(I)"],
+        &["    COMPUTE E(I) ROUNDED MODE IS PROHIBITED = 1 / 3"],
+        &[
+            "    COMPUTE E(I) = 9 / D",
+            "        ON SIZE ERROR CONTINUE",
+            "    END-COMPUTE",
+        ],
+    ] {
+        let s = looped(store);
+        let d = s.finds("NEO5", "MOVE E(3) TO W");
+        assert!(d.msg.starts_with("E "), "{}", d.msg);
+    }
+    // Where nothing can keep the statement from storing, it has.
+    for store in [
+        &["    COMPUTE E(I) = 9 / 3"][..],
+        &["    DIVIDE 3 INTO 9 GIVING E(I)"],
+        &["    DIVIDE 9 BY 3 GIVING E(I)"],
+        &["    COMPUTE E(I) = I + 1"],
+    ] {
+        looped(store).clean("NEO5");
+    }
+    // And in a run the table is read with nothing in it.
+    let s = looped(&["    COMPUTE E(I) = 9 / D"]);
+    let built = build(&s.text(), "unfilled.cbl", Level::Warn).expect("translated");
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("neo5_unfilled");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let run = cobol_neo::interp::run(&built.lowered, &dir);
+    assert!(run.error.is_none(), "{:?}", run.error);
+    assert_eq!(run.trace.uninitialised, [s.line_of("MOVE E(3) TO W")]);
 }
 
 #[test]
