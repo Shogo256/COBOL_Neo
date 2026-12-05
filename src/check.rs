@@ -345,6 +345,12 @@ pub fn check_with(p: &Program, options: &Options) -> Analysis {
         known: BTreeMap::new(),
         switches: BTreeMap::new(),
     };
+    // RETURN-CODE is zero when a run starts, and in a called program
+    // whatever the run has left in it: set, and not known.
+    if let Some(rc) = p.return_code {
+        init.assigned
+            .set_range(p.items[rc].offset, p.items[rc].total());
+    }
     // The LINKAGE SECTION is storage of the caller: what it holds is the
     // caller's to have set.
     for &id in &p.linkage {
@@ -2794,7 +2800,13 @@ impl<'a> C<'a> {
                 st.dead = true;
                 st
             }
-            S::Alter(..) | S::Exit | S::Continue | S::ReturnCode(_) => st,
+            S::Alter(..) | S::Exit | S::Continue => st,
+            S::ReturnCode(_) => {
+                if let Some(rc) = self.p.return_code {
+                    self.store_item(rc, false, &mut st);
+                }
+                st
+            }
             S::Open(list) => {
                 for (_, f) in list {
                     let what = format!("OPEN {}", self.p.files[*f].name);
@@ -2944,6 +2956,10 @@ impl<'a> C<'a> {
                     if let (By::Reference, Operand::Ref(r)) = (by, o) {
                         self.store(r, &mut called, sid);
                     }
+                }
+                // And RETURN-CODE is what the called program left in it.
+                if let Some(rc) = self.p.return_code {
+                    self.store_item(rc, false, &mut called);
                 }
                 let called = match not_exception {
                     Some(b) => self.walk_block(b, called),

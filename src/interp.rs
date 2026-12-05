@@ -95,7 +95,6 @@ struct I<'a> {
     out: Vec<u8>,
     files: Vec<Mode>,
     altered: HashMap<usize, usize>,
-    rc: i32,
     steps: u64,
     depth: usize,
     /// Statements being run, one inside the other.
@@ -186,7 +185,6 @@ fn load<'a>(p: &'a Program, lib: &'a [&'a Program], dir: &Path, max_steps: u64) 
         out: Vec::new(),
         files: p.files.iter().map(|_| Mode::Closed).collect(),
         altered: HashMap::new(),
-        rc: 0,
         steps: 0,
         depth: 0,
         nest: 0,
@@ -214,6 +212,10 @@ fn load<'a>(p: &'a Program, lib: &'a [&'a Program], dir: &Path, max_steps: u64) 
             let (off, len) = p.span(id);
             i.untrusted[off..off + len].fill(true);
         }
+    }
+    if let Some(rc) = p.return_code {
+        let (off, len) = p.span(rc);
+        i.written[off..off + len].fill(true);
     }
     // The LINKAGE SECTION is the caller's storage, and the caller's to
     // have set.
@@ -251,10 +253,11 @@ fn run_here(p: &Program, lib: &[&Program], dir: &Path, max_steps: u64) -> RunRes
         left.sort();
         i.trace.unchecked_status.extend(left);
     }
+    let code = if error.is_some() { 1 } else { i.rc() };
     RunResult {
         trace: i.trace,
         stdout: i.out,
-        code: if error.is_some() { 1 } else { i.rc },
+        code,
         error: error.or(flush.err()).map(|e| in_file(p, e)),
     }
 }
@@ -1229,6 +1232,27 @@ impl<'a> I<'a> {
         Ok(Flow::Next)
     }
 
+    /// RETURN-CODE as it stands. It is one for the whole run: a called
+    /// program finds what its caller had, and leaves its own.
+    fn rc(&self) -> i32 {
+        match self.p.return_code {
+            Some(id) => {
+                let it = &self.p.items[id];
+                binary_value(true, &self.mem[it.offset..it.offset + it.size]) as i32
+            }
+            None => 0,
+        }
+    }
+
+    fn set_rc(&mut self, v: i32) {
+        if let Some(id) = self.p.return_code {
+            let it = &self.p.items[id];
+            let bytes = (v as i16).to_be_bytes();
+            self.mem[it.offset..it.offset + it.size].copy_from_slice(&bytes);
+            self.written[it.offset..it.offset + it.size].fill(true);
+        }
+    }
+
     /// Run the program from its first statement.
     fn enter(&mut self) -> R<Flow> {
         if self.p.paras.is_empty() {
@@ -1347,14 +1371,15 @@ impl<'a> I<'a> {
         sub.steps = self.steps;
         sub.nest = self.nest;
         sub.depth = 0;
-        sub.rc = self.rc;
+        let rc = self.rc();
+        sub.set_rc(rc);
         sub.loaded = std::mem::take(&mut self.loaded);
         sub.active = self.active.clone();
         sub.active.push(name.to_string());
         let flow = sub.enter();
         self.out = std::mem::take(&mut sub.out);
         self.steps = sub.steps;
-        self.rc = sub.rc;
+        self.set_rc(sub.rc());
         self.loaded = std::mem::take(&mut sub.loaded);
         let flow = flow.map_err(|e| {
             if e.starts_with("in ") {
@@ -1830,7 +1855,7 @@ impl<'a> I<'a> {
                     self.do_move(&src, &target, line)?;
                 }
             }
-            S::ReturnCode(n) => self.rc = *n,
+            S::ReturnCode(n) => self.set_rc(*n),
             S::Passed(target, flag) => {
                 if self.mem[self.p.items[*flag].offset] == b'Y' {
                     for id in self.p.validate_set(*target) {

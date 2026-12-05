@@ -625,3 +625,95 @@ fn a_program_is_called_by_its_name_letter_for_letter() {
     );
     assert!(notes[0].msg.contains("calls HELPER"), "{}", notes[0].msg);
 }
+
+#[test]
+fn return_code_carries_what_a_called_program_says() {
+    let main = "\
+\x20      IDENTIFICATION DIVISION.
+       PROGRAM-ID. RCMAIN.
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01  N                   PIC 9(4) VALUE 0.
+       01  A                   PIC 9 VALUE 3.
+       PROCEDURE DIVISION.
+       MAIN-PARA.
+           IF RETURN-CODE = 0 DISPLAY \"STARTS AT ZERO\".
+           CALL \"RCSUB\" USING A.
+           IF RETURN-CODE NOT = 0
+               MOVE RETURN-CODE TO N
+               DISPLAY \"SUB SAID \" N
+           END-IF.
+           MOVE 4 TO A.
+           CALL \"RCSUB\" USING A.
+           EVALUATE RETURN-CODE
+               WHEN 0 DISPLAY \"OK\"
+               WHEN 8 DISPLAY \"EIGHT\"
+               WHEN OTHER DISPLAY \"OTHER\"
+           END-EVALUATE.
+           ADD 5 TO RETURN-CODE.
+           COMPUTE N = RETURN-CODE * 2.
+           DISPLAY N.
+           STOP RUN.
+";
+    let sub = "\
+\x20      IDENTIFICATION DIVISION.
+       PROGRAM-ID. RCSUB.
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01  SEEN                PIC 9(4).
+       LINKAGE SECTION.
+       01  X                   PIC 9.
+       PROCEDURE DIVISION USING X.
+           MOVE RETURN-CODE TO SEEN.
+           DISPLAY \"SUB FINDS \" SEEN.
+           IF X = 3
+               MOVE 12 TO RETURN-CODE
+           ELSE
+               MOVE 0 TO RETURN-CODE
+           END-IF.
+           GOBACK.
+";
+    let r = common::differential_calls("call_return_code", main, &[sub], &[]);
+    assert_eq!(
+        String::from_utf8_lossy(&r.stdout),
+        // There is one RETURN-CODE for the run: the called program finds
+        // what its caller had, and the caller what the called program left.
+        "STARTS AT ZERO\nSUB FINDS 0000\nSUB SAID 0012\nSUB FINDS 0012\nOK\n0010\n"
+    );
+    assert_eq!(r.code, 5, "the exit status is RETURN-CODE at STOP RUN");
+}
+
+#[test]
+fn after_a_call_return_code_is_whatever_was_left_in_it() {
+    // Known to be 3 before the CALL, it is not known afterwards: the
+    // subscript made from it gets its check.
+    let data = "\
+\x20      01  K                   PIC 9 VALUE 1.
+       01  T.
+           05  E               PIC 9 OCCURS 5 VALUE 0.
+";
+    let body = |call: &str| {
+        program(
+            data,
+            &format!(
+                "           MOVE 3 TO RETURN-CODE.\n{}           MOVE RETURN-CODE TO K.\n           MOVE 1 TO E(K).\n",
+                call
+            ),
+        )
+    };
+    let notes = |src: &str| -> usize {
+        check_source(src, Level::Warn)
+            .unwrap()
+            .analysis
+            .diags
+            .iter()
+            .filter(|d| d.code == "NEO7")
+            .count()
+    };
+    assert_eq!(notes(&body("")), 0, "RETURN-CODE is 3, and so is K");
+    assert_eq!(
+        notes(&body("           CALL \"SUB\".\n")),
+        1,
+        "RETURN-CODE is what SUB left"
+    );
+}

@@ -2024,7 +2024,7 @@ fn neo1_a_range_with_a_fraction_is_used() {
 }
 
 #[test]
-fn return_code_can_be_set_to_a_constant() {
+fn return_code_is_an_item_every_program_has() {
     let s = src(
         &["01  A PIC 9 VALUE 1."],
         &["MOVE 8 TO RETURN-CODE", "STOP RUN."],
@@ -2039,26 +2039,94 @@ fn return_code_can_be_set_to_a_constant() {
         "{}",
         built.output.cobol
     );
+    // It is not described in the COBOL that is written.
+    assert_eq!(built.output.cobol.matches("RETURN-CODE").count(), 1);
     assert_eq!(
         cobol_neo::interp::run(&built.lowered, std::path::Path::new(".")).code,
         8
     );
-    for stmt in [
-        "MOVE A TO RETURN-CODE",
-        "MOVE RETURN-CODE TO A",
-        "ADD 1 TO RETURN-CODE",
-        "MOVE 5000 TO RETURN-CODE",
+
+    // PIC S9(4) BINARY: it is read and stored like any such item, and the
+    // checks say what they say of one.
+    let s = src(
+        &[
+            "01  A PIC 9 VALUE 1.",
+            "01  WIDE PIC 9(6) VALUE 123456.",
+            "01  UNSET PIC 9(4).",
+            "01  KEPT PIC S9(4) VALUE 0.",
+        ],
+        &[
+            "MOVE RETURN-CODE TO KEPT",
+            "MOVE RETURN-CODE TO A",
+            "MOVE WIDE TO RETURN-CODE",
+            "MOVE UNSET TO RETURN-CODE",
+            "ADD 1 TO RETURN-CODE",
+            "    ON SIZE ERROR CONTINUE",
+            "END-ADD",
+            "IF RETURN-CODE > 4 OR RETURN-CODE IS NEGATIVE",
+            "    COMPUTE RETURN-CODE = KEPT / 2",
+            "END-IF",
+            "STOP RUN.",
+        ],
+    );
+    let neo1: Vec<u32> = s.findings("NEO1").iter().map(|d| d.line).collect();
+    assert_eq!(
+        neo1,
+        [
+            s.line_of("MOVE RETURN-CODE TO A"),
+            s.line_of("MOVE RETURN-CODE TO A"),
+            s.line_of("MOVE WIDE TO RETURN-CODE"),
+            s.line_of("COMPUTE RETURN-CODE = KEPT / 2"),
+        ],
+        "{:#?}",
+        s.findings("NEO1")
+    );
+    assert!(
+        s.findings("NEO1")[2]
+            .msg
+            .contains("RETURN-CODE (PIC S9(4) BINARY) holds 4 integer digits"),
+        "{}",
+        s.findings("NEO1")[2].msg
+    );
+    // Reading it is no read of unset storage: it is zero when a run starts.
+    let neo5: Vec<u32> = s.findings("NEO5").iter().map(|d| d.line).collect();
+    assert_eq!(neo5, [s.line_of("MOVE UNSET TO RETURN-CODE")]);
+
+    // What the IBM compiler and GnuCOBOL lay out differently is refused.
+    for (stmt, what) in [
+        ("DISPLAY RETURN-CODE", "DISPLAY of RETURN-CODE"),
+        ("DISPLAY \"RC \" RETURN-CODE", "DISPLAY of RETURN-CODE"),
+        (
+            "MOVE RETURN-CODE TO X",
+            "MOVE of RETURN-CODE to an item that is not numeric",
+        ),
+        (
+            "CALL \"SUB\" USING RETURN-CODE",
+            "RETURN-CODE as an argument of CALL",
+        ),
+        (
+            "CALL \"SUB\" USING BY CONTENT RETURN-CODE",
+            "RETURN-CODE as an argument of CALL",
+        ),
     ] {
-        let s = src(&["01  A PIC 9 VALUE 1."], &[stmt, "STOP RUN."]);
+        let s = src(
+            &["01  A PIC 9 VALUE 1.", "01  X PIC X(4)."],
+            &[stmt, "STOP RUN."],
+        );
         let d = check_source(&s.text(), Level::Warn)
             .err()
             .unwrap_or_else(|| panic!("{} was let through", stmt));
         assert!(
-            d.code == UNSUPPORTED && d.msg.contains("RETURN-CODE"),
-            "{:?}",
+            d.code == UNSUPPORTED && d.msg.contains(what),
+            "{}: {:?}",
+            stmt,
             d
         );
+        assert_eq!(d.line, s.line_of(stmt));
     }
+    // And it cannot be described: the name is the compiler's.
+    let s = src(&["01  RETURN-CODE PIC 9."], &["STOP RUN."]);
+    assert!(check_source(&s.text(), Level::Warn).is_err());
 }
 
 #[test]

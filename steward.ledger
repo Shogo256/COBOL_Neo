@@ -80,6 +80,7 @@ recheck = 2027-06-04
 [interpreter]
 files = src/interp.rs
 standard = agreement with the generated COBOL under GnuCOBOL 3.2, byte for byte, but for the differences listed in README.md
+standard = RETURN-CODE as PIC S9(4) BINARY, passed back to the caller, as in the Enterprise COBOL for z/OS 6.4 Language Reference ("RETURN-CODE"), read 2026-12-05
 standard = binary items as in the Enterprise COBOL for z/OS 6.4 Language Reference ("Computational items") and Programming Guide (TRUNC, default STD), as published at ibm.com/docs, read 2026-12-05
 verify = command -v cobc
 verify = cargo test --release --offline --test generated

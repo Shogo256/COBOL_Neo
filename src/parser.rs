@@ -1183,6 +1183,38 @@ impl P {
                 cursor += self.prog.items[r].total();
             }
         }
+        // RETURN-CODE, which every program has: PIC S9(4) BINARY, as the
+        // Language Reference describes it.
+        let rc = self.prog.items.len();
+        self.prog.items.push(Item {
+            line: 0,
+            level: 77,
+            name: "RETURN-CODE".into(),
+            parent: None,
+            children: Vec::new(),
+            pic: Some("S9(4)".into()),
+            usage: Usage::Binary,
+            usage_text: None,
+            occurs: None,
+            redefines: None,
+            discriminator: None,
+            value: None,
+            conds: Vec::new(),
+            untrusted: false,
+            range: None,
+            section: Section::Working,
+            kind: Kind::Num {
+                digits: 4,
+                scale: 0,
+                signed: true,
+            },
+            offset: cursor,
+            size: 2,
+            generated: true,
+        });
+        cursor += 2;
+        self.names.entry("RETURN-CODE".into()).or_default().push(rc);
+        self.prog.return_code = Some(rc);
         self.prog.storage = cursor;
 
         for (f, name, line) in std::mem::take(&mut self.status_names) {
@@ -1357,12 +1389,6 @@ impl P {
 
     fn reference(&mut self) -> R<(Found, Ref)> {
         let t = self.word("a data name")?;
-        if t.up == "RETURN-CODE" {
-            return Err(Diag::unsupported(
-                t.line,
-                "RETURN-CODE, other than MOVE of a whole number from 0 to 4095 TO RETURN-CODE",
-            ));
-        }
         if t.up == "FUNCTION" {
             return Err(Diag::unsupported(t.line, "intrinsic functions"));
         }
@@ -2229,6 +2255,10 @@ impl P {
         Ok(PerfCtl::Once)
     }
 
+    fn is_return_code(&self, o: &Operand) -> bool {
+        matches!(o, Operand::Ref(r) if Some(r.item) == self.prog.return_code)
+    }
+
     /// The program a CALL or CANCEL names: a literal, or an alphanumeric
     /// item that holds the name.
     fn call_target(&mut self, verb: &str) -> R<CallTarget> {
@@ -2315,23 +2345,6 @@ impl P {
                 }
                 let src = self.operand()?;
                 self.expect("TO")?;
-                if self.is("RETURN-CODE") {
-                    // The one use of RETURN-CODE that is read: setting the
-                    // exit status to a constant.
-                    let code = match &src {
-                        Operand::Num(n) if n.val.scale == 0 && !n.val.is_neg() => {
-                            n.val.v.to_i64().filter(|c| *c <= 4095)
-                        }
-                        _ => None,
-                    };
-                    return match code {
-                        Some(c) => {
-                            self.i += 1;
-                            Ok(Stmt { id, line, period: false, generated: false, kind: S::ReturnCode(c as i32) })
-                        }
-                        None => self.unsupported("RETURN-CODE, other than MOVE of a whole number from 0 to 4095 TO RETURN-CODE"),
-                    };
-                }
                 let mut dst = Vec::new();
                 loop {
                     let r = self.item_ref()?;
@@ -2343,6 +2356,16 @@ impl P {
                     if !(self.tok().kind == Tk::Word && self.names.contains_key(&self.tok().up)) {
                         break;
                     }
+                }
+                // As characters RETURN-CODE is four digits to the IBM
+                // compiler and nine to GnuCOBOL.
+                if self.is_return_code(&src)
+                    && dst.iter().any(|(d, _)| !self.prog.items[d.item].is_num())
+                {
+                    return Err(Diag::unsupported(
+                        line,
+                        "MOVE of RETURN-CODE to an item that is not numeric (move it to a numeric item first)",
+                    ));
                 }
                 S::Move(src, dst)
             }
@@ -2589,6 +2612,12 @@ impl P {
                                 "a literal is passed BY CONTENT; BY REFERENCE needs a data item",
                             ));
                         }
+                        if self.is_return_code(&o) {
+                            return Err(Diag::unsupported(
+                                at,
+                                "RETURN-CODE as an argument of CALL (it is two bytes to the IBM compiler and four to GnuCOBOL; move it to an item and pass that)",
+                            ));
+                        }
                         if matches!(o, Operand::Fig(_) | Operand::Num(_)) {
                             // How such a literal is laid out for the
                             // called program is the compiler's choice.
@@ -2665,6 +2694,12 @@ impl P {
                     return self.syntax(format!(
                         "DISPLAY needs something to display, found {}",
                         self.shown()
+                    ));
+                }
+                if ops.iter().any(|o| self.is_return_code(o)) {
+                    return Err(Diag::unsupported(
+                        line,
+                        "DISPLAY of RETURN-CODE: it is four digits to the IBM compiler and nine to GnuCOBOL (move it to a numeric item and display that)",
                     ));
                 }
                 if self.eat("UPON") && !self.eat_any(&["CONSOLE", "SYSOUT"]) {

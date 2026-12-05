@@ -373,7 +373,8 @@ pub enum S {
         invalid: Vec<Stmt>,
         not_invalid: Vec<Stmt>,
     },
-    /// Only after lowering: MOVE n TO RETURN-CODE.
+    /// Only after lowering: MOVE n TO RETURN-CODE, in a check COBOL Neo
+    /// wrote.
     ReturnCode(i32),
 }
 
@@ -440,6 +441,9 @@ pub struct Program {
     /// Level-01 and level-77 items of the LINKAGE SECTION, in order.
     pub linkage: Vec<ItemId>,
     pub has_linkage: bool,
+    /// RETURN-CODE: a binary item of four digits that every program has
+    /// and none describes. It is in no section, and is not written out.
+    pub return_code: Option<ItemId>,
     /// PROCEDURE DIVISION USING: the items of the LINKAGE SECTION that
     /// stand for the arguments of the CALL, in order.
     pub using: Vec<ItemId>,

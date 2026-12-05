@@ -295,8 +295,21 @@ since the statement on it was cut.
   of paragraphs and inline, with TIMES, UNTIL, VARYING, THRU, WITH TEST;
   GO TO; ALTER; OPEN, READ (INTO, AT END), WRITE (FROM), REWRITE, CLOSE;
   DISPLAY; STOP RUN; GOBACK; EXIT; CONTINUE; SET condition-name TO TRUE.
-  `MOVE n TO RETURN-CODE`, with n a whole number from 0 to 4095, sets the
-  exit status; RETURN-CODE is not read anywhere else.
+- **RETURN-CODE.** An item every program has and none describes: `PIC
+  S9(4) BINARY`, as the Language Reference has it, zero when a run
+  starts. It is stored into and read like any such item (MOVE,
+  arithmetic, IF, EVALUATE), and the checks treat it as one. At STOP RUN
+  it is the exit status. There is one for the whole run: a called
+  program finds what its caller had and leaves its own, so after a CALL
+  it is whatever the called program left, and nothing known of it before
+  is known. That the caller gets the called program's value is in the
+  Language Reference ("RETURN-CODE", read 2026-12-05); what a called
+  program finds on entry is not said there, and here it is what GnuCOBOL
+  gives it. Where the two compilers lay it
+  out differently, it is refused: DISPLAY of it, MOVE of it to an item
+  that is not numeric (four digits to IBM, nine to GnuCOBOL), and passing
+  it to a CALL (two bytes and four). A store of more than four digits is
+  cut by IBM and kept by GnuCOBOL; NEO1 reports such a store.
 - **Calls.** `CALL` of a literal or of an item that holds the name,
   `USING` items `BY REFERENCE` (the default) and `BY CONTENT`, and
   alphanumeric literals BY CONTENT; `ON EXCEPTION` (or `ON OVERFLOW`),
@@ -329,9 +342,8 @@ Each of these is an error naming the line; nothing is skipped silently.
   character-string is in another file than its word PIC; EXEC SQL, EXEC
   CICS; of CALL: BY VALUE, RETURNING, OMITTED, ADDRESS OF and LENGTH
   OF, and numeric literals and figurative constants as arguments; the
-  LOCAL-STORAGE SECTION; ENTRY; RECURSIVE, EXTERNAL and GLOBAL; reading
-  RETURN-CODE (so the return code of a called program cannot be
-  tested); nested programs, and several programs in one source; DECLARATIVES, and sections with a segment
+  LOCAL-STORAGE SECTION; ENTRY; RECURSIVE, EXTERNAL and GLOBAL; nested
+  programs, and several programs in one source; DECLARATIVES, and sections with a segment
   number (`SECTION 50.`); EXIT SECTION and EXIT PARAGRAPH.
 - USAGE COMP-1, COMP-2, COMP-5, INDEX, POINTER; IS NUMERIC of a binary
   item; an alphanumeric item in a group that is BINARY; the compiler
@@ -444,7 +456,7 @@ GnuCOBOL; a literal with small letters gets a note, `NEO-GNUCOBOL`.
 **The reference interpreter** runs a CALL when it is given the called
 programs (`cobneo run MAIN.cbl SUB.cbl ...`). A called program keeps its
 storage and its open files from one CALL to the next, until CANCEL;
-RETURN-CODE is one for the whole run; STOP RUN in any program ends the
+RETURN-CODE is one for the whole run (see above); STOP RUN in any program ends the
 run, and the end of a called program goes back. The arguments are
 copied in, and those passed BY REFERENCE copied back, which is the same
 as working on the caller's storage as long as no storage is passed
@@ -562,14 +574,14 @@ expansion to ICSF and PKCS #11 are planned for 1.1.
 ## Verification
 
 Measured on 2026-12-05, Linux x86-64, rustc 1.99.1, `cobc (GnuCOBOL) 3.2.0`
-with `-std=default -fbinary-size=2-4-8`, cyclonedx-cli 0.30.0. `cargo test` runs 206 tests; all
+with `-std=default -fbinary-size=2-4-8`, cyclonedx-cli 0.30.0. `cargo test` runs 208 tests; all
 pass.
 
 | Suite | Tests | What it shows |
 |---|---|---|
 | `src` (unit) | 21 | decimal arithmetic against i128, rounding modes, the lexer, the numbering of lines through copybooks, the reserved words, the table of ICSF entry points |
 | `tests/binary.rs` | 7 | binary items: every spelling and size written to a file and compared byte for byte with what GnuCOBOL writes; stores cut to the PICTURE, and reported; group moves; VALIDATE of a binary item; a value past the PICTURE stopping the interpreter; seven things refused; the note for GnuCOBOL |
-| `tests/call.rs` | 10 | CALL and the LINKAGE SECTION: four sets of programs run three ways that agree (the translations in the reference interpreter and, in one executable, under GnuCOBOL; and the sources as they stand under GnuCOBOL), with BY REFERENCE and BY CONTENT, storage kept and cancelled, nested calls, STOP RUN and RETURN-CODE from a called program, a called program with a file; what the checks take a CALL to do; 19 things refused; seven things COBOL does not define, stopping the interpreter |
+| `tests/call.rs` | 12 | CALL and the LINKAGE SECTION: five sets of programs run three ways that agree (the translations in the reference interpreter and, in one executable, under GnuCOBOL; and the sources as they stand under GnuCOBOL), with BY REFERENCE and BY CONTENT, storage kept and cancelled, nested calls, STOP RUN and RETURN-CODE from a called program, RETURN-CODE read after a CALL, a called program with a file; what the checks take a CALL to do; 19 things refused; seven things COBOL does not define, stopping the interpreter |
 | `tests/checks.rs` | 86 | each of the eight checks finds what it should and is quiet on sound code; the three levels; 35 unsupported constructs refused with their line |
 | `tests/copy.rs` | 13 | COPY and REPLACING: six programs with copybooks run three ways that agree (the translation in the reference interpreter and under GnuCOBOL, and the source as it stands under GnuCOBOL, which carries out the COPY itself); 12 REPLACING phrases against the text written out; findings, refusals, the source map and messages name the copybook and its line; 12 COPY statements that cannot be carried out, refused |
 | `tests/differential.rs` | 17 | 16 written programs and the README example: the reference interpreter and the generated COBOL under GnuCOBOL display the same, leave the same files, exit the same |
