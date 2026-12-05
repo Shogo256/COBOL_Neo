@@ -308,6 +308,12 @@ pub fn view_discs(p: &Program) -> (Vec<Option<ItemId>>, Vec<bool>) {
             is_disc[d] = true;
         }
     }
+    // Some characters of a view are of that view.
+    for id in 0..n {
+        if let Some(base) = p.view_base(id) {
+            view_disc[id] = view_disc[base];
+        }
+    }
     (view_disc, is_disc)
 }
 
@@ -627,6 +633,44 @@ impl<'a> C<'a> {
                 }
             }
         }
+        // EXIT SECTION goes to the end of the section. A PERFORM of the
+        // paragraph it stands in, or of paragraphs that stop short of
+        // that end, is then left for good: control runs on into whatever
+        // follows the section.
+        fn exits(stmts: &[Stmt], out: &mut Vec<(usize, Line)>) {
+            for s in stmts {
+                if let S::ExitTo(t, true) = &s.kind {
+                    out.push((*t, s.line));
+                }
+                for b in blocks(&s.kind) {
+                    exits(b, out);
+                }
+            }
+        }
+        for (q, para) in p.paras.iter().enumerate() {
+            let mut found = Vec::new();
+            exits(&para.stmts, &mut found);
+            for (to, line) in found {
+                let left = calls
+                    .iter()
+                    .flatten()
+                    .filter(|(a, z, _)| *a <= q && q <= *z && to > *z)
+                    .min_by_key(|(_, _, l)| *l);
+                if let Some(&(a, z, at)) = left {
+                    let z = if z == a { None } else { Some(z) };
+                    self.report(
+                        2,
+                        line,
+                        format!(
+                            "EXIT SECTION leaves the section, and with it the PERFORM {} at line {}, which ends before the section does: that PERFORM does not come back, and control runs on into what follows the section",
+                            p.perform_words(a, z).join(" "),
+                            p.sources.show(at)
+                        ),
+                        "use EXIT PARAGRAPH to leave the paragraph, or PERFORM the section".to_string(),
+                    );
+                }
+            }
+        }
     }
 
     fn syntactic_block(&mut self, stmts: &[Stmt]) {
@@ -712,6 +756,7 @@ impl<'a> C<'a> {
                             quals: Vec::new(),
                             subs: Vec::new(),
                             line: s.line,
+                            refmod: None,
                         }));
                         for (op, v) in [(RelOp::Lt, lo), (RelOp::Gt, hi)] {
                             let c = Cond::Rel(me.clone(), op, Expr::Op(Operand::Num(v)));
@@ -795,10 +840,12 @@ impl<'a> C<'a> {
                 }
                 // A section is performed whole, as it was written to be;
                 // THRU takes whatever stands between two names.
-                S::PerformPara(a, Some(b), _) if self.p.paras[*a].section_end != Some(*b) => {
+                S::PerformPara(a, z, _) if self.p.thru(*a, *z).is_some() => {
                     let (a, b) = (
                         self.p.para_words(*a).join(" "),
-                        self.p.para_words(*b).join(" "),
+                        self.p
+                            .para_words(self.p.thru(*a, *z).expect("a THRU"))
+                            .join(" "),
                     );
                     self.report(
                         2,
@@ -1366,7 +1413,9 @@ impl<'a> C<'a> {
         // 3: an UNTRUSTED record, not yet through VALIDATE.
         let root = self.p.root(r.item);
         let used = how == Use::Source || (how == Use::Compare && self.p.items[r.item].is_num());
-        if used && self.p.items[root].untrusted && !st.validated.get(r.item) {
+        // Some characters of an item are as validated as the item is.
+        let whole = self.p.view_base(r.item).unwrap_or(r.item);
+        if used && self.p.items[root].untrusted && !st.validated.get(whole) {
             let rn = self.name(root).to_string();
             self.report(
                 3,
@@ -1614,7 +1663,7 @@ impl<'a> C<'a> {
                         seen.pop();
                     }
                 }
-                S::GoTo(_) | S::StopRun | S::Goback => return,
+                S::GoTo(_) | S::ExitTo(..) | S::StopRun | S::Goback => return,
                 _ => {}
             }
             for r in stored {
@@ -2399,9 +2448,10 @@ impl<'a> C<'a> {
                 S::Call { args, .. } => args
                     .iter()
                     .any(|(by, o)| matches!((by, o), (By::Reference, Operand::Ref(r)) if hits(r))),
+                S::Initialize(l) => l.iter().any(hits),
                 S::PerformInline(_, PerfCtl::Varying { var, .. })
                 | S::PerformPara(_, _, PerfCtl::Varying { var, .. }) => hits(var),
-                S::GoTo(_) => leaving,
+                S::GoTo(_) | S::ExitTo(..) => leaving,
                 _ => false,
             };
             if direct {
@@ -2800,6 +2850,13 @@ impl<'a> C<'a> {
                 st.dead = true;
                 st
             }
+            // On to the end of the paragraph or of the section: a place in
+            // the program like any other, with nothing in it.
+            S::ExitTo(t, _) => {
+                self.jump(*t, &st);
+                st.dead = true;
+                st
+            }
             S::Alter(..) | S::Exit | S::Continue => st,
             S::ReturnCode(_) => {
                 if let Some(rc) = self.p.return_code {
@@ -2982,6 +3039,26 @@ impl<'a> C<'a> {
                 }
                 st
             }
+            S::Initialize(list) => {
+                for r in list {
+                    self.subscripts(r, &st, sid, true);
+                    if !r.subs.is_empty() {
+                        // One occurrence of a table: as a store into it.
+                        self.store(r, &mut st, sid);
+                        continue;
+                    }
+                    // Every named elementary item is set, wherever it
+                    // occurs; FILLER and redefinitions are not touched.
+                    for e in self.p.initialize_set(r.item) {
+                        self.forget(e, &mut st);
+                        let size = self.p.items[e].size;
+                        for off in self.p.occurrences(e) {
+                            st.assigned.set_range(off, size);
+                        }
+                    }
+                }
+                st
+            }
             S::StopRun | S::Goback => {
                 self.program_end(&st, s.line);
                 st.dead = true;
@@ -3019,6 +3096,7 @@ impl<'a> C<'a> {
                             quals: Vec::new(),
                             subs: Vec::new(),
                             line: s.line,
+                            refmod: None,
                         };
                         self.read(&r, &st, sid, false, Use::Other);
                     }

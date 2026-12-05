@@ -1345,11 +1345,11 @@ fn unsupported_constructs_are_errors_with_their_line() {
     let stmts: [(&str, &str); 17] = [
         ("CALL \"SUB\" USING BY VALUE A", "BY VALUE"),
         ("ACCEPT A", "ACCEPT"),
-        ("INITIALIZE A", "INITIALIZE"),
+        ("INITIALIZE A REPLACING NUMERIC DATA BY 1", "INITIALIZE"),
         ("STRING A DELIMITED BY SIZE INTO B", "STRING"),
         ("INSPECT B TALLYING A FOR ALL \"X\"", "INSPECT"),
         ("EXEC SQL COMMIT END-EXEC", "EXEC"),
-        ("MOVE B(1:2) TO B", "reference modification"),
+        ("MOVE B(A:2) TO B", "reference modification"),
         ("COMPUTE A = A ** 2", "exponentiation"),
         ("MOVE CORRESPONDING B TO B", "MOVE CORRESPONDING"),
         (

@@ -325,3 +325,232 @@ fn the_checks_follow_a_performed_section() {
     assert_eq!(neo5.len(), 1, "{:#?}", neo5);
     assert_eq!(neo5[0].line, line_of(src, "DISPLAY C"));
 }
+
+// ---- EXIT PARAGRAPH and EXIT SECTION ----
+
+const EXITS: &str = "\
+\x20      MAIN SECTION.
+           PERFORM STEP-A.
+           DISPLAY \"AFTER STEP-A \" N.
+           PERFORM STEP-A THRU STEP-B.
+           DISPLAY \"AFTER A THRU B \" N.
+           PERFORM WORK.
+           DISPLAY \"AFTER WORK \" N.
+           PERFORM COUNT-SOME 5 TIMES.
+           DISPLAY \"COUNTED \" N.
+           PERFORM FALLS.
+           DISPLAY \"END \" N.
+           STOP RUN.
+       STEP-A.
+           ADD 1 TO N.
+           IF N < 100
+               EXIT PARAGRAPH
+           END-IF.
+           DISPLAY \"NOT REACHED A\".
+       STEP-B.
+           ADD 10 TO N.
+       COUNT-SOME.
+           ADD 1 TO N.
+           IF N = 14 OR N = 16
+               EXIT PARAGRAPH
+           END-IF.
+           ADD 100 TO N.
+       WORK SECTION.
+           ADD 1 TO N.
+           IF N > 0
+               EXIT PARAGRAPH
+           END-IF.
+           DISPLAY \"NOT REACHED HEADER\".
+       W1.
+           PERFORM 3 TIMES
+               IF N > 12
+                   EXIT SECTION
+               END-IF
+               ADD 1 TO N
+           END-PERFORM.
+           DISPLAY \"NOT REACHED W1\".
+       W2.
+           DISPLAY \"NOT REACHED W2\".
+       FALLS SECTION.
+       F1.
+           EXIT PARAGRAPH.
+       F2.
+           ADD 1 TO N.
+           EXIT SECTION.
+       F3.
+           DISPLAY \"NOT REACHED F3\".
+";
+
+#[test]
+fn exit_paragraph_and_exit_section_go_to_the_end_of_theirs() {
+    let out = run("exits", &program(EXITS));
+    assert_eq!(
+        out,
+        "AFTER STEP-A 0001\nAFTER A THRU B 0012\nAFTER WORK 0013\nCOUNTED 0418\nEND 0419\n"
+    );
+    let b = build(&program(EXITS), "t.cbl", Level::Warn).unwrap_or_else(|d| panic!("{:#?}", d));
+    let cobol = b.output.cobol;
+    // Written as they stand: no paragraph is added, and a PERFORM of a
+    // paragraph that has an EXIT PARAGRAPH is still a PERFORM of it.
+    for l in [
+        "           PERFORM STEP-A.",
+        "           PERFORM STEP-A THRU STEP-B.",
+        "           PERFORM WORK.",
+        "           PERFORM COUNT-SOME 5 TIMES.",
+        "               EXIT PARAGRAPH",
+        "                   EXIT SECTION",
+        "           EXIT PARAGRAPH.",
+        "           EXIT SECTION.",
+    ] {
+        assert!(
+            cobol.lines().any(|c| c == l),
+            "{:?} is not in the translation:\n{}",
+            l,
+            cobol
+        );
+    }
+    let headers = |text: &str| {
+        text.lines()
+            .filter(|l| {
+                l.starts_with("       ")
+                    && !l.starts_with("        ")
+                    && l.trim_end().ends_with('.')
+            })
+            .count()
+    };
+    assert_eq!(headers(&cobol), headers(&program(EXITS)));
+    // The only THRU is the one that was written.
+    let neo2 = findings(&program(EXITS), "NEO2");
+    assert_eq!(neo2.len(), 1, "{:#?}", neo2);
+    assert!(neo2[0].msg.starts_with("PERFORM STEP-A THRU STEP-B"));
+}
+
+#[test]
+fn exit_section_leaves_a_perform_that_ends_before_the_section() {
+    // PERFORM of a paragraph ends at the end of the paragraph; EXIT
+    // SECTION goes past it, to the end of the section, and the PERFORM is
+    // not come back from: control runs on into the next section.
+    let body = "\
+\x20      MAIN SECTION.
+           PERFORM LAST-ONE.
+           DISPLAY \"BACK IN MAIN\".
+           STOP RUN.
+       PRE-ONE.
+           DISPLAY \"PRE\".
+       WORK SECTION.
+       FIRST-ONE.
+           DISPLAY \"FIRST\".
+       LAST-ONE.
+           DISPLAY \"LAST\".
+           EXIT SECTION.
+       AFTER-IT SECTION.
+           DISPLAY \"RAN ON INTO THE NEXT SECTION\".
+           STOP RUN.
+";
+    let src = program(body);
+    assert_eq!(
+        run("exit_section_leaves", &src),
+        "LAST\nRAN ON INTO THE NEXT SECTION\n"
+    );
+    let neo2 = findings(&src, "NEO2");
+    assert_eq!(neo2.len(), 1, "{:#?}", neo2);
+    assert_eq!(neo2[0].line, line_of(&src, "EXIT SECTION"));
+    assert!(
+        neo2[0]
+            .msg
+            .contains("the PERFORM LAST-ONE at line 8, which ends before the section does"),
+        "{}",
+        neo2[0].msg
+    );
+    // Performed as a section, or through to the section, it comes back.
+    for (perform, shown) in [
+        ("PERFORM WORK.", "FIRST\nLAST\nBACK IN MAIN\n"),
+        (
+            "PERFORM PRE-ONE THRU WORK.",
+            "PRE\nFIRST\nLAST\nBACK IN MAIN\n",
+        ),
+    ] {
+        let src = src.replace("PERFORM LAST-ONE.", perform);
+        let out = run("exit_section_returns", &src);
+        assert_eq!(out, shown, "{}", perform);
+        let said: Vec<String> = findings(&src, "NEO2").into_iter().map(|d| d.msg).collect();
+        assert!(
+            said.iter().all(|m| !m.contains("EXIT SECTION")),
+            "{}: {:#?}",
+            perform,
+            said
+        );
+        // Through to a section that has an EXIT SECTION is written with
+        // the section's name: its last paragraph is not its end.
+        let b = build(&src, "t.cbl", Level::Warn).unwrap();
+        assert!(
+            b.output
+                .cobol
+                .contains(&format!("           {}\n", perform)),
+            "{}",
+            b.output.cobol
+        );
+    }
+}
+
+#[test]
+fn the_checks_follow_an_exit_to_where_it_goes() {
+    let src = "\
+\x20      IDENTIFICATION DIVISION.
+       PROGRAM-ID. FLOW.
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01  A                   PIC 9 VALUE 1.
+       01  B                   PIC 9.
+       01  C                   PIC 9.
+       PROCEDURE DIVISION.
+       MAIN-PARA.
+           PERFORM SETUP.
+           DISPLAY B.
+           DISPLAY C.
+           STOP RUN.
+       SETUP.
+           MOVE 1 TO C.
+           IF A = 1
+               EXIT PARAGRAPH
+           END-IF.
+           MOVE 2 TO B.
+";
+    // B is set on one way out of SETUP and not on the other; C on both.
+    let neo5 = findings(src, "NEO5");
+    assert_eq!(neo5.len(), 1, "{:#?}", neo5);
+    assert_eq!(neo5[0].line, line_of(src, "DISPLAY B"));
+    assert!(findings(src, "NEO2").is_empty());
+}
+
+#[test]
+fn an_exit_with_nowhere_to_go_is_refused() {
+    let cases: [(&str, &str, &str); 3] = [
+        (
+            "       MAIN-PARA.\n           EXIT SECTION.\n           STOP RUN.\n",
+            SYNTAX,
+            "EXIT SECTION outside every section",
+        ),
+        (
+            "       MAIN-PARA.\n           PERFORM 2 TIMES\n               EXIT PERFORM\n           END-PERFORM.\n           STOP RUN.\n",
+            UNSUPPORTED,
+            "EXIT PERFORM",
+        ),
+        (
+            "       MAIN-PARA.\n           EXIT METHOD.\n",
+            UNSUPPORTED,
+            "EXIT METHOD",
+        ),
+    ];
+    for (body, code, what) in cases {
+        let src = program(body);
+        let d = check_source(&src, Level::Warn)
+            .err()
+            .unwrap_or_else(|| panic!("let through:\n{}", src));
+        assert_eq!(d.code, code, "{:?}", d);
+        assert!(d.msg.contains(what), "{} expected in: {}", what, d.msg);
+    }
+    // EXIT PARAGRAPH before any paragraph name leaves the first statements.
+    let src = program("           ADD 1 TO N.\n           EXIT PARAGRAPH.\n       NEXT-ONE.\n           DISPLAY N.\n           STOP RUN.\n");
+    assert_eq!(run("exit_first", &src), "0001\n");
+}

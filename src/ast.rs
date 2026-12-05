@@ -160,6 +160,13 @@ pub struct Ref {
     pub quals: Vec<String>,
     pub subs: Vec<Sub>,
     pub line: Line,
+    /// Reference modification as written after qualifiers or subscripts,
+    /// name(i)(start:length), the length left out when it runs to the
+    /// end. (With neither, `text` holds it: name(start:length).) Either
+    /// way `item` is then not the item named but a view of those
+    /// characters of it: an alphanumeric item that redefines them (see
+    /// `Program::view_base`).
+    pub refmod: Option<(u32, Option<u32>)>,
 }
 
 #[derive(Clone, Debug)]
@@ -331,6 +338,9 @@ pub enum S {
     PerformPara(usize, Option<usize>, PerfCtl),
     PerformInline(Vec<Stmt>, PerfCtl),
     GoTo(usize),
+    /// EXIT PARAGRAPH, or (true) EXIT SECTION: on to the landing after
+    /// the paragraph, or after the section.
+    ExitTo(usize, bool),
     Alter(usize, usize),
     Open(Vec<(OpenMode, usize)>),
     Read {
@@ -356,6 +366,10 @@ pub enum S {
         not_exception: Option<Vec<Stmt>>,
     },
     Cancel(Vec<CallTarget>),
+    /// INITIALIZE: every elementary item of each operand gets zero if it
+    /// is numeric and spaces if it is not; FILLER and what REDEFINES
+    /// other storage are left as they are.
+    Initialize(Vec<Ref>),
     /// The operands, and true for WITH NO ADVANCING.
     Display(Vec<Operand>, bool),
     StopRun,
@@ -402,6 +416,16 @@ pub struct Para {
     pub section_end: Option<usize>,
     /// The header of the section this paragraph is in.
     pub in_section: Option<usize>,
+    /// Not a paragraph of the source: the place EXIT PARAGRAPH or EXIT
+    /// SECTION goes to. It has no name and no statements. The landing of
+    /// EXIT PARAGRAPH is the end of the paragraph before it, and what
+    /// performs that paragraph performs it too. The landing of EXIT
+    /// SECTION (`ends_section`) is the unnamed empty paragraph after the
+    /// last paragraph of the section, as the Language Reference has it:
+    /// what performs the section performs it, and what performs the last
+    /// paragraph alone does not.
+    pub landing: bool,
+    pub ends_section: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -533,13 +557,22 @@ impl Program {
         (it.offset, len)
     }
 
+    /// True when an entry of the source redefines the item. (The views
+    /// that reference modification makes lie over an item too, and are
+    /// not that.)
+    pub fn is_redefined(&self, id: ItemId) -> bool {
+        self.items
+            .iter()
+            .any(|o| o.redefines == Some(id) && !o.generated)
+    }
+
     /// True when the item, or an item it lies in, redefines or is redefined.
     pub fn in_redefinition(&self, id: ItemId) -> bool {
         let mut chain = self.ancestors(id);
         chain.push(id);
-        chain.iter().any(|&a| {
-            self.items[a].redefines.is_some() || self.items.iter().any(|o| o.redefines == Some(a))
-        })
+        chain
+            .iter()
+            .any(|&a| self.items[a].redefines.is_some() || self.is_redefined(a))
     }
 
     /// What VALIDATE of an item covers: the item and what lies under it, but
@@ -547,13 +580,52 @@ impl Program {
     pub fn validate_set(&self, id: ItemId) -> Vec<ItemId> {
         let mut out = vec![id];
         for &c in &self.items[id].children {
-            let family = self.items[c].redefines.is_some()
-                || self.items.iter().any(|o| o.redefines == Some(c));
+            let family = self.items[c].redefines.is_some() || self.is_redefined(c);
             if !family {
                 out.extend(self.validate_set(c));
             }
         }
         out
+    }
+
+    /// For the view that reference modification makes of an item: the
+    /// item.
+    pub fn view_base(&self, id: ItemId) -> Option<ItemId> {
+        let it = &self.items[id];
+        if it.generated {
+            it.redefines
+        } else {
+            None
+        }
+    }
+
+    /// The elementary items INITIALIZE of an item sets: those of the item
+    /// that have a name, leaving out what redefines other storage (and
+    /// all under it).
+    pub fn initialize_set(&self, id: ItemId) -> Vec<ItemId> {
+        let it = &self.items[id];
+        if it.children.is_empty() {
+            return if it.is_filler() { Vec::new() } else { vec![id] };
+        }
+        let mut out = Vec::new();
+        for &c in &it.children {
+            if self.items[c].redefines.is_none() {
+                out.extend(self.initialize_set(c));
+            }
+        }
+        out
+    }
+
+    /// Where every occurrence of an item starts.
+    pub fn occurrences(&self, id: ItemId) -> Vec<usize> {
+        let mut offs = vec![self.items[id].offset];
+        for (n, size) in self.dims(id) {
+            offs = offs
+                .iter()
+                .flat_map(|o| (0..n as usize).map(move |k| o + k * size))
+                .collect();
+        }
+        offs
     }
 
     pub fn para_index(&self, name: &str) -> Option<usize> {
@@ -596,13 +668,32 @@ impl Program {
     /// performed are a whole section, THRU otherwise.
     pub fn perform_words(&self, a: usize, z: Option<usize>) -> Vec<String> {
         let mut t = self.para_words(a);
-        if let Some(z) = z {
-            if self.paras[a].section_end != Some(z) {
-                t.push("THRU".to_string());
-                t.extend(self.para_words(z));
-            }
+        if let Some(z) = self.thru(a, z) {
+            t.push("THRU".to_string());
+            t.extend(self.para_words(z));
         }
         t
+    }
+
+    /// The paragraph a PERFORM of `a` to `z` names after THRU, if it is
+    /// written with THRU: not when what is performed is one paragraph
+    /// (with its landing) or a whole section.
+    pub fn thru(&self, a: usize, z: Option<usize>) -> Option<usize> {
+        let z = z?;
+        if self.paras[a].section_end == Some(z) {
+            return None;
+        }
+        let p = &self.paras[z];
+        if p.ends_section {
+            // Through to the end of a section with an EXIT SECTION: only
+            // the section's name says that.
+            return p.in_section;
+        }
+        if p.landing {
+            // The landing of EXIT PARAGRAPH stands for its paragraph.
+            return if z - 1 == a { None } else { Some(z - 1) };
+        }
+        Some(z)
     }
 
     pub fn new_stmt(&mut self, line: Line, kind: S) -> Stmt {

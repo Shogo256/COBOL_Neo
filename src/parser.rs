@@ -13,19 +13,39 @@ use crate::reserved::is_reserved;
 
 type R<T> = Result<T, Diag>;
 
-const VERBS: [&str; 23] = [
-    "MOVE", "COMPUTE", "ADD", "SUBTRACT", "MULTIPLY", "DIVIDE", "IF", "EVALUATE", "PERFORM", "GO",
-    "ALTER", "OPEN", "READ", "WRITE", "REWRITE", "CLOSE", "DISPLAY", "STOP", "GOBACK", "EXIT",
-    "CONTINUE", "CALL", "CANCEL",
+const VERBS: [&str; 24] = [
+    "MOVE",
+    "COMPUTE",
+    "ADD",
+    "SUBTRACT",
+    "MULTIPLY",
+    "DIVIDE",
+    "IF",
+    "EVALUATE",
+    "PERFORM",
+    "GO",
+    "ALTER",
+    "OPEN",
+    "READ",
+    "WRITE",
+    "REWRITE",
+    "CLOSE",
+    "DISPLAY",
+    "STOP",
+    "GOBACK",
+    "EXIT",
+    "CONTINUE",
+    "CALL",
+    "CANCEL",
+    "INITIALIZE",
 ];
 const NEO_VERBS: [&str; 2] = ["SET", "VALIDATE"];
-const UNSUPPORTED_VERBS: [&str; 27] = [
+const UNSUPPORTED_VERBS: [&str; 26] = [
     "ACCEPT",
     "DELETE",
     "ENTRY",
     "EXEC",
     "EXECUTE",
-    "INITIALIZE",
     "INSPECT",
     "INVOKE",
     "MERGE",
@@ -82,6 +102,11 @@ struct P {
     nest: usize,
     /// The section whose statements are being read.
     cur_section: Option<usize>,
+    /// The paragraph whose statements are being read.
+    cur_para: usize,
+    /// The views reference modification has made: the item, the first
+    /// character and how many, to the view.
+    views: HashMap<(ItemId, u32, u32), ItemId>,
 }
 
 /// Statements inside statements, and parentheses inside parentheses, are
@@ -108,6 +133,8 @@ pub fn parse_in(src: &str, library: &dyn Library) -> Result<Program, Diag> {
         abbrev: Vec::new(),
         nest: 0,
         cur_section: None,
+        cur_para: 0,
+        views: HashMap::new(),
     };
     p.prog.comments = lexed.comments;
     p.prog.cut = lexed.cut;
@@ -1252,6 +1279,7 @@ impl P {
                 quals: Vec::new(),
                 subs: Vec::new(),
                 line,
+                refmod: None,
             });
         }
         for (id, name, line) in std::mem::take(&mut self.disc_names) {
@@ -1407,18 +1435,7 @@ impl P {
         };
         let need = self.prog.dims(item).len();
         let mut subs = Vec::new();
-        if self.tok().kind == Tk::LParen {
-            // A colon before the closing parenthesis is reference modification.
-            let mut k = 1;
-            while !matches!(self.at(k).kind, Tk::RParen | Tk::Eof | Tk::Dot) {
-                if self.at(k).kind == Tk::Colon {
-                    return Err(Diag::unsupported(
-                        t.line,
-                        "reference modification (name(start:length))",
-                    ));
-                }
-                k += 1;
-            }
+        if self.tok().kind == Tk::LParen && !self.modifies() {
             if need == 0 {
                 return Err(Diag::syntax(
                     t.line,
@@ -1472,12 +1489,6 @@ impl P {
                 }
             }
             self.i += 1;
-            if self.tok().kind == Tk::LParen {
-                return Err(Diag::unsupported(
-                    t.line,
-                    "reference modification (name(start:length))",
-                ));
-            }
         }
         if subs.len() != need {
             return Err(Diag::syntax(
@@ -1491,16 +1502,165 @@ impl P {
                 ),
             ));
         }
-        Ok((
-            found,
-            Ref {
-                item,
-                text: t.text,
-                quals,
-                subs,
-                line: t.line,
-            },
-        ))
+        let mut r = Ref {
+            item,
+            text: t.text,
+            quals,
+            subs,
+            line: t.line,
+            refmod: None,
+        };
+        if self.tok().kind == Tk::LParen && self.modifies() {
+            if matches!(found, Found::Cond(_)) {
+                return Err(Diag::syntax(
+                    r.line,
+                    format!(
+                        "{} is a condition name and has no characters to take",
+                        r.text
+                    ),
+                ));
+            }
+            self.reference_modification(&mut r)?;
+        }
+        Ok((found, r))
+    }
+
+    /// At a parenthesis: a colon before it closes makes what is inside
+    /// reference modification, not subscripts.
+    fn modifies(&self) -> bool {
+        let mut k = 1;
+        while !matches!(self.at(k).kind, Tk::RParen | Tk::Eof | Tk::Dot) {
+            if self.at(k).kind == Tk::Colon {
+                return true;
+            }
+            k += 1;
+        }
+        false
+    }
+
+    /// name(start:length): the reference comes to name a view of those
+    /// characters, an alphanumeric item laid over them.
+    fn reference_modification(&mut self, r: &mut Ref) -> R<()> {
+        let line = r.line;
+        self.i += 1;
+        let number = |p: &mut P| -> R<u32> {
+            if p.tok().kind != Tk::Num || p.tok().text.contains('.') {
+                return Err(Diag::unsupported(
+                    line,
+                    "reference modification with a start or a length that is not a whole number written out (name(1:2))",
+                ));
+            }
+            let v = p.tok().text.parse::<u32>().map_err(|_| {
+                Diag::syntax(line, "the number in a reference modification is too large")
+            })?;
+            p.i += 1;
+            Ok(v)
+        };
+        let start = number(self)?;
+        if self.tok().kind != Tk::Colon {
+            return Err(Diag::unsupported(
+                line,
+                "reference modification with a start or a length that is not a whole number written out (name(1:2))",
+            ));
+        }
+        self.i += 1;
+        let len = if self.tok().kind == Tk::RParen {
+            None
+        } else {
+            Some(number(self)?)
+        };
+        if self.tok().kind != Tk::RParen {
+            return Err(Diag::unsupported(
+                line,
+                "reference modification with a start or a length that is not a whole number written out (name(1:2))",
+            ));
+        }
+        self.i += 1;
+        let base = r.item;
+        let it = &self.prog.items[base];
+        if Some(base) == self.prog.return_code
+            || (it.usage != Usage::Display && it.kind != Kind::Group)
+        {
+            return Err(Diag::syntax(
+                line,
+                format!(
+                    "{} is not USAGE DISPLAY: it has no characters to take with ({}:...)",
+                    r.text, start
+                ),
+            ));
+        }
+        if it.occurs.is_some() {
+            return Err(Diag::unsupported(
+                line,
+                format!(
+                    "reference modification of {}, which has OCCURS itself",
+                    r.text
+                ),
+            ));
+        }
+        let size = it.size as u32;
+        let take = len.unwrap_or(size.saturating_sub(start.saturating_sub(1)));
+        if start == 0 || take == 0 || start - 1 + take > size {
+            return Err(Diag::syntax(
+                line,
+                format!(
+                    "{}({}:{}) is outside {}, which has {} character{}",
+                    r.text,
+                    start,
+                    len.map(|l| l.to_string()).unwrap_or_default(),
+                    r.text,
+                    size,
+                    if size == 1 { "" } else { "s" }
+                ),
+            ));
+        }
+        let view = match self.views.get(&(base, start, take)) {
+            Some(&v) => v,
+            None => {
+                let it = &self.prog.items[base];
+                let v = Item {
+                    line: it.line,
+                    level: it.level,
+                    name: format!("{}({}:{})", it.name, start, take),
+                    parent: it.parent,
+                    children: Vec::new(),
+                    pic: Some(format!("X({})", take)),
+                    usage: Usage::Display,
+                    usage_text: None,
+                    occurs: None,
+                    // It lies over the item, and has no storage of its own.
+                    redefines: Some(base),
+                    discriminator: None,
+                    value: None,
+                    conds: Vec::new(),
+                    untrusted: it.untrusted,
+                    range: None,
+                    section: it.section,
+                    kind: Kind::Alnum,
+                    offset: it.offset + start as usize - 1,
+                    size: take as usize,
+                    generated: true,
+                };
+                let id = self.prog.items.len();
+                self.prog.items.push(v);
+                self.views.insert((base, start, take), id);
+                id
+            }
+        };
+        r.item = view;
+        if r.quals.is_empty() && r.subs.is_empty() {
+            // The name and its characters are one text: what a message
+            // says of it, and what is written out.
+            r.text = format!(
+                "{}({}:{})",
+                r.text,
+                start,
+                len.map(|l| l.to_string()).unwrap_or_default()
+            );
+        } else {
+            r.refmod = Some((start, len));
+        }
+        Ok(())
     }
 
     fn item_ref(&mut self) -> R<Ref> {
@@ -1883,8 +2043,15 @@ impl P {
         // later one.
         let mut k = self.i;
         let mut after_dot = true;
-        // The name, its line, and whether it is a section.
-        let mut names: Vec<(String, Line, bool)> = Vec::new();
+        // The name, its line, whether it is a section, and whether an
+        // EXIT PARAGRAPH (for a paragraph) or an EXIT SECTION (for a
+        // section) is written in it.
+        let mut names: Vec<(String, Line, bool, bool)> = Vec::new();
+        let mut first_exits = false;
+        let mut in_section: Option<usize> = None;
+        // Sections whose statements before the first paragraph hold an
+        // EXIT PARAGRAPH.
+        let mut header_exits: Vec<usize> = Vec::new();
         while self.t[k].kind != Tk::Eof {
             let t = &self.t[k];
             if after_dot && t.kind == Tk::Word && t.up == "END" && self.t[k + 1].up == "PROGRAM" {
@@ -1934,13 +2101,43 @@ impl P {
                             ),
                         ));
                     }
-                    names.push((t.text.clone(), t.line, section));
+                    if section {
+                        in_section = Some(names.len());
+                    }
+                    names.push((t.text.clone(), t.line, section, false));
+                }
+            }
+            if t.kind == Tk::Word && t.up == "EXIT" && self.t[k + 1].kind == Tk::Word {
+                match self.t[k + 1].up.as_str() {
+                    "PARAGRAPH" => match names.last_mut() {
+                        // In the statements of a section before its
+                        // first paragraph, the mark is the paragraph's
+                        // own: a section is marked by EXIT SECTION.
+                        Some(n) if !n.2 => n.3 = true,
+                        Some(_) => header_exits.push(names.len() - 1),
+                        None => first_exits = true,
+                    },
+                    "SECTION" => {
+                        if let Some(s) = in_section {
+                            names[s].3 = true;
+                        }
+                    }
+                    _ => {}
                 }
             }
             after_dot = t.kind == Tk::Dot;
             k += 1;
         }
         let first_named = self.header().is_some();
+        let landing = |in_section: Option<usize>, line: Line, ends_section: bool| Para {
+            line,
+            name: String::new(),
+            stmts: Vec::new(),
+            section_end: None,
+            in_section,
+            landing: true,
+            ends_section,
+        };
         if !first_named {
             self.prog.paras.push(Para {
                 line: self.line(),
@@ -1948,11 +2145,19 @@ impl P {
                 stmts: Vec::new(),
                 section_end: None,
                 in_section: None,
+                landing: false,
+                ends_section: false,
             });
+            if first_exits {
+                let l = landing(None, self.line(), false);
+                self.prog.paras.push(l);
+            }
         }
+        let headers_before = self.prog.paras.len();
         let mut section: Option<usize> = None;
-        for (n, l, is_section) in &names {
-            let at = self.prog.paras.len();
+        // The section being read has an EXIT SECTION.
+        let mut section_exits = false;
+        for (k, (n, l, is_section, exits)) in names.iter().enumerate() {
             for other in &self.prog.paras {
                 if !other.name.eq_ignore_ascii_case(n) {
                     continue;
@@ -1977,27 +2182,55 @@ impl P {
                 return Err(Diag::syntax(*l, msg));
             }
             if *is_section {
-                section = Some(at);
+                // The section before this one ends here.
+                if let (Some(s), true) = (section, section_exits) {
+                    let at = self.prog.paras.len();
+                    self.prog.paras.push(landing(Some(s), *l, true));
+                    self.prog.paras[s].section_end = Some(at);
+                }
+                section = Some(self.prog.paras.len());
+                section_exits = *exits;
             }
+            let at = self.prog.paras.len();
             self.prog.paras.push(Para {
                 line: *l,
                 name: n.clone(),
                 stmts: Vec::new(),
                 section_end: if *is_section { Some(at) } else { None },
                 in_section: if *is_section { None } else { section },
+                landing: false,
+                ends_section: false,
             });
-            if let (false, Some(s)) = (*is_section, section) {
-                self.prog.paras[s].section_end = Some(at);
+            let exits_paragraph = if *is_section {
+                header_exits.contains(&k)
+            } else {
+                *exits
+            };
+            if exits_paragraph {
+                self.prog.paras.push(landing(section, *l, false));
+            }
+            if let Some(s) = section {
+                self.prog.paras[s].section_end = Some(self.prog.paras.len() - 1);
             }
         }
+        if let (Some(s), true) = (section, section_exits) {
+            let at = self.prog.paras.len();
+            let line = self.t.last().map(|t| t.line).unwrap_or(0);
+            self.prog.paras.push(landing(Some(s), line, true));
+            self.prog.paras[s].section_end = Some(at);
+        }
         let mut cur = 0usize;
+        self.cur_para = 0;
         // The headers are met in the order they were found in.
-        let mut next = self.prog.paras.len() - names.len();
+        let mut next = headers_before;
         loop {
             if self.tok().kind == Tk::Eof || (self.is("END") && self.is_at(1, "PROGRAM")) {
                 return Ok(());
             }
             if let Some(len) = self.header() {
+                while next < self.prog.paras.len() && self.prog.paras[next].landing {
+                    next += 1;
+                }
                 if next >= self.prog.paras.len()
                     || !self.prog.paras[next]
                         .name
@@ -2006,6 +2239,7 @@ impl P {
                     return self.syntax(format!("{} is not a statement", self.shown()));
                 }
                 cur = next;
+                self.cur_para = cur;
                 next += 1;
                 self.cur_section = match self.prog.paras[cur].section_end {
                     Some(_) => Some(cur),
@@ -2117,7 +2351,19 @@ impl P {
     /// The last paragraph a PERFORM runs when it ends at this name: for a
     /// section, the last of the section.
     fn end_of(&self, q: usize) -> usize {
-        self.prog.paras[q].section_end.unwrap_or(q)
+        match self.prog.paras[q].section_end {
+            Some(e) => e,
+            // A paragraph with an EXIT PARAGRAPH ends at its landing.
+            None if self
+                .prog
+                .paras
+                .get(q + 1)
+                .is_some_and(|p| p.landing && !p.ends_section) =>
+            {
+                q + 1
+            }
+            None => q,
+        }
     }
 
     fn file(&mut self) -> R<usize> {
@@ -2663,6 +2909,32 @@ impl P {
                     not_exception,
                 }
             }
+            "INITIALIZE" => {
+                let mut list = vec![self.item_ref()?];
+                while self.tok().kind == Tk::Word && self.names.contains_key(&self.tok().up) {
+                    list.push(self.item_ref()?);
+                }
+                if self.is_any(&[
+                    "REPLACING",
+                    "WITH",
+                    "FILLER",
+                    "ALL",
+                    "TO",
+                    "THEN",
+                    "DEFAULT",
+                ]) {
+                    return self.unsupported(format!(
+                        "INITIALIZE ... {} (only INITIALIZE of items, each to zero or spaces)",
+                        self.tok().up
+                    ));
+                }
+                for r in &list {
+                    if Some(r.item) == self.prog.return_code {
+                        return Err(Diag::unsupported(line, "INITIALIZE of RETURN-CODE"));
+                    }
+                }
+                S::Initialize(list)
+            }
             "CANCEL" => {
                 let mut list = vec![self.call_target("CANCEL")?];
                 while self.tok().kind == Tk::Str
@@ -2723,8 +2995,39 @@ impl P {
             }
             "GOBACK" => S::Goback,
             "EXIT" => {
-                if self.is_any(&["PARAGRAPH", "PERFORM", "SECTION", "METHOD", "FUNCTION"]) {
+                if self.is_any(&["PERFORM", "METHOD", "FUNCTION"]) {
                     return self.unsupported(format!("EXIT {}", self.tok().up));
+                }
+                if self.eat("PARAGRAPH") {
+                    // The landing after this paragraph, put there when
+                    // the names were read.
+                    let to = self.cur_para + 1;
+                    return match self.prog.paras.get(to) {
+                        Some(p) if p.landing => Ok(Stmt {
+                            id,
+                            line,
+                            period: false,
+                            generated: false,
+                            kind: S::ExitTo(to, false),
+                        }),
+                        _ => self.syntax("EXIT PARAGRAPH where no paragraph could be made out"),
+                    };
+                }
+                if self.eat("SECTION") {
+                    let to = self
+                        .cur_section
+                        .and_then(|s| self.prog.paras[s].section_end)
+                        .filter(|&e| self.prog.paras[e].ends_section);
+                    return match to {
+                        Some(to) => Ok(Stmt {
+                            id,
+                            line,
+                            period: false,
+                            generated: false,
+                            kind: S::ExitTo(to, true),
+                        }),
+                        None => Err(Diag::syntax(line, "EXIT SECTION outside every section")),
+                    };
                 }
                 if self.eat("PROGRAM") {
                     S::Goback

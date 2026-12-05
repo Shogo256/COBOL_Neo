@@ -91,6 +91,12 @@ pub fn ref_text(r: &Ref) -> String {
             .collect();
         s.push_str(&format!("({})", subs.join(", ")));
     }
+    if let Some((start, len)) = r.refmod {
+        match len {
+            Some(len) => s.push_str(&format!("({}:{})", start, len)),
+            None => s.push_str(&format!("({}:)", start)),
+        }
+    }
     s
 }
 
@@ -903,6 +909,11 @@ impl<'a> E<'a> {
                     self.put(col, vec!["END-CALL".into()], line, kind);
                 }
             }
+            S::Initialize(list) => {
+                t.push("INITIALIZE".into());
+                t.extend(list.iter().map(ref_text));
+                self.put(col, t, line, kind);
+            }
             S::Cancel(list) => {
                 t.push("CANCEL".into());
                 t.extend(list.iter().map(call_target));
@@ -921,6 +932,16 @@ impl<'a> E<'a> {
             S::StopRun => self.put(col, words("STOP RUN"), line, kind),
             S::Goback => self.put(col, words("GOBACK"), line, kind),
             S::Exit => self.put(col, words("EXIT"), line, kind),
+            S::ExitTo(_, section) => self.put(
+                col,
+                words(if *section {
+                    "EXIT SECTION"
+                } else {
+                    "EXIT PARAGRAPH"
+                }),
+                line,
+                kind,
+            ),
             S::Continue => self.put(col, words("CONTINUE"), line, kind),
             S::SetTrue(list) => {
                 t.push("SET".into());

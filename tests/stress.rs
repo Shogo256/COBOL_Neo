@@ -555,12 +555,28 @@ impl Gen {
                 let ops: Vec<String> = (0..1 + self.r.below(3)).map(|_| self.operand()).collect();
                 self.put(depth, format!("DISPLAY \"D \" {}", ops.join(" \" \" ")));
             }
-            6 => match self.r.below(5) {
+            6 => match self.r.below(14) {
                 0 => self.put(depth, "MOVE \"AB\" TO X1".to_string()),
                 1 => self.put(depth, "MOVE X1 TO X2".to_string()),
                 2 => self.put(depth, "MOVE \"XYZ042\" TO G1".to_string()),
                 3 => self.put(depth, "DISPLAY \"X \" X1 X2 \" \" GA".to_string()),
-                _ => self.put(depth, "MOVE X2 TO GA".to_string()),
+                4 => self.put(depth, "MOVE X2 TO GA".to_string()),
+                // Some characters of an item, read and stored into: an
+                // item can come to be set in part.
+                5 => self.put(depth, "MOVE X2(2:3) TO GA".to_string()),
+                6 => self.put(depth, "MOVE \"Q\" TO X1(2:1)".to_string()),
+                7 => self.put(depth, "DISPLAY \"R \" X1(1:2) X2(4:)".to_string()),
+                8 => {
+                    self.put(depth, "IF X1(4:1) = \"Z\"".to_string());
+                    self.put(depth + 1, "DISPLAY \"Z4\"".to_string());
+                    self.put(depth, "END-IF".to_string());
+                }
+                9 => self.put(depth, "MOVE N1(2:2) TO X1(3:2)".to_string()),
+                10 => self.put(depth, "DISPLAY \"G \" G1(3:2) GN(2:)".to_string()),
+                // INITIALIZE gives a value to what was never set.
+                11 => self.put(depth, "INITIALIZE G1".to_string()),
+                12 => self.put(depth, "INITIALIZE T1".to_string()),
+                _ => self.put(depth, "INITIALIZE X1 N3 N7".to_string()),
             },
             7 => {
                 let k = *self.r.pick(&["K1", "K2"]);
@@ -580,6 +596,17 @@ impl Gen {
                         "P2"
                     };
                     self.put(depth, format!("PERFORM {}", target));
+                } else if para > 0 && self.r.chance(50) {
+                    // Out of a performed paragraph before its end, from
+                    // wherever this stands in it.
+                    if self.r.chance(70) {
+                        let c = self.cond();
+                        self.put(depth, format!("IF {}", c));
+                        self.put(depth + 1, "EXIT PARAGRAPH".to_string());
+                        self.put(depth, "END-IF".to_string());
+                    } else {
+                        self.put(depth, "EXIT PARAGRAPH".to_string());
+                    }
                 } else {
                     self.put(depth, "CONTINUE".to_string());
                 }
@@ -2427,6 +2454,39 @@ fn into_sections(src: &str, r: &mut Rng) -> Option<Sectioned> {
             }
         }
         out.lines.push((i as u32 + 1, l));
+    }
+    // In a paragraph that is alone in its section and is performed only
+    // as that section, the end of the paragraph is the end of the
+    // section: EXIT PARAGRAPH and EXIT SECTION are the same there. (Under
+    // a PERFORM of the paragraph by its own name they are not: EXIT
+    // SECTION leaves that PERFORM for good.)
+    let named = |lines: &[CutLine], para: &str| {
+        lines.iter().any(|(_, l)| {
+            ["PERFORM ", "GO TO ", "THRU "].iter().any(|verb| {
+                l.match_indices(&format!("{}{}", verb, para))
+                    .any(|(at, m)| {
+                        !l[at + m.len()..]
+                            .starts_with(|c: char| c.is_ascii_alphanumeric() || c == '-')
+                    })
+            })
+        })
+    };
+    let mut in_para: Option<String> = None;
+    for k in 0..out.lines.len() {
+        if out.lines[k].0 as usize > start {
+            if let Some(name) = paragraph_header(&out.lines[k].1) {
+                in_para = Some(name.to_string());
+            }
+        }
+        let Some(para) = &in_para else { continue };
+        if out.lines[k].1.trim() == "EXIT PARAGRAPH"
+            && alone.iter().any(|(p, _)| p == para)
+            && !named(&out.lines, para)
+            && r.chance(70)
+        {
+            out.lines[k].1 = out.lines[k].1.replace("EXIT PARAGRAPH", "EXIT SECTION");
+            out.turned += 1;
+        }
     }
     Some(out)
 }

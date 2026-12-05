@@ -1764,6 +1764,7 @@ impl<'a> I<'a> {
                             quals: Vec::new(),
                             subs: Vec::new(),
                             line,
+                            refmod: None,
                         });
                         self.do_move(&src, r, line)?;
                     }
@@ -1802,6 +1803,7 @@ impl<'a> I<'a> {
                     self.out.push(b'\n');
                 }
             }
+            S::ExitTo(t, _) => return Ok(Flow::Goto(*t)),
             S::StopRun => return Ok(Flow::Stop),
             S::Goback => return Ok(Flow::Back),
             S::Call {
@@ -1825,6 +1827,30 @@ impl<'a> I<'a> {
                         )),
                     }
                 };
+            }
+            S::Initialize(list) => {
+                for r in list {
+                    let (base, len) = self.arg_span(r)?;
+                    for e in self.p.initialize_set(r.item) {
+                        let it = &self.p.items[e];
+                        let bytes = match it.kind {
+                            Kind::Num { .. } => encode(
+                                &it.kind,
+                                it.usage,
+                                it.size,
+                                &BigInt::parse("0").expect("zero"),
+                                false,
+                            ),
+                            _ => vec![b' '; it.size],
+                        };
+                        for off in self.p.occurrences(e) {
+                            if off >= base && off + it.size <= base + len {
+                                self.mem[off..off + it.size].copy_from_slice(&bytes);
+                                self.wr(off, it.size);
+                            }
+                        }
+                    }
+                }
             }
             S::Cancel(list) => {
                 for t in list {

@@ -294,7 +294,30 @@ since the statement on it was cut.
   EVALUATE with one subject (THRU, NOT, ANY, OTHER, TRUE, FALSE); PERFORM
   of paragraphs and inline, with TIMES, UNTIL, VARYING, THRU, WITH TEST;
   GO TO; ALTER; OPEN, READ (INTO, AT END), WRITE (FROM), REWRITE, CLOSE;
-  DISPLAY; STOP RUN; GOBACK; EXIT; CONTINUE; SET condition-name TO TRUE.
+  DISPLAY; STOP RUN; GOBACK; EXIT; CONTINUE; SET condition-name TO TRUE;
+  INITIALIZE.
+- **EXIT PARAGRAPH and EXIT SECTION.** EXIT PARAGRAPH goes to the end of
+  the paragraph it stands in, and a PERFORM of that paragraph comes back
+  from there. EXIT SECTION goes to "an unnamed empty paragraph" after the
+  last paragraph of the section, in the words of the Language Reference:
+  a PERFORM of the section comes back from there, and a PERFORM of a
+  paragraph of the section, or of paragraphs that stop short of its end,
+  does not: control runs on into what follows the section. GnuCOBOL does
+  the same. NEO2 reports an EXIT SECTION that leaves such a PERFORM.
+- **INITIALIZE** of items, with no other phrase: every elementary item
+  that has a name gets zero if it is numeric (in its own usage) and
+  spaces if it is not. FILLER is left as it is, and so is what REDEFINES
+  other storage, unless it is itself the item named. The checks count as
+  set exactly what INITIALIZE sets: a record with a FILLER in it still
+  has a part with no value afterwards.
+- **Reference modification**, `name(start:length)` and `name(start:)`,
+  with the start and the length written out as numbers: those characters
+  of an item of USAGE DISPLAY (or of a group), as an alphanumeric item
+  of their own, to read and to store into; after subscripts and
+  qualifiers too (`CELL(I)(2:2)`). The numbers are checked against the
+  size of the item when the program is read. The checks know which
+  characters of an item have a value, and characters of an UNTRUSTED
+  record are as validated as the record.
 - **RETURN-CODE.** An item every program has and none describes: `PIC
   S9(4) BINARY`, as the Language Reference has it, zero when a run
   starts. It is stored into and read like any such item (MOVE,
@@ -344,7 +367,7 @@ Each of these is an error naming the line; nothing is skipped silently.
   OF, and numeric literals and figurative constants as arguments; the
   LOCAL-STORAGE SECTION; ENTRY; RECURSIVE, EXTERNAL and GLOBAL; nested
   programs, and several programs in one source; DECLARATIVES, and sections with a segment
-  number (`SECTION 50.`); EXIT SECTION and EXIT PARAGRAPH.
+  number (`SECTION 50.`); EXIT PERFORM.
 - USAGE COMP-1, COMP-2, COMP-5, INDEX, POINTER; IS NUMERIC of a binary
   item; an alphanumeric item in a group that is BINARY; the compiler
   options TRUNC(BIN) and TRUNC(OPT), under which a binary item holds
@@ -356,10 +379,12 @@ Each of these is an error naming the line; nothing is skipped silently.
   VALUE on a group; hexadecimal and national literals.
 - Indexed and relative files, variable-length records, SORT and MERGE,
   WRITE ... ADVANCING, records of different lengths under one FD.
-- ACCEPT, INITIALIZE, STRING, UNSTRING, INSPECT, SEARCH, SET for indexes,
+- ACCEPT, STRING, UNSTRING, INSPECT, SEARCH, SET for indexes,
   MOVE CORRESPONDING, NEXT SENTENCE, GO TO ... DEPENDING ON, EVALUATE ...
-  ALSO, exponentiation, reference modification, intrinsic functions,
-  class tests other than NUMERIC, SPECIAL-NAMES.
+  ALSO, exponentiation, intrinsic functions, class tests other than
+  NUMERIC, SPECIAL-NAMES; INITIALIZE with REPLACING or any other phrase;
+  reference modification with a start or a length that is an item or an
+  expression, or of an item that has OCCURS itself.
 - Free format; debugging lines, in a source or a copybook; a word
   continued over a line (literals may be continued).
 - The dialects of the Fujitsu and Hitachi compilers.
@@ -574,7 +599,7 @@ expansion to ICSF and PKCS #11 are planned for 1.1.
 ## Verification
 
 Measured on 2026-12-05, Linux x86-64, rustc 1.99.1, `cobc (GnuCOBOL) 3.2.0`
-with `-std=default -fbinary-size=2-4-8`, cyclonedx-cli 0.30.0. `cargo test` runs 208 tests; all
+with `-std=default -fbinary-size=2-4-8`, cyclonedx-cli 0.30.0. `cargo test` runs 220 tests; all
 pass.
 
 | Suite | Tests | What it shows |
@@ -587,7 +612,9 @@ pass.
 | `tests/differential.rs` | 17 | 16 written programs and the README example: the reference interpreter and the generated COBOL under GnuCOBOL display the same, leave the same files, exit the same |
 | `tests/generated.rs` | 7 | 104 generated programs, 3,600 arithmetic statements, compared the same way; and 24 more, each also shared out between a program and one it calls, which together must display what the one displays |
 | `tests/gnucobol_differences.rs` | 9 | the eight differences listed below, as they stand, and that the first, the sixth (in a comparison, and in a range of EVALUATE, of a level-88 name, of VALIDATE), the seventh and the eighth do not reach a translated program |
-| `tests/sections.rs` | 8 | sections: four programs run three ways that agree (as for COPY); names that two sections have, and the nine ways a name cannot be told apart, refused; what is written; NEO2 on a section and on a THRU; the checks following a performed section |
+| `tests/initialize.rs` | 4 | INITIALIZE: a record with FILLER, a redefinition, a table and three usages, against GnuCOBOL; what it sets counted as set and no more; a validated record no longer validated; five phrases refused |
+| `tests/refmod.rs` | 4 | reference modification: read, stored into, compared, after subscripts and qualifiers, run three ways that agree; which characters have a value; characters of an UNTRUSTED record; 12 things refused |
+| `tests/sections.rs` | 12 | sections: four programs run three ways that agree (as for COPY); names that two sections have, and the nine ways a name cannot be told apart, refused; what is written; NEO2 on a section and on a THRU; the checks following a performed section; EXIT PARAGRAPH and EXIT SECTION three ways, an EXIT SECTION that leaves a PERFORM, and the checks following an EXIT |
 | `tests/stress.rs` | 8 | fuzzing, soundness against a monitored run (arithmetic and tables, files, VALIDATE and discriminators), programs cut into copybooks, programs put into sections, scale, and a run that goes ever deeper, at the weak strength (see below) |
 | `tests/systems.rs` | 3 | three whole programs written in COBOL Neo (see below) |
 | `tests/legacy.rs` | 3 | three older-style programs that trip the checks: translated at `warn`, refused at `strict`, and under GnuCOBOL the translation does what the original does |
@@ -624,7 +651,7 @@ default; `medium`; `strong`). All three were run on 2026-12-05 and pass.
 | | weak | medium | strong |
 |---|---|---|---|
 | Sources damaged at random (lines dropped, swapped, words and characters changed, COPY statements put in) | 3,000 | 40,000 | 400,000 |
-| Generated programs with loops, tables, branches and paragraphs, over zoned, packed and binary items, run with the monitor | 150 | 2,000 | 20,000 |
+| Generated programs with loops, tables, branches and paragraphs, EXIT PARAGRAPH, INITIALIZE and reference modification, over zoned, packed and binary items, run with the monitor | 150 | 2,000 | 20,000 |
 | Of those, also compiled and run by GnuCOBOL | 12 | 80 | 400 |
 | Generated programs that write a file and read it back, run with the monitor | 75 | 1,000 | 10,000 |
 | Of those, also compiled and run by GnuCOBOL | 6 | 40 | 200 |
@@ -727,7 +754,9 @@ could be compared, and the run then took for a number what was not one;
 and a paragraph that performs itself from inside many nested statements
 ran the interpreter out of stack before the limit on PERFORM stopped it
 (the interpreter now counts statements one inside the other, and runs on
-a stack of its own).
+a stack of its own). And, when EXIT SECTION was added: the interpreter
+came back from a PERFORM of a paragraph that an EXIT SECTION had left,
+where GnuCOBOL, and the Language Reference, run on past it.
 
 ### Three systems
 

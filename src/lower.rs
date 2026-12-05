@@ -81,6 +81,7 @@ pub fn name_ref(p: &Program, id: ItemId, line: Line) -> Ref {
         quals,
         subs: Vec::new(),
         line,
+        refmod: None,
     }
 }
 
