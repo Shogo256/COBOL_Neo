@@ -14,7 +14,12 @@ the places where COBOL lets a mistake through without a word, and writes
 plain COBOL: the same names, laid out to be read, with nothing of COBOL
 Neo's needed to run it.
 
-This is version 1.1.0. Since 1.0 it reads more of the COBOL that is
+This is version 1.1.1: 1.1.0 with its notes and this README put right
+where GnuCOBOL 3.2 writes a numeric-edited item otherwise than the
+Language Reference has it (the fourteenth and the sixteenth to the
+nineteenth of "Where GnuCOBOL 3.2 and the reference interpreter
+differ"). What it reads, and the COBOL it writes, are those of 1.1.0.
+Since 1.0 it reads more of the COBOL that is
 there: COPY, sections, binary items, CALL with the LINKAGE SECTION,
 indexed files with alternate keys, ACCEPT, INITIALIZE, STRING,
 reference modification, numeric-edited items, EXIT PARAGRAPH, NEXT
