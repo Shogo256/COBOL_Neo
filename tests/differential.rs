@@ -322,3 +322,11 @@ fn the_example_in_the_readme() {
         "0001 005020.00\n0005 000750.00\nTOTAL 00005770.00 REJECTED 0003\n"
     );
 }
+
+#[test]
+fn a_statement_closed_before_a_not_phrase_stays_closed() {
+    // Written without its END- word in the translation, each of these
+    // would take the NOT phrase after it for its own, and carry it out.
+    let t = text(&run("nested.cbl", &[]));
+    assert_eq!(t, "A 8 B 3 C 7\nREAD 00 ONE \n");
+}

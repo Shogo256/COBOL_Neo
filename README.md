@@ -317,6 +317,25 @@ result.
   every IF, EVALUATE and conditional statement closed by its END-.
 - The original names, level numbers and comments. Sentences end where
   they ended.
+- A statement that can take ON SIZE ERROR or AT END phrases and has
+  none is written without its END- word, but for one place: as the last
+  statement before a NOT phrase of the statement around it, it is
+  closed (`ADD 1 TO B END-ADD` before `NOT ON SIZE ERROR`), as the
+  source must have closed it. Left open there, it takes the NOT phrase
+  for its own.
+  **Version 1.0.0 did not close it**: of
+  `ADD 5 TO A ON SIZE ERROR ADD 1 TO B END-ADD NOT ON SIZE ERROR
+  DISPLAY "..." END-ADD` it wrote the inner ADD without END-ADD, and
+  the NOT ON SIZE ERROR became the inner ADD's. The translation then
+  displayed the line when the outer ADD overflowed and the inner one
+  did not, and did not display it when the outer ADD went well: the
+  wrong way round both times. So with COMPUTE, SUBTRACT, MULTIPLY,
+  DIVIDE and READ. Found on 2026-12-06 and measured on 1.0.0 as it was
+  released; a translation made with 1.0.0 of a program that closes a
+  statement just before a NOT phrase is wrong there, and should be made
+  again. This is what 1.0.1 puts right, and nothing else is changed. A
+  differential test now holds each kind of statement to it
+  ([tests/programs/nested.cbl](tests/programs/nested.cbl)).
 - No CALL, no COPY, no library: `VALIDATE` becomes IF ... IS NOT NUMERIC
   and range tests on an item named `NEO-VALID-FLAG`, added to
   WORKING-STORAGE; a subscript check becomes an IF with DISPLAY, MOVE 16
@@ -388,15 +407,15 @@ expansion to ICSF and PKCS #11 are planned for 1.1.
 
 ## Verification
 
-Measured on 2026-12-05, Linux x86-64, rustc 1.99.1, `cobc (GnuCOBOL) 3.2.0`
-with `-std=default`, cyclonedx-cli 0.30.0. `cargo test` runs 152 tests; all
+Measured on 2026-12-06, Linux x86-64, rustc 1.99.1, `cobc (GnuCOBOL) 3.2.0`
+with `-std=default`, cyclonedx-cli 0.30.0. `cargo test` runs 153 tests; all
 pass.
 
 | Suite | Tests | What it shows |
 |---|---|---|
 | `src` (unit) | 16 | decimal arithmetic against i128, rounding modes, the lexer, the reserved words, the table of ICSF entry points |
 | `tests/checks.rs` | 86 | each of the eight checks finds what it should and is quiet on sound code; the three levels; 36 unsupported constructs refused with their line |
-| `tests/differential.rs` | 16 | 15 written programs and the README example: the reference interpreter and the generated COBOL under GnuCOBOL display the same, leave the same files, exit the same |
+| `tests/differential.rs` | 17 | 16 written programs and the README example: the reference interpreter and the generated COBOL under GnuCOBOL display the same, leave the same files, exit the same |
 | `tests/generated.rs` | 6 | 104 generated programs, 3,600 arithmetic statements, compared the same way |
 | `tests/gnucobol_differences.rs` | 7 | the six differences listed below, as they stand, and that the first and the sixth (in a comparison, and in a range of EVALUATE, of a level-88 name, of VALIDATE) do not reach a translated program |
 | `tests/stress.rs` | 5 | fuzzing, soundness against a monitored run (arithmetic and tables, files, VALIDATE and discriminators), and scale, at the weak strength (see below) |
@@ -427,7 +446,7 @@ records them in `steward.history`.
 ### Stress tests
 
 `tests/stress.rs` runs at three strengths (`COBNEO_STRESS=weak`, the
-default; `medium`; `strong`). All three were run on 2026-12-05 and pass.
+default; `medium`; `strong`). All three were run on 2026-12-06 and pass.
 
 | | weak | medium | strong |
 |---|---|---|---|
@@ -444,7 +463,7 @@ default; `medium`; `strong`). All three were run on 2026-12-05 and pass.
 
 - **Fuzzing.** Every damaged source gets a translation or an error with
   a line; none makes COBOL Neo panic, and no translation makes the
-  reference interpreter panic. At strong: 48,992 translated, 351,008
+  reference interpreter panic. At strong: 49,237 translated, 350,763
   refused, 0 panics.
 - **Soundness.** The reference interpreter records what a run does:
   stores that drop digits, reads of storage never set, FILE STATUS left
@@ -498,6 +517,13 @@ GnuCOBOL below; a FILE STATUS left unread inside a loop was hidden by
 one left unread before the loop; a VALIDATE of a record never set was
 not reported as reading it; and a numeric item of an unvalidated record
 could be compared, and the run then took for a number what was not one.
+
+What they did not find: the statement left open before a NOT phrase
+(see "The COBOL it writes"), which was in 1.0.0 and made a translation
+do what its source does not. The generators write no statement closed
+by its END- word inside ON SIZE ERROR with a NOT phrase after it, so no
+generated program had the shape. It was found by reading the code that
+writes such statements, and a written program now holds it.
 
 ### Three systems
 

@@ -538,6 +538,9 @@ impl<'a> E<'a> {
         if let Some(b) = on {
             self.put(col + 4, words(on_text), s.line, kind);
             self.block(b, col + 8);
+            if not.is_some() {
+                self.close_last(b, not_text, col + 8, kind);
+            }
         }
         if let Some(b) = not {
             self.put(col + 4, words(not_text), s.line, kind);
@@ -546,6 +549,44 @@ impl<'a> E<'a> {
         if on.is_some() || not.is_some() {
             self.put(col, vec![end.into()], s.line, kind);
         }
+    }
+
+    /// The last statement before a NOT phrase of the statement around it
+    /// is closed, if it could take that phrase and was written without
+    /// one: left open, it would take the phrase for its own, where the
+    /// source had closed it.
+    fn close_last(&mut self, b: &[Stmt], not_text: &str, col: usize, kind: &'static str) {
+        let Some(last) = b.last().filter(|s| !s.period) else {
+            return;
+        };
+        let end = match (&last.kind, not_text) {
+            (
+                S::Compute {
+                    on_error: None,
+                    not_error: None,
+                    ..
+                },
+                "NOT ON SIZE ERROR",
+            ) => "END-COMPUTE",
+            (S::Arith(a), "NOT ON SIZE ERROR") if a.on_error.is_none() && a.not_error.is_none() => {
+                match a.verb {
+                    Verb::Add => "END-ADD",
+                    Verb::Subtract => "END-SUBTRACT",
+                    Verb::Multiply => "END-MULTIPLY",
+                    Verb::Divide => "END-DIVIDE",
+                }
+            }
+            (
+                S::Read {
+                    at_end: None,
+                    not_at_end: None,
+                    ..
+                },
+                "NOT AT END",
+            ) => "END-READ",
+            _ => return,
+        };
+        self.put(col, vec![end.into()], last.line, kind);
     }
 
     fn targets(ts: &[Target], out: &mut Vec<String>) {
