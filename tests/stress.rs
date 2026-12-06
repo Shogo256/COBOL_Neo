@@ -121,7 +121,7 @@ fn corpus() -> Vec<String> {
     out
 }
 
-const WORDS: [&str; 74] = [
+const WORDS: [&str; 78] = [
     "ACCEPT",
     "INITIALIZE",
     "EXIT",
@@ -196,6 +196,11 @@ const WORDS: [&str; 74] = [
     "INVALID",
     "UNTRUSTED",
     "\"A\"",
+    // Literals in hexadecimal notation, two of them not literals.
+    "X\"C1C2\"",
+    "X'0d0A'",
+    "X\"4\"",
+    "X\"4G\"",
 ];
 
 fn mutate(src: &str, r: &mut Rng) -> String {
@@ -556,6 +561,25 @@ impl Gen {
         }
     }
 
+    /// A literal in hexadecimal notation of one to `most` characters:
+    /// any bytes, the digits in either case, between either quotation
+    /// mark.
+    fn hex(&mut self, most: u64) -> String {
+        let n = 1 + self.r.below(most);
+        let q = if self.r.chance(20) { '\'' } else { '"' };
+        let mut s = format!("X{}", q);
+        for _ in 0..n {
+            let b = self.r.below(256);
+            if self.r.chance(30) {
+                s.push_str(&format!("{:02x}", b));
+            } else {
+                s.push_str(&format!("{:02X}", b));
+            }
+        }
+        s.push(q);
+        s
+    }
+
     /// A subscript for a table of `n` elements: often sound, sometimes not.
     fn sub(&mut self, n: u64) -> String {
         match self.r.below(10) {
@@ -717,7 +741,7 @@ impl Gen {
                 let ops: Vec<String> = (0..1 + self.r.below(3)).map(|_| self.operand()).collect();
                 self.put(depth, format!("DISPLAY \"D \" {}", ops.join(" \" \" ")));
             }
-            6 => match self.r.below(36) {
+            6 => match self.r.below(42) {
                 0 => self.put(depth, "MOVE \"AB\" TO X1".to_string()),
                 1 => self.put(depth, "MOVE X1 TO X2".to_string()),
                 2 => self.put(depth, "MOVE \"XYZ042\" TO G1".to_string()),
@@ -840,6 +864,66 @@ impl Gen {
                 ),
                 34 => self.put(depth, "MOVE ED1 TO X2".to_string()),
                 35 => self.put(depth, "INITIALIZE ED1 ED3".to_string()),
+                // Literals in hexadecimal notation, of any bytes: moved,
+                // compared, displayed and strung as the characters they
+                // stand for, two digits to each.
+                36 => {
+                    let h = self.hex(5);
+                    let t = *self.r.pick(&["X1", "X2", "GA", "X1(2:2)"]);
+                    self.put(depth, format!("MOVE {} TO {}", h, t));
+                }
+                37 => {
+                    let h = self.hex(2);
+                    let x = *self.r.pick(&["X1", "X2", "GA", "X2(3:1)"]);
+                    let op = *self.r.pick(&["=", "<", ">", "NOT ="]);
+                    self.put(depth, format!("IF {} {} {}", x, op, h));
+                    self.put(depth + 1, "DISPLAY \"H1\"".to_string());
+                    self.put(depth, "END-IF".to_string());
+                }
+                38 => {
+                    let (h, g) = (self.hex(3), self.hex(1));
+                    self.put(depth, format!("DISPLAY \"H \" {} X2 {}", h, g));
+                }
+                39 => {
+                    // Three characters and X1 are one more than X2
+                    // holds: with nothing to answer it, a lossy store.
+                    let h = self.hex(3);
+                    let by = if self.r.chance(50) {
+                        "SIZE".to_string()
+                    } else {
+                        self.hex(1)
+                    };
+                    self.put(
+                        depth,
+                        format!("STRING {} X1 DELIMITED BY {} INTO X2", h, by),
+                    );
+                    if self.r.chance(30) {
+                        self.put(depth + 1, "ON OVERFLOW DISPLAY \"H OVER\"".to_string());
+                    }
+                    self.put(depth, "END-STRING".to_string());
+                }
+                40 => {
+                    let h = self.hex(2);
+                    let t = *self.r.pick(&["X1", "GA"]);
+                    self.put(depth, format!("MOVE ALL {} TO {}", h, t));
+                }
+                41 => {
+                    // A range of bytes, the lower first.
+                    let (a, b) = (self.r.below(256), self.r.below(256));
+                    self.put(depth, "EVALUATE X2(1:1)".to_string());
+                    self.put(
+                        depth + 1,
+                        format!(
+                            "WHEN X\"{:02X}\" THRU X\"{:02X}\" DISPLAY \"H IN\"",
+                            a.min(b),
+                            a.max(b)
+                        ),
+                    );
+                    let h = self.hex(1);
+                    self.put(depth + 1, format!("WHEN {} DISPLAY \"H IS\"", h));
+                    self.put(depth + 1, "WHEN OTHER DISPLAY \"H OUT\"".to_string());
+                    self.put(depth, "END-EVALUATE".to_string());
+                }
                 // INITIALIZE gives a value to what was never set.
                 11 => self.put(depth, "INITIALIZE G1".to_string()),
                 12 => self.put(depth, "INITIALIZE T1".to_string()),
@@ -1103,9 +1187,11 @@ fn what_a_run_does_the_checks_have_reported() {
     let dir = common::workdir("stress-sound");
     let (mut stopped, mut ended, mut truncations, mut unset, mut compiled) =
         (0u64, 0u64, 0u64, 0u64, 0u64);
-    // Programs with NEXT SENTENCE, with FUNCTION MOD, and with a number
-    // moved into an edited item.
+    // Programs with NEXT SENTENCE, with FUNCTION MOD, with a number moved
+    // into an edited item, and with a literal in hexadecimal notation;
+    // and how many such literals there are in all.
     let (mut sentences, mut modulos, mut edited) = (0u64, 0u64, 0u64);
+    let (mut hexed, mut hex_literals) = (0u64, 0u64);
     let start = Instant::now();
     // COBNEO_STRESS_SEED=n runs that one program, GnuCOBOL included.
     let only: Option<u64> = std::env::var("COBNEO_STRESS_SEED")
@@ -1120,6 +1206,9 @@ fn what_a_run_does_the_checks_have_reported() {
         sentences += src.contains("NEXT SENTENCE") as u64;
         modulos += src.contains("FUNCTION MOD") as u64;
         edited += src.contains(" TO ED") as u64;
+        let literals = (src.matches("X\"").count() + src.matches("X'").count()) as u64;
+        hexed += (literals > 0) as u64;
+        hex_literals += literals;
         let fail = |what: String| -> ! {
             panic!("seed {}: {}\n---- the program ----\n{}", seed, what, src)
         };
@@ -1183,7 +1272,8 @@ fn what_a_run_does_the_checks_have_reported() {
     println!(
         "stress ({}): {} generated programs in {:.1} s: {} ran to their end, {} were stopped by a generated subscript check; \
          {} lossy stores and {} reads of unset storage were seen, all reported; {} also agreed with GnuCOBOL; \
-         {} have NEXT SENTENCE, {} FUNCTION MOD, {} a number moved into an edited item",
+         {} have NEXT SENTENCE, {} FUNCTION MOD, {} a number moved into an edited item, \
+         {} a literal in hexadecimal notation ({} such literals)",
         s.name,
         s.programs,
         start.elapsed().as_secs_f64(),
@@ -1194,7 +1284,9 @@ fn what_a_run_does_the_checks_have_reported() {
         compiled,
         sentences,
         modulos,
-        edited
+        edited,
+        hexed,
+        hex_literals
     );
     if only.is_some() {
         return;
@@ -1206,7 +1298,8 @@ fn what_a_run_does_the_checks_have_reported() {
             && unset > 0
             && sentences > 0
             && modulos > 0
-            && edited > 0,
+            && edited > 0
+            && hexed > 0,
         "the generator should reach every kind of run"
     );
 }

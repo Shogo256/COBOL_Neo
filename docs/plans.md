@@ -14,8 +14,10 @@
   planned before the language stops moving.
 - **1.2.** First, what a look at real programs shows is still missing:
   the other intrinsic functions, variable-length records, OCCURS
-  DEPENDING ON, hexadecimal literals, de-editing and arithmetic into
-  edited items, ACCESS MODE DYNAMIC with START. Then what was planned
+  DEPENDING ON, de-editing and arithmetic into edited items, ACCESS
+  MODE DYNAMIC with START. Literals in hexadecimal notation were the
+  first of these, and are read (2026-12-06; not in a release yet).
+  Then what was planned
   for 1.1 and not done there, since 1.1 went to reading more of
   existing COBOL: procedures with typed arguments and local variables;
   typed module imports in place of COPY; free-format source; a date

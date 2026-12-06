@@ -360,3 +360,91 @@ fn next_sentence_goes_on_after_the_period_and_function_mod() {
          P1 NEXT SENTENCE\n11 5 +001\n-11 5 +004\n11 -5 -004\n-11 -5 -001\nN M +097\nODD\nEVEN\n"
     );
 }
+
+#[test]
+fn hexadecimal_literals_are_the_bytes_written() {
+    let name = "hexliterals.cbl";
+    let src = load(name);
+    let built = cobol_neo::build(&src, name, cobol_neo::diag::Level::Warn).expect("builds");
+    let cobol = &built.output.cobol;
+    // Written as they were written: the digits as they stand, with X
+    // and the quotation mark of COBOL Neo's own literals.
+    for lit in [
+        "X\"000102030405060708090A0B0C0D0E0F\"",
+        "X\"101112131415161718191A1B1C1D1E1F\"",
+        "X\"202122232425262728292a2b2c2d2e2f\"",
+        "X\"303132333435363738393a3b3c3d3e3f\"",
+        "X\"0d0a\"",
+        "ALL X\"4142\"",
+        "X\"30\" THRU X\"39\"",
+        "DELIMITED BY X\"2C\"",
+        "WHEN X\"00\" THRU X\"1F\"",
+        "FROM X\"FFFEFD\"",
+    ] {
+        assert!(cobol.contains(lit), "{} is not in:\n{}", lit, cobol);
+    }
+    let written = ["X\"", "X'", "x\"", "x'"]
+        .iter()
+        .map(|x| src.matches(x).count())
+        .sum::<usize>();
+    assert_eq!(
+        cobol.matches("X\"").count(),
+        written,
+        "every hexadecimal literal of the source, and the one in its comment"
+    );
+    // The literal of 320 digits is continued, as any long literal.
+    assert!(cobol.lines().all(|l| l.chars().count() <= 72));
+    let at = cobol
+        .lines()
+        .position(|l| l.contains("LONG-ONE PIC X(160) VALUE"))
+        .expect("LONG-ONE");
+    let long: Vec<&str> = cobol.lines().skip(at + 1).take(6).collect();
+    assert!(
+        long[0].trim_start().starts_with("X\"21222324"),
+        "{:?}",
+        long
+    );
+    assert!(
+        long[1..].iter().all(|l| l.starts_with("      -    \"")),
+        "{:?}",
+        long
+    );
+
+    let r = run(name, &[]);
+    assert_eq!(r.code, 0);
+    let out = &r.stdout;
+    let has = |needle: &[u8]| out.windows(needle.len()).any(|w| w == needle);
+    assert!(has(
+        b"[ABCD][ab  ][\r\n][\x00\xFF\x80][ABABAB]\nHI!JK\n[******]\n"
+    ));
+    // Every byte, sixteen to a line, as it is: nothing is left out or
+    // put in its place for one that is no character.
+    let mut rows = Vec::new();
+    for r in 0..16u8 {
+        rows.push(b'<');
+        rows.extend((0..16u8).map(|c| r * 16 + c));
+        rows.extend_from_slice(b">\n");
+    }
+    assert!(has(&rows), "the 256 bytes, in order");
+    // Compared by their value: each byte is above the one before it.
+    let t = text(&r);
+    for line in [
+        "RISING 255",
+        "E-ABC\nE = ABC\nE = X\nE NOT = X\nE-DIGIT\n",
+        "A = 4 BYTES\nA = 1 BYTE\nA = 5 BYTES\nA >= 4100\n",
+        "D > 00FF7F\nD < A\nFF > z\nFF = HIGH-VALUE\n00 = LOW-VALUE\n80 BETWEEN\n",
+        "GRP = X\nN 123\nN = X\n[AB        ]\n[ABCDEFGHIJ]\n[*+*+*+*+*+]\n[XY  ]\n",
+        "[AB        ]\n[A",
+        "LF\nCONTROL\nK-LF K-CONTROL\nSET TO 80\nFF HIGH\n7F NOT HIGH\n",
+        "READ BACK 016\nAND THE LAST\nLINE 00\n",
+    ] {
+        assert!(t.contains(line), "{:?} is missing from:\n{}", line, t);
+    }
+    assert!(has(b"[ABCD\x00EF   ] 08\n"), "{}", t);
+    assert!(has(b"[A\xFFB       ]\n"), "{}", t);
+    assert!(!t.contains("WRITE ") && !t.contains("OPEN ") && !t.contains("CLOSE "));
+    let mut file: Vec<u8> = (0..=255u8).collect();
+    file.extend_from_slice(b"\xFF\xFE\xFD             ");
+    assert_eq!(r.files["bytes.dat"], file);
+    assert_eq!(r.files["lines.txt"], b"A\xE9B\xFF~\x7F\x80 \x9F\n");
+}

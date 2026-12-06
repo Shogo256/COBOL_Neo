@@ -1013,3 +1013,145 @@ fn gnucobol_edits_by_the_digits_a_move_dropped() {
         .unwrap_or_else(|d| panic!("{:#?}", d));
     assert!(!built.diags.iter().any(|d| d.code == "NEO1"));
 }
+
+/// A record of a LINE SEQUENTIAL file with a byte below a space in it,
+/// X"00" to X"1F": a control character. The Programming Guide has it
+/// that "control characters other than newline are treated as data and
+/// are part of the record", and the interpreter writes and reads them
+/// so, with status 00. GnuCOBOL 3.2 does not WRITE such a record:
+/// status 71, and nothing goes to the file. It reads one, with status
+/// 09, but for a backspace, a tab, a form feed, X"0F" and X"1B", which
+/// it reads with 00. Told not to look (COB_LS_VALIDATE=false, a setting
+/// of its runtime), it writes and reads them all as the interpreter
+/// does.
+///
+/// LOW-VALUES makes such bytes, and so do a packed or a binary item in
+/// the record; a literal in hexadecimal notation writes them out. The
+/// program is translated as written, with no note.
+#[test]
+fn a_control_character_in_a_line_of_text_is_refused_by_gnucobol() {
+    let mut src = String::from(
+        "       IDENTIFICATION DIVISION.
+       PROGRAM-ID. DIFFERS.
+       ENVIRONMENT DIVISION.
+       INPUT-OUTPUT SECTION.
+       FILE-CONTROL.
+           SELECT OUT-F ASSIGN TO \"out.txt\"
+               ORGANIZATION IS LINE SEQUENTIAL
+               FILE STATUS IS FS.
+           SELECT IN-F ASSIGN TO \"in.txt\"
+               ORGANIZATION IS LINE SEQUENTIAL
+               FILE STATUS IS FS.
+       DATA DIVISION.
+       FILE SECTION.
+       FD  OUT-F.
+       01  OUT-REC.
+           05  O-A             PIC X.
+           05  O-BYTE          PIC X.
+           05  O-B             PIC X.
+       FD  IN-F.
+       01  IN-REC              PIC X(3).
+       WORKING-STORAGE SECTION.
+       01  FS                  PIC XX.
+       01  I                   PIC 9(3).
+       01  EVERY-BYTE.
+",
+    );
+    for row in 0..16u32 {
+        let digits: String = (0..16).map(|c| format!("{:02X}", row * 16 + c)).collect();
+        src.push_str(&format!(
+            "           05  FILLER          PIC X(16) VALUE\n               X\"{}\".\n",
+            digits
+        ));
+    }
+    // A record for each byte, 00 to FF; then a line for each is read,
+    // but for the line feed, which ends a line and is no part of one.
+    src.push_str(
+        "       PROCEDURE DIVISION.
+       MAIN-PARA.
+           OPEN OUTPUT OUT-F.
+           IF FS NOT = \"00\" DISPLAY \"OPEN \" FS END-IF.
+           PERFORM VARYING I FROM 1 BY 1 UNTIL I > 256
+               MOVE \"A\" TO O-A
+               MOVE EVERY-BYTE(I:1) TO O-BYTE
+               MOVE \"B\" TO O-B
+               WRITE OUT-REC
+               IF FS NOT = \"00\" DISPLAY \"WRITE \" I \" \" FS END-IF
+           END-PERFORM.
+           CLOSE OUT-F.
+           IF FS NOT = \"00\" DISPLAY \"CLOSE \" FS END-IF.
+           OPEN INPUT IN-F.
+           IF FS NOT = \"00\" DISPLAY \"OPEN \" FS END-IF.
+           PERFORM VARYING I FROM 1 BY 1 UNTIL I > 256
+               IF I NOT = 11
+                   READ IN-F
+                   IF FS NOT = \"00\" DISPLAY \"READ \" I \" \" FS END-IF
+                   IF IN-REC(2:1) NOT = EVERY-BYTE(I:1)
+                       DISPLAY \"READ \" I \" ANOTHER BYTE\"
+                   END-IF
+               END-IF
+           END-PERFORM.
+           READ IN-F.
+           DISPLAY \"AT THE END \" FS.
+           CLOSE IN-F.
+           STOP RUN.
+",
+    );
+    assert!(src.lines().all(|l| l.len() <= 72));
+    let line = |b: u8| [b'A', b, b'B', b'\n'];
+    let input: Vec<u8> = (0..=255u8).filter(|b| *b != b'\n').flat_map(line).collect();
+    let all: Vec<u8> = (0..=255u8).flat_map(line).collect();
+
+    let name = "differs-control-characters";
+    let built = cobol_neo::build(&src, name, Level::Warn).unwrap_or_else(|d| panic!("{:#?}", d));
+    assert!(
+        !built
+            .diags
+            .iter()
+            .any(|d| d.code == cobol_neo::diag::GNUCOBOL),
+        "{:#?}",
+        built.diags
+    );
+    let dir = common::workdir(name);
+    let (rd, gd) = (dir.join("reference"), dir.join("gnucobol"));
+    std::fs::create_dir_all(&rd).unwrap();
+    std::fs::create_dir_all(&gd).unwrap();
+    let inputs: [(&str, &[u8]); 1] = [("in.txt", &input)];
+
+    // The interpreter: every byte is data, written and read.
+    let r = common::run_reference(&built.lowered, &rd, &inputs);
+    assert_eq!(String::from_utf8_lossy(&r.stdout), "AT THE END 10\n");
+    assert_eq!(r.files["out.txt"], all);
+
+    // GnuCOBOL: the 32 bytes below a space are not written, and 26 of
+    // them are read with status 09 (the record is there all the same).
+    let g = common::run_cobol(&built.output.cobol, &gd, &inputs);
+    let mut expected = String::new();
+    for b in 0..32u32 {
+        expected.push_str(&format!("WRITE {:03} 71\n", b + 1));
+    }
+    for b in 0..32u32 {
+        // Read with 00: backspace, tab, form feed, X"0F" and X"1B". The
+        // line feed is not in the file.
+        if ![0x08, 0x09, 0x0A, 0x0C, 0x0F, 0x1B].contains(&b) {
+            expected.push_str(&format!("READ {:03} 09\n", b + 1));
+        }
+    }
+    expected.push_str("AT THE END 10\n");
+    assert_eq!(
+        String::from_utf8_lossy(&g.stdout),
+        expected,
+        "GnuCOBOL does this as it did in 3.2"
+    );
+    let from_space: Vec<u8> = (32..=255u8).flat_map(line).collect();
+    assert_eq!(g.files["out.txt"], from_space);
+
+    // The same executable, told not to look: as the interpreter.
+    let again = std::process::Command::new(gd.join("prog"))
+        .current_dir(&gd)
+        .env("COB_LS_VALIDATE", "false")
+        .output()
+        .expect("run the compiled program again");
+    assert_eq!(String::from_utf8_lossy(&again.stdout), "AT THE END 10\n");
+    assert_eq!(std::fs::read(gd.join("out.txt")).unwrap(), all);
+}

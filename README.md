@@ -14,7 +14,9 @@ the places where COBOL lets a mistake through without a word, and writes
 plain COBOL: the same names, laid out to be read, with nothing of COBOL
 Neo's needed to run it.
 
-This is version 1.1.1. It covers a part of COBOL, and that part is still
+This is version 1.1.1, with one thing read since that is in no release
+yet: literals in hexadecimal notation, the first step of 1.2. It covers
+a part of COBOL, and that part is still
 narrower than most COBOL in use: of the 19 batch programs of one public
 application, it reads nine ([Real programs](docs/real-programs.md)).
 Anything outside it is refused with its line, never passed through
@@ -171,6 +173,8 @@ file:
 - Levels 01 to 49, 77 and 88; PIC 9, S, V and X up to 18 digits, and
   numeric-edited PICTUREs; USAGE DISPLAY, COMP-3 and BINARY; OCCURS n
   TIMES, REDEFINES, VALUE.
+- Alphanumeric literals in hexadecimal notation (`X"C1C2"`), wherever
+  an alphanumeric literal may stand.
 - Sequential, line sequential and indexed files, the last with
   alternate keys that have no duplicates.
 - MOVE, COMPUTE, ADD, SUBTRACT, MULTIPLY, DIVIDE, IF, EVALUATE, PERFORM,
@@ -181,8 +185,8 @@ file:
   `DISCRIMINATED BY` and `TRUNCATED`.
 
 Not read, among others: UNSTRING, INSPECT, SEARCH, SORT, the other
-intrinsic functions, variable-length records, OCCURS DEPENDING ON,
-hexadecimal literals, EXEC SQL and EXEC CICS.
+intrinsic functions, variable-length records, OCCURS DEPENDING ON, EXEC
+SQL and EXEC CICS.
 
 [docs/reading.md](docs/reading.md) has every statement with what of it is
 read, and the list of what is not. Three things have a document of their
@@ -200,6 +204,18 @@ than COBOL says are written so that it does not, or get a note,
 [listed](docs/gnucobol-differences.md). See
 [docs/writing.md](docs/writing.md).
 
+A literal in hexadecimal notation is written as it stands, and its bytes
+are the same wherever it runs: for every byte from 00 to FF, the
+reference interpreter and GnuCOBOL 3.2 display, compare and write to a
+file the same (measured). The characters those bytes are, are not the
+same. On z/OS they are EBCDIC, where `X'F0'` is the digit 0 (by the
+tables of iconv; not run on z/OS); on the ASCII machine GnuCOBOL runs on
+here, `X"F0"` is no digit and "0" is `X"30"`. So a literal written in
+hexadecimal for characters will not match character data as it did on
+z/OS, and one written for bytes that are no characters is unchanged.
+COBOL Neo changes neither and gives no note: GnuCOBOL does here what
+COBOL says, on another machine.
+
 `cobneo cbom` lists the ICSF callable services a source names, as a
 CycloneDX 1.6 cryptography bill of materials. COBOL Neo implements no
 cryptography. See [docs/cbom.md](docs/cbom.md).
@@ -207,7 +223,7 @@ cryptography. See [docs/cbom.md](docs/cbom.md).
 ## Verification
 
 Measured on 2026-12-06 on Linux x86-64 with GnuCOBOL 3.2.0: `cargo test`
-runs 288 tests, and all pass. Without GnuCOBOL on the path (and
+runs 297 tests, and all pass. Without GnuCOBOL on the path (and
 cyclonedx-cli, for one test) the tests that need them fail; they do not
 skip. Both are in `shell.nix`.
 
@@ -227,7 +243,7 @@ skip. Both are in `shell.nix`.
   read, checked and translated, 3,331 lines, and GnuCOBOL accepts the
   translations. They were not run.
   ([docs/real-programs.md](docs/real-programs.md))
-- **GnuCOBOL 3.2 and the reference interpreter differ** in nineteen
+- **GnuCOBOL 3.2 and the reference interpreter differ** in twenty
   places that are known. Each is listed, with what COBOL Neo does about
   it; five have been reported to GnuCOBOL (see below).
   ([docs/gnucobol-differences.md](docs/gnucobol-differences.md))
@@ -268,14 +284,15 @@ and is put right in GnuCOBOL's development branch, though not in 3.2.
 | [docs/verification.md](docs/verification.md) | the tests, suite by suite; three systems written in COBOL Neo; what has not been measured |
 | [docs/stress-tests.md](docs/stress-tests.md) | the stress tests, what they found and what they did not |
 | [docs/real-programs.md](docs/real-programs.md) | the programs of AWS CardDemo, and what the checks report on them |
-| [docs/gnucobol-differences.md](docs/gnucobol-differences.md) | the nineteen places where GnuCOBOL 3.2 and the reference interpreter differ |
+| [docs/gnucobol-differences.md](docs/gnucobol-differences.md) | the twenty places where GnuCOBOL 3.2 and the reference interpreter differ |
 | [docs/plans.md](docs/plans.md) | what is planned, and what is to be proved with a solver |
 
 ## Plans
 
 For 1.2: first what real programs show is still missing (the other
-intrinsic functions, variable-length records, OCCURS DEPENDING ON,
-hexadecimal literals), then procedures with typed arguments, typed
+intrinsic functions, variable-length records, OCCURS DEPENDING ON;
+literals in hexadecimal notation are read already), then procedures
+with typed arguments, typed
 imports in place of COPY, free-format source, a date type, a CRYPTO
 statement and a unit-test facility. Later: a string type, typing of
 EXEC SQL and EXEC CICS, and verification of the output for IBM

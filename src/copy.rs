@@ -230,6 +230,8 @@ struct TextWord {
     text: String,
     up: String,
     literal: bool,
+    /// A literal in hexadecimal notation: `text` is its digits.
+    hex: bool,
     glued: bool,
     line: u32,
 }
@@ -253,7 +255,8 @@ fn text_words(toks: &[Token]) -> Vec<TextWord> {
                 } else {
                     t.text.clone()
                 },
-                literal: t.kind == Tk::Str,
+                literal: matches!(t.kind, Tk::Str | Tk::Hex),
+                hex: t.kind == Tk::Hex,
                 glued: t.glued,
                 line: t.line,
             });
@@ -269,6 +272,7 @@ fn text_words(toks: &[Token]) -> Vec<TextWord> {
                 text: piece.clone(),
                 up: piece.to_ascii_uppercase(),
                 literal: false,
+                hex: false,
                 glued: !*first || t.glued,
                 line: t.line,
             });
@@ -291,6 +295,7 @@ fn text_words(toks: &[Token]) -> Vec<TextWord> {
 
 fn same(a: &TextWord, b: &TextWord) -> bool {
     a.literal == b.literal
+        && a.hex == b.hex
         && if a.literal {
             a.text == b.text
         } else {
@@ -358,6 +363,9 @@ fn as_source(words: &[TextWord]) -> String {
             s.push(' ');
         }
         if w.literal {
+            if w.hex {
+                s.push('X');
+            }
             s.push('"');
             s.push_str(&w.text.replace('"', "\"\""));
             s.push('"');
@@ -689,7 +697,8 @@ impl<'a> X<'a> {
                 file,
             ));
         }
-        if !matches!(t.kind, Tk::Word | Tk::Num | Tk::Str) || (t.kind == Tk::Word && t.up == "COPY")
+        if !matches!(t.kind, Tk::Word | Tk::Num | Tk::Str | Tk::Hex)
+            || (t.kind == Tk::Word && t.up == "COPY")
         {
             return Err(bad(
                 self,
@@ -747,6 +756,7 @@ fn shown(t: &Token) -> String {
     match t.kind {
         Tk::Eof => "the end of the source".into(),
         Tk::Str => format!("\"{}\"", t.text),
+        Tk::Hex => format!("X\"{}\"", t.text),
         _ => format!("'{}'", t.text),
     }
 }

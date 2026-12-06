@@ -581,7 +581,7 @@ impl<'a> I<'a> {
                     let (scaled, _) = val.to_scale(*scale, Round::Truncation);
                     encode(&it.kind, it.usage, it.size, &scaled.abs(), scaled.is_neg())
                 }
-                (_, Some(Lit::Str(s))) => pad(s.as_bytes(), it.size),
+                (_, Some(Lit::Str(s))) => pad(&s.bytes(), it.size),
                 (_, Some(Lit::Fig(f))) => fill(&fig_bytes(f), it.size),
                 // With no VALUE a numeric-edited item starts as zero
                 // written by its PICTURE, as GnuCOBOL has it; it is storage
@@ -895,7 +895,7 @@ impl<'a> I<'a> {
     /// figurative constant is one character.
     fn string_chars(&mut self, o: &Operand, line: Line) -> R<Vec<u8>> {
         match o {
-            Operand::Str(s) => Ok(s.as_bytes().to_vec()),
+            Operand::Str(s) => Ok(s.bytes()),
             Operand::Fig(f) => Ok(fig_bytes(f)[..1].to_vec()),
             Operand::Ref(r) => self.bytes_of(r),
             Operand::Num(n) => Err(format!(
@@ -975,7 +975,7 @@ impl<'a> I<'a> {
     fn alnum_val(&mut self, e: &Expr, line: Line) -> R<Val> {
         match e {
             Expr::Paren(e) => self.alnum_val(e, line),
-            Expr::Op(Operand::Str(s)) => Ok(Val::Bytes(s.as_bytes().to_vec())),
+            Expr::Op(Operand::Str(s)) => Ok(Val::Bytes(s.bytes())),
             Expr::Op(Operand::Fig(f)) => Ok(Val::Fill(fig_bytes(f))),
             Expr::Op(Operand::Num(n)) => {
                 if n.val.scale != 0 || n.val.is_neg() {
@@ -1190,17 +1190,19 @@ impl<'a> I<'a> {
                 }
             },
             (Kind::Num { .. }, Operand::Str(s)) => {
-                if !s.bytes().all(|c| c.is_ascii_digit()) {
+                // By the characters it stands for: X"3132" is "12".
+                let digits = String::from_utf8(s.bytes()).unwrap_or_default();
+                if digits.is_empty() || !digits.bytes().all(|c| c.is_ascii_digit()) {
                     return undefined("a literal that is not all digits");
                 }
                 let v = Dec {
-                    v: BigInt::parse(s).expect("digits"),
+                    v: BigInt::parse(&digits).expect("digits"),
                     scale: 0,
                 };
                 self.store(&v, dst, None, false)?;
             }
             (Kind::Num { .. }, Operand::Fig(_)) => return undefined("a figurative constant"),
-            (_, Operand::Str(s)) => self.put_bytes(dst, &Val::Bytes(s.as_bytes().to_vec()))?,
+            (_, Operand::Str(s)) => self.put_bytes(dst, &Val::Bytes(s.bytes()))?,
             (_, Operand::Fig(f)) => self.put_bytes(dst, &Val::Fill(fig_bytes(f)))?,
             (k, Operand::Num(n)) => {
                 if n.val.scale != 0 || *k == Kind::Group {
@@ -1240,7 +1242,7 @@ impl<'a> I<'a> {
 
     fn display(&mut self, o: &Operand, line: Line) -> R<Vec<u8>> {
         Ok(match o {
-            Operand::Str(s) => s.as_bytes().to_vec(),
+            Operand::Str(s) => s.bytes(),
             Operand::Num(n) => n.text.as_bytes().to_vec(),
             Operand::Fig(f) => fig_bytes(f),
             Operand::Ref(r) => {
@@ -1917,7 +1919,7 @@ impl<'a> I<'a> {
                     }
                     self.mem[off..off + len].to_vec()
                 }
-                Operand::Str(s) => s.as_bytes().to_vec(),
+                Operand::Str(s) => s.bytes(),
                 _ => {
                     return Err(format!(
                     "line {}: an argument of CALL that is not an item or an alphanumeric literal",
@@ -2697,6 +2699,6 @@ fn fig_bytes(f: &Fig) -> Vec<u8> {
         Fig::High => vec![0xFF],
         Fig::Low => vec![0x00],
         Fig::Quote => vec![b'"'],
-        Fig::All(s) => s.as_bytes().to_vec(),
+        Fig::All(s) => s.bytes(),
     }
 }

@@ -7,7 +7,7 @@ default; `medium`; `strong`). All three were run on 2026-12-06 and pass.
 | | weak | medium | strong |
 |---|---|---|---|
 | Sources damaged at random (lines dropped, swapped, words and characters changed, COPY statements put in) | 3,000 | 40,000 | 400,000 |
-| Generated programs with loops, tables, branches and paragraphs, sentences and NEXT SENTENCE, EXIT PARAGRAPH, INITIALIZE, STRING, FUNCTION MOD and reference modification (by numbers and by items), over zoned, packed, binary and numeric-edited items, run with the monitor | 150 | 2,000 | 20,000 |
+| Generated programs with loops, tables, branches and paragraphs, sentences and NEXT SENTENCE, EXIT PARAGRAPH, INITIALIZE, STRING, FUNCTION MOD, reference modification (by numbers and by items) and literals in hexadecimal notation, over zoned, packed, binary and numeric-edited items, run with the monitor | 150 | 2,000 | 20,000 |
 | Of those, also compiled and run by GnuCOBOL | 12 | 80 | 400 |
 | Generated programs that write a file and read it back, run with the monitor | 75 | 1,000 | 10,000 |
 | Of those, also compiled and run by GnuCOBOL | 6 | 40 | 200 |
@@ -27,7 +27,8 @@ default; `medium`; `strong`). All three were run on 2026-12-06 and pass.
   a line; none makes COBOL Neo panic, and no translation makes the
   reference interpreter panic. The damage includes COPY statements,
   with and without REPLACING, of copybooks that are sound, damaged,
-  missing, or copy themselves. At strong: 44,880 translated, 355,120
+  missing, or copy themselves, and literals in hexadecimal notation,
+  sound and not. At strong: 45,369 translated, 354,631
   refused, 0 panics.
 - **Soundness.** The reference interpreter records what a run does:
   stores that drop digits, reads of storage never set, FILE STATUS left
@@ -36,12 +37,15 @@ default; `medium`; `strong`). All three were run on 2026-12-06 and pass.
   and no reference modification its item, without a generated check
   stopping the run; and GnuCOBOL must display what the interpreter
   displays. A STRING that drops characters with no ON OVERFLOW counts
-  as a lossy store. At strong, 23,868 lossy stores and 74,428 reads of
+  as a lossy store. At strong, 23,769 lossy stores and 74,037 reads of
   unset storage were seen in 20,000 programs, and every one had been
-  reported; 10,184 runs were stopped by a generated check, none ran
-  outside a table or an item. Of the 20,000, 8,143 have a NEXT
-  SENTENCE, 12,490 a FUNCTION MOD, and 5,494 move a number into a
-  numeric-edited item. This shows the checks did not miss what
+  reported; 10,217 runs were stopped by a generated check, none ran
+  outside a table or an item. Of the 20,000, 8,152 have a NEXT
+  SENTENCE, 12,528 a FUNCTION MOD, 4,840 move a number into a
+  numeric-edited item, and 8,365 have a literal in hexadecimal
+  notation (17,893 such literals, of one to five bytes taken at
+  random from all 256, moved, compared, displayed, strung, after ALL
+  and in an EVALUATE). This shows the checks did not miss what
   these runs did. It does not show they miss nothing: a run covers the
   paths it takes. Four changes that make the checks wrong for a
   reference modification by an item (a store counted as setting all it
@@ -66,6 +70,13 @@ default; `medium`; `strong`). All three were run on 2026-12-06 and pass.
   result taken for one less than it is, and a second argument that can
   be zero not reported (the generated programs give it a literal
   there). `tests/checks.rs` caught both.
+  Three were tried for literals in hexadecimal notation. This test
+  caught two at weak: such a literal counted as one character (a
+  STRING that drops characters was not reported, in the 50th program),
+  and the high bit of each byte dropped (GnuCOBOL displays something
+  else, in the 9th). The third it did not catch at weak: the checks
+  going by the digits written and not by the characters they stand
+  for. `tests/checks.rs` and `tests/switches.rs` caught that one.
 - **Soundness with files.** The second kind of generated program writes
   none to three records and reads them back in one of twelve ways (a
   loop on the status, AT END, READ INTO, GO TO, EVALUATE of the status,
@@ -144,12 +155,12 @@ default; `medium`; `strong`). All three were run on 2026-12-06 and pass.
   and the same run with the same events seen at the same lines; or be
   refused for the same reason at the same line. (The message of a
   generated subscript check names its line, and so differs: `44` whole,
-  `8 of CUT3` cut.) At strong, 20,000 programs were cut into 78,082
-  copybooks, 28,839 of them copied with REPLACING and 15,962 from inside
-  a copybook; 19,831 were translated alike, with 367,819 findings, and
-  169 refused alike. This shows that COPY changes nothing where the text
+  `8 of CUT3` cut.) At strong, 20,000 programs were cut into 78,131
+  copybooks, 28,852 of them copied with REPLACING and 16,066 from inside
+  a copybook; 19,805 were translated alike, with 364,773 findings, and
+  195 refused alike. This shows that COPY changes nothing where the text
   is the same. It says nothing of text that REPLACING makes differ in
-  more than one word, which the 12 phrases of `tests/copy.rs` cover.
+  more than one word, which the 15 phrases of `tests/copy.rs` cover.
 - **Sections.** Section headers are put before paragraphs of a program
   at random (a header has no statements, so nothing changes), and where
   a section came to hold one paragraph, PERFORM and GO TO of that
@@ -160,10 +171,10 @@ default; `medium`; `strong`). All three were run on 2026-12-06 and pass.
   sections and without, a program must have the same findings at the
   same lines and the same run with the same events; some are compiled
   by GnuCOBOL as well, which must take the sections the same way. At
-  strong, 20,000 programs were put into 38,173 sections and 15,515
-  PERFORM and GO TO statements turned; 19,413 came out alike, with
-  365,146 findings, 198 were refused alike, and 400 agreed with
-  GnuCOBOL. (The other 389 were left as they are: they have sections
+  strong, 20,000 programs were put into 38,017 sections and 15,327
+  PERFORM and GO TO statements turned; 19,431 came out alike, with
+  361,306 findings, 161 were refused alike, and 400 agreed with
+  GnuCOBOL. (The other 408 were left as they are: they have sections
   already, or no paragraph.) This found one thing: a loop that performs
   a section did not see through the empty header to what the paragraph
   stores, and reported a read of a table the loop had filled.
@@ -178,7 +189,7 @@ default; `medium`; `strong`). All three were run on 2026-12-06 and pass.
   what was meant. The generators write a statement closed by its END-
   word as the last before a NOT phrase, inside ON SIZE ERROR, AT END
   and INVALID KEY. At strong, the translations of 50,000 generated
-  programs and of 44,622 damaged sources were read again, and none did
+  programs and of 45,097 damaged sources were read again, and none did
   anything else than its source. With the error of 1.0.0 put back (a
   statement left open before a NOT phrase), six tests fail at the weak
   strength: the written program, the soundness tests without files,

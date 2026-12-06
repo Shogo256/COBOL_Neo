@@ -165,7 +165,7 @@ fn cobol(src: &str, books: &[(&str, &str)]) -> String {
 #[test]
 fn replacing_changes_the_text_as_cobol_defines_it() {
     // The book, the REPLACING phrase, and the text the book then stands for.
-    let cases: [(&str, &str, &str); 12] = [
+    let cases: [(&str, &str, &str); 15] = [
         // A word by a word, whatever the case it is written in.
         (
             "       01  OLD-NAME PIC 9(3) VALUE 5.\n",
@@ -236,6 +236,24 @@ fn replacing_changes_the_text_as_cobol_defines_it() {
             "       01  A PIC 9, VALUE 5.\n",
             "==PIC 9 VALUE 5== BY ==PIC 99 VALUE 6==",
             "       01  A PIC 99 VALUE 6.\n",
+        ),
+        // A literal in hexadecimal notation goes through as it is.
+        (
+            "       01  A PIC X(2) VALUE X\"0D0A\".\n       01  B PIC 9 VALUE 5.\n",
+            "5 BY 7",
+            "       01  A PIC X(2) VALUE X\"0D0A\".\n       01  B PIC 9 VALUE 7.\n",
+        ),
+        // One by another, in pseudo-text as well.
+        (
+            "       01  A PIC X(2) VALUE X\"0D0A\".\n       01  B PIC X VALUE X'00'.\n",
+            "X'0D0A' BY X\"4142\" ==X\"00\"== BY ==X\"FF\"==",
+            "       01  A PIC X(2) VALUE X\"4142\".\n       01  B PIC X VALUE X\"FF\".\n",
+        ),
+        // It is not the literal that has its digits for characters.
+        (
+            "       01  A PIC X(4) VALUE \"4142\".\n       01  B PIC X(2) VALUE X\"4142\".\n",
+            "\"4142\" BY \"WXYZ\"",
+            "       01  A PIC X(4) VALUE \"WXYZ\".\n       01  B PIC X(2) VALUE X\"4142\".\n",
         ),
     ];
     for (book, replacing, stands_for) in cases {

@@ -45,6 +45,89 @@ pub enum Kind {
     },
 }
 
+/// An alphanumeric literal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Text {
+    /// As written between the quotation marks: the characters, or in
+    /// hexadecimal notation the digits.
+    pub written: String,
+    /// Hexadecimal notation, X"C1C2": two digits for each character.
+    pub hex: bool,
+}
+
+impl Text {
+    /// The literal X"digits". The digits are an even number of
+    /// hexadecimal digits: the lexer lets no other through.
+    pub fn hex(digits: &str) -> Text {
+        Text {
+            written: digits.to_string(),
+            hex: true,
+        }
+    }
+
+    /// The characters the literal stands for, as the bytes stored.
+    pub fn bytes(&self) -> Vec<u8> {
+        if !self.hex {
+            return self.written.as_bytes().to_vec();
+        }
+        let digit = |b: u8| (b as char).to_digit(16).unwrap_or(0) as u8;
+        self.written
+            .as_bytes()
+            .chunks(2)
+            .map(|pair| digit(pair[0]) << 4 | pair.get(1).map_or(0, |b| digit(*b)))
+            .collect()
+    }
+
+    /// How many characters it stands for.
+    pub fn len(&self) -> usize {
+        if self.hex {
+            self.written.len() / 2
+        } else {
+            self.written.len()
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// As a message shows it: between quotation marks, as it stands.
+    pub fn shown(&self) -> String {
+        if self.hex {
+            format!("X\"{}\"", self.written)
+        } else {
+            format!("\"{}\"", self.written)
+        }
+    }
+
+    /// As it is written in a program, with its quotation marks.
+    pub fn quoted(&self) -> String {
+        if self.hex {
+            format!("X\"{}\"", self.written)
+        } else {
+            format!("\"{}\"", self.written.replace('"', "\"\""))
+        }
+    }
+}
+
+impl From<&str> for Text {
+    fn from(s: &str) -> Text {
+        Text {
+            written: s.to_string(),
+            hex: false,
+        }
+    }
+}
+
+impl From<String> for Text {
+    fn from(s: String) -> Text {
+        Text {
+            written: s,
+            hex: false,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Fig {
     Zero,
@@ -52,7 +135,7 @@ pub enum Fig {
     High,
     Low,
     Quote,
-    All(String),
+    All(Text),
 }
 
 #[derive(Clone, Debug)]
@@ -65,7 +148,7 @@ pub struct NumLit {
 #[derive(Clone, Debug)]
 pub enum Lit {
     Num(NumLit),
-    Str(String),
+    Str(Text),
     Fig(Fig),
 }
 
@@ -300,7 +383,7 @@ impl Part {
 pub enum Operand {
     Ref(Ref),
     Num(NumLit),
-    Str(String),
+    Str(Text),
     Fig(Fig),
 }
 

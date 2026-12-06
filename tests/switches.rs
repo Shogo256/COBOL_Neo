@@ -205,6 +205,53 @@ fn a_switch_set_from_a_switch_set_from_the_status_is_followed() {
 }
 
 #[test]
+fn a_switch_written_in_hexadecimal_is_followed_as_one_in_characters() {
+    // X"59" is "Y", X"4E" is "N", X"3030" is "00" and X"3130" is "10":
+    // the checks go by the characters a literal stands for.
+    let plain = reader(
+        BY_IF,
+        &switch_by_if("STOP RUN"),
+        USE_UNDER_THE_SWITCH,
+        "",
+        "STOP RUN",
+    );
+    let hex = |s: &str| {
+        s.replace("\"Y\"", "X\"59\"")
+            .replace("\"N\"", "X\"4E\"")
+            .replace("\"00\"", "X\"3030\"")
+            .replace("\"10\"", "X\"3130\"")
+    };
+    // All of it in hexadecimal; then only the tests, the stores and the
+    // VALUE left in characters.
+    let all = hex(&plain);
+    assert_eq!(all.matches("X\"").count(), 9, "{}", all);
+    let tests_only = plain
+        .replace("SW = \"Y\"", "SW = X\"59\"")
+        .replace("SW = \"N\"", "SW = X\"4E\"")
+        .replace("FS = \"00\"", "FS = X\"3030\"")
+        .replace("FS = \"10\"", "FS = X\"3130\"");
+    assert_eq!(tests_only.matches("X\"").count(), 5, "{}", tests_only);
+    for (n, src) in [all, tests_only].iter().enumerate() {
+        assert_eq!(lines(src, "NEO5"), Vec::<u32>::new(), "{}", src);
+        assert_eq!(lines(src, "NEO6"), Vec::<u32>::new(), "{}", src);
+        let name = format!("switch-hex-{}", n);
+        let out = common::differential(&name, src, &[("in.dat", TWO_RECORDS)]);
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            "REC 001 AAA\nREC 002 BBB\nDONE\n"
+        );
+    }
+    // X"D5" is N in EBCDIC, and here it is the byte written: a switch
+    // tested for it is not tested for "N". The checks see that it never
+    // holds that byte, and report nothing under the test; a run shows
+    // the same: no record is read.
+    let ebcdic = plain.replace("SW = \"N\"", "SW = X\"D5\"");
+    assert_eq!(lines(&ebcdic, "NEO5"), Vec::<u32>::new(), "{}", ebcdic);
+    let out = common::differential("switch-hex-ebcdic", &ebcdic, &[("in.dat", TWO_RECORDS)]);
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "DONE\n");
+}
+
+#[test]
 fn an_error_that_is_not_answered_leaves_the_switch_saying_nothing() {
     // The error is displayed and the paragraph ends: the switch is still
     // "N", and no record was read.

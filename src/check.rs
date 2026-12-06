@@ -1351,7 +1351,9 @@ impl<'a> C<'a> {
         }
         match (&it.kind, o) {
             (Kind::Alnum, Operand::Str(s)) if s.len() <= it.size => {
-                Some(format!("S{}", s.trim_end_matches(' ')))
+                // By the characters it stands for: X"4142" is "AB".
+                let chars: String = s.bytes().iter().map(|b| *b as char).collect();
+                Some(format!("S{}", chars.trim_end_matches(' ')))
             }
             (Kind::Num { digits, scale, .. }, Operand::Num(n))
                 if n.text.bytes().all(|b| b.is_ascii_digit()) =>
@@ -1580,9 +1582,9 @@ impl<'a> C<'a> {
     fn status_literal(e: &Expr) -> Option<u8> {
         match e {
             Expr::Paren(e) => Self::status_literal(e),
-            Expr::Op(Operand::Str(t)) => Some(match t.as_str() {
-                "00" => OK,
-                "10" => END,
+            Expr::Op(Operand::Str(t)) => Some(match t.bytes().as_slice() {
+                b"00" => OK,
+                b"10" => END,
                 _ => ERR,
             }),
             Expr::Op(Operand::Num(n)) => Some(
@@ -2765,7 +2767,7 @@ impl<'a> C<'a> {
                 format!("test it first (IF {} IS NUMERIC), or describe the data as numeric where it is defined (REDEFINES with a 9 picture)", sn),
             ),
             (Kind::Num { .. }, Operand::Str(s), _) => (
-                format!("the alphanumeric literal \"{}\" is moved to the numeric item {} ({})", s, dn, self.pic(dst.item)),
+                format!("the alphanumeric literal {} is moved to the numeric item {} ({})", s.shown(), dn, self.pic(dst.item)),
                 "write a numeric literal (no quotation marks)".to_string(),
             ),
             (Kind::Num { .. }, Operand::Fig(f), _) if *f != Fig::Zero => (
@@ -4446,7 +4448,7 @@ fn fig_text(f: &Fig) -> String {
         Fig::High => "HIGH-VALUES".into(),
         Fig::Low => "LOW-VALUES".into(),
         Fig::Quote => "QUOTE".into(),
-        Fig::All(s) => format!("ALL \"{}\"", s),
+        Fig::All(s) => format!("ALL {}", s.shown()),
     }
 }
 

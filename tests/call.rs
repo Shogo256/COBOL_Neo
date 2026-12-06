@@ -104,6 +104,37 @@ fn a_called_program_works_on_what_it_is_passed() {
 }
 
 #[test]
+fn a_hexadecimal_literal_is_passed_as_its_bytes() {
+    let main = "\
+\x20      IDENTIFICATION DIVISION.
+       PROGRAM-ID. HEXCALL.
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01  A                   PIC X(4) VALUE \"WXYZ\".
+       PROCEDURE DIVISION.
+       MAIN-PARA.
+           CALL \"SHOW\" USING BY CONTENT X\"41FF0043\" A.
+           CALL \"SHOW\" USING BY CONTENT \"41FF\" BY CONTENT X'7a7A7b7B'.
+           STOP RUN.
+";
+    let show = "\
+\x20      IDENTIFICATION DIVISION.
+       PROGRAM-ID. SHOW.
+       DATA DIVISION.
+       LINKAGE SECTION.
+       01  P                   PIC X(4).
+       01  Q                   PIC X(4).
+       PROCEDURE DIVISION USING P Q.
+       MAIN-PARA.
+           DISPLAY \"[\" P \"][\" Q \"]\".
+           IF P = X\"41FF0043\" DISPLAY \"THE BYTES\" END-IF.
+           GOBACK.
+";
+    let r = common::differential_calls("call_hex", main, &[show], &[]);
+    assert_eq!(r.stdout, b"[A\xFF\x00C][WXYZ]\nTHE BYTES\n[41FF][zz{{]\n");
+}
+
+#[test]
 fn calls_go_on_through_called_programs_and_stop_run_ends_them_all() {
     let main = "\
 \x20      IDENTIFICATION DIVISION.

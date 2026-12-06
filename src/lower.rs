@@ -535,7 +535,7 @@ fn message_parts(msg: &str) -> Vec<Operand> {
             _ => parts.push(word.to_string()),
         }
     }
-    parts.into_iter().map(Operand::Str).collect()
+    parts.into_iter().map(|s| Operand::Str(s.into())).collect()
 }
 
 fn guard(p: &mut Program, g: &Guard, line: Line) -> Stmt {

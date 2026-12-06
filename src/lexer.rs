@@ -9,6 +9,10 @@ pub enum Tk {
     Word,
     Num,
     Str,
+    /// An alphanumeric literal in hexadecimal notation, X"C1C2". Its
+    /// text is the digits as written: an even number of them, 320 at
+    /// most, each a hexadecimal digit.
+    Hex,
     /// A PICTURE character-string, read whole after PIC or PICTURE.
     Pic,
     Dot,
@@ -55,6 +59,61 @@ struct OpenLit {
     text: String,
     line: u32,
     glued: bool,
+    /// Opened with X" or X': hexadecimal notation.
+    hex: bool,
+}
+
+/// The most hexadecimal digits of a literal: "The maximum length of a
+/// hexadecimal literal is 320 hexadecimal digits."
+pub const HEX_DIGITS: usize = 320;
+
+/// The digits of X"...", as the Language Reference has them: "characters
+/// in the range '0' to '9', 'a' to 'f', and 'A' to 'F'", and "an even
+/// number of hexadecimal digits must be specified".
+fn hex_digits(digits: &str, line: u32) -> Result<(), Diag> {
+    let shown: String = digits.chars().take(40).collect();
+    let shown = if digits.chars().count() > 40 {
+        format!("X\"{}...\"", shown)
+    } else {
+        format!("X\"{}\"", shown)
+    };
+    if let Some(c) = digits.chars().find(|c| !c.is_ascii_hexdigit()) {
+        return Err(Diag::syntax(
+            line,
+            format!(
+                "'{}' in {} is not a hexadecimal digit (0 to 9 and A to F)",
+                c, shown
+            ),
+        ));
+    }
+    if digits.is_empty() {
+        return Err(Diag::syntax(
+            line,
+            "X\"\" has no digits: a literal is one character at least",
+        ));
+    }
+    if !digits.len().is_multiple_of(2) {
+        return Err(Diag::syntax(
+            line,
+            format!(
+                "{} has {} hexadecimal digits: two stand for one character, so their number must be even",
+                shown,
+                digits.len()
+            ),
+        ));
+    }
+    if digits.len() > HEX_DIGITS {
+        return Err(Diag::syntax(
+            line,
+            format!(
+                "{} has {} hexadecimal digits: a hexadecimal literal has {} at most",
+                shown,
+                digits.len(),
+                HEX_DIGITS
+            ),
+        ));
+    }
+    Ok(())
 }
 
 pub fn lex(src: &str) -> Result<Lexed, Diag> {
@@ -202,8 +261,11 @@ fn lex_cols(src: &str, limit: Option<usize>) -> Result<Lexed, Diag> {
                     i += 1;
                 }
                 if closed {
+                    if o.hex {
+                        hex_digits(&o.text, o.line)?;
+                    }
                     toks.push(Token {
-                        kind: Tk::Str,
+                        kind: if o.hex { Tk::Hex } else { Tk::Str },
                         up: String::new(),
                         text: o.text,
                         line: o.line,
@@ -289,6 +351,7 @@ fn lex_cols(src: &str, limit: Option<usize>) -> Result<Lexed, Diag> {
                     text: String::new(),
                     line: ln,
                     glued: tok_end == Some(i),
+                    hex: false,
                 });
                 i += 1;
                 continue;
@@ -318,17 +381,25 @@ fn lex_cols(src: &str, limit: Option<usize>) -> Result<Lexed, Diag> {
                     continue;
                 }
                 let up = s.to_ascii_uppercase();
-                if i < area.len()
-                    && (area[i] == '"' || area[i] == '\'')
-                    && matches!(up.as_str(), "X" | "N" | "G" | "Z" | "B" | "NX")
-                {
-                    return Err(Diag::unsupported(
-                        ln,
-                        format!(
-                            "{} literals (hexadecimal, national, DBCS, null-terminated, boolean)",
-                            up
-                        ),
-                    ));
+                if i < area.len() && (area[i] == '"' || area[i] == '\'') {
+                    if up == "X" {
+                        // Hexadecimal notation for an alphanumeric literal.
+                        open = Some(OpenLit {
+                            quote: area[i],
+                            text: String::new(),
+                            line: ln,
+                            glued: tok_end == Some(start),
+                            hex: true,
+                        });
+                        i += 1;
+                        continue;
+                    }
+                    if matches!(up.as_str(), "N" | "G" | "Z" | "B" | "NX") {
+                        return Err(Diag::unsupported(
+                            ln,
+                            format!("{} literals (national, DBCS, null-terminated, boolean)", up),
+                        ));
+                    }
                 }
                 if up == "PIC" || up == "PICTURE" {
                     expect_pic = true;
@@ -543,9 +614,130 @@ mod tests {
             lex("      D    DISPLAY 'x'.").unwrap_err().code,
             crate::diag::UNSUPPORTED
         );
+        // National, DBCS, null-terminated and boolean literals, and
+        // national ones in hexadecimal notation, are not read.
+        for (lit, word) in [
+            ("N'00'", "N"),
+            ("G\"00\"", "G"),
+            ("Z'AB'", "Z"),
+            ("B\"01\"", "B"),
+            ("NX'0041'", "NX"),
+            ("n'00'", "N"),
+        ] {
+            let d = lex(&format!(
+                "           DISPLAY 'x'.\n           MOVE {} TO A.",
+                lit
+            ))
+            .unwrap_err();
+            assert_eq!(d.code, crate::diag::UNSUPPORTED, "{}", lit);
+            assert_eq!(d.line, 2, "{}", lit);
+            assert!(
+                d.msg.contains(&format!(": {} literals (national", word)),
+                "{}",
+                d.msg
+            );
+        }
+    }
+
+    #[test]
+    fn hexadecimal_literals() {
+        // Either quotation mark, either case of the X and of the digits;
+        // the text of the token is the digits as written.
+        let k = kinds("           MOVE X\"C1c2\" TO A. MOVE x'0d0A' TO B.");
+        assert_eq!(k[1], (Tk::Hex, "C1c2".to_string()));
+        assert_eq!(k[6], (Tk::Hex, "0d0A".to_string()));
+        // A word that ends in X is a word, and X alone is a name.
+        let k = kinds("           MOVE X TO MAX \"41\" X.");
+        assert_eq!(k[1], (Tk::Word, "X".to_string()));
+        assert_eq!(k[3], (Tk::Word, "MAX".to_string()));
+        assert_eq!(k[4], (Tk::Str, "41".to_string()));
+        assert_eq!(k[5], (Tk::Word, "X".to_string()));
+        // It touches the token before it, or does not, as any literal.
+        let l = lex("           DISPLAY (X\"41\") X\"42\"").unwrap();
+        let got: Vec<(Tk, bool)> = l.toks.iter().map(|t| (t.kind, t.glued)).collect();
         assert_eq!(
-            lex("           MOVE X'00' TO A.").unwrap_err().code,
-            crate::diag::UNSUPPORTED
+            got[1..5],
+            [
+                (Tk::LParen, false),
+                (Tk::Hex, true),
+                (Tk::RParen, true),
+                (Tk::Hex, false)
+            ]
         );
+        // The most a literal may have: 320 digits.
+        let most = format!(
+            "           MOVE X\"{}\"\n               TO A.",
+            "4A".repeat(26)
+        );
+        assert_eq!(lex(&most).unwrap().toks[1].text.len(), 52);
+    }
+
+    #[test]
+    fn hexadecimal_literals_continue_across_lines() {
+        // "The continuation rules are the same as those for any
+        // alphanumeric literal": the line runs to column 72, and the
+        // next begins with the quotation mark.
+        let digits = format!("{}{}", "41".repeat(25), "42".repeat(135));
+        let mut src = format!("           DISPLAY X\"{}\n", &digits[..51]);
+        let mut rest = &digits[51..];
+        while rest.len() > 60 {
+            src.push_str(&format!("      -    \"{}\n", &rest[..60]));
+            rest = &rest[60..];
+        }
+        src.push_str(&format!("      -    \"{}\".\n", rest));
+        assert!(src.lines().all(|l| l.len() <= 72));
+        let l = lex(&src).unwrap();
+        assert_eq!(l.toks[1].kind, Tk::Hex);
+        assert_eq!(l.toks[1].line, 1);
+        assert_eq!(l.toks[1].text, digits);
+        assert_eq!(l.toks[1].text.len(), HEX_DIGITS);
+        // A line that stops short of column 72 is filled out with
+        // spaces, which are no digits.
+        let short = "           DISPLAY X\"4142\n      -    \"4344\".\n";
+        let d = lex(short).unwrap_err();
+        assert_eq!((d.code, d.line), (crate::diag::SYNTAX, 1));
+        assert!(d.msg.contains("' ' in X\"4142"), "{}", d.msg);
+        // The X and its quotation mark are not parted.
+        let parted = "           DISPLAY X\n      -    \"4142\".\n";
+        assert!(lex(parted).is_err());
+    }
+
+    #[test]
+    fn hexadecimal_literals_refused() {
+        let cases: [(&str, &str); 8] = [
+            ("X\"414\"", "has 3 hexadecimal digits"),
+            ("X'4'", "has 1 hexadecimal digits"),
+            ("X\"41G2\"", "'G' in X\"41G2\" is not a hexadecimal digit"),
+            ("X\"41 42\"", "' ' in X\"41 42\" is not a hexadecimal digit"),
+            ("X'41''42'", "''' in X\"41'42\" is not a hexadecimal digit"),
+            ("X\"0x41\"", "'x' in X\"0x41\" is not a hexadecimal digit"),
+            ("X\"\"", "has no digits"),
+            ("x''", "has no digits"),
+        ];
+        for (lit, what) in cases {
+            let d = lex(&format!(
+                "           DISPLAY 'x'.\n           DISPLAY {}.",
+                lit
+            ))
+            .unwrap_err();
+            assert_eq!(d.code, crate::diag::SYNTAX, "{}", lit);
+            assert_eq!(d.line, 2, "{}", lit);
+            assert!(d.msg.contains(what), "{}: {}", lit, d.msg);
+        }
+        // 322 digits: one character more than a literal may have. The
+        // line is that of the X.
+        let long = format!(
+            "           DISPLAY 'x'.\n           DISPLAY X\"{}\".\n",
+            "41".repeat(161)
+        );
+        let d = lex_wide(&long).unwrap_err();
+        assert_eq!((d.code, d.line), (crate::diag::SYNTAX, 2));
+        assert!(
+            d.msg.contains("has 322 hexadecimal digits") && d.msg.contains("320 at most"),
+            "{}",
+            d.msg
+        );
+        // Not closed.
+        assert!(lex("           DISPLAY X\"4142\n           STOP RUN.\n").is_err());
     }
 }

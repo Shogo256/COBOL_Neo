@@ -192,12 +192,30 @@ branch. Neither has been answered yet.
     and `---9` given a number too large. NEO1 reports every such MOVE.
     Where the MOVE has TRUNCATED, and NEO1 so has nothing to report, a
     note stands at the MOVE.
+20. A record of a LINE SEQUENTIAL file with a control character in it,
+    a byte from X"00" to X"1F". IBM's Programming Guide has that
+    "control characters other than newline are treated as data and are
+    part of the record", and so the interpreter writes and reads them,
+    with status 00. GnuCOBOL 3.2 does not WRITE such a record: status
+    71, and nothing goes to the file, for each of the 32 bytes. It
+    reads a line that has one, the record there all the same, with
+    status 09; but a backspace, a tab, a form feed, X"0F" and X"1B" it
+    reads with 00. This is a setting of GnuCOBOL's runtime and no
+    fault of it: `COB_LS_VALIDATE`, by which data is "validated as it
+    is read (status 09) / written (status 71)", true by default "per
+    COBOL 2022" (its runtime.cfg). Run with `COB_LS_VALIDATE=false`,
+    GnuCOBOL writes and reads all 256 bytes as the interpreter does.
+    Such bytes come of LOW-VALUES and of a packed or binary item in
+    the record (a packed 123 is X"123C"), so the difference is older
+    than what found it: literals in hexadecimal notation, read since
+    2026-12-06, with which every byte was written to a file that day.
+    Translated as written, with no note.
 
-The last eleven are translated as they are written, so there a
+The last twelve are translated as they are written, so there a
 translation under GnuCOBOL does what GnuCOBOL does, and the generated
 tests keep away from the ninth to the eleventh and from the thirteenth
 on. For the fourteenth to the eighteenth a note, `NEO-GNUCOBOL`, stands
-at each item of such a PICTURE. Of the eleven, the tenth and the
+at each item of such a PICTURE. Of the twelve, the tenth and the
 sixteenth have been reported from here (#1314 and #1315), and the
 fifteenth GnuCOBOL has from another (their #1278).
 

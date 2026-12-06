@@ -1742,7 +1742,7 @@ fn every_check_switches_with_the_level() {
 
 #[test]
 fn unsupported_constructs_are_errors_with_their_line() {
-    let data: [(&str, &str); 12] = [
+    let data: [(&str, &str); 16] = [
         ("01  A PIC 9(4) COMP-5.", "COMP-5"),
         ("01  A COMP-1.", "COMP-1"),
         ("01  A PIC XXBXX.", "an alphanumeric-edited item"),
@@ -1757,7 +1757,11 @@ fn unsupported_constructs_are_errors_with_their_line() {
             "DEPENDING",
         ),
         ("01  G. 05 E PIC 9 OCCURS 5 INDEXED BY IX.", "INDEXED"),
-        ("01  A PIC X(2) VALUE X\"0D0A\".", "X literals"),
+        ("01  A PIC N(2) VALUE N\"AB\".", "N literals"),
+        ("01  A PIC X(2) VALUE NX\"00410042\".", "NX literals"),
+        ("01  A PIC X(2) VALUE G\"AB\".", "G literals"),
+        ("01  A PIC X(3) VALUE Z\"AB\".", "Z literals"),
+        ("01  A PIC X(2) VALUE B\"01\".", "B literals"),
     ];
     for (entry, what) in data {
         let s = src(&["01  N PIC 9 VALUE 1.", entry], &["STOP RUN."]);
@@ -1818,6 +1822,214 @@ fn unsupported_constructs_are_errors_with_their_line() {
             d.msg
         );
     }
+}
+
+// ---- hexadecimal literals ----
+
+#[test]
+fn a_hexadecimal_literal_is_an_alphanumeric_literal_to_the_checks() {
+    // NEO8, as for "123".
+    let s = src(
+        &["01  N PIC 9(3).", "01  A PIC X(3)."],
+        &[
+            "MOVE X\"313233\" TO N",
+            "MOVE X\"313233\" TO A",
+            "DISPLAY N A",
+            "STOP RUN.",
+        ],
+    );
+    let d = s.finds("NEO8", "MOVE X\"313233\" TO N");
+    assert!(
+        d.msg
+            .contains("the alphanumeric literal X\"313233\" is moved to the numeric item N"),
+        "{:?}",
+        d
+    );
+    assert_eq!(s.findings("NEO8").len(), 1, "{}", s.text());
+    s.clean("NEO5");
+    // X"3030" is "00" and X"3130" is "10": a FILE STATUS tested with
+    // them has been looked at, and the record is there where they say
+    // so. The usual loop, with no finding.
+    let usual = |ok: &'static str, eof: &'static str, open: &'static str| Src {
+        neo: false,
+        files: vec![
+            "SELECT F ASSIGN TO \"f.dat\"",
+            "    ORGANIZATION IS LINE SEQUENTIAL",
+            "    FILE STATUS IS FS.",
+        ],
+        fd: vec!["FD  F.", "01  REC PIC X(10)."],
+        data: vec!["01  FS PIC XX.", ok, eof, "01  W PIC X(10)."],
+        body: vec![
+            "@P0",
+            "OPEN INPUT F",
+            open,
+            "PERFORM READ-ONE",
+            "PERFORM UNTIL FS-EOF",
+            "    MOVE REC TO W",
+            "    PERFORM READ-ONE",
+            "END-PERFORM",
+            "CLOSE F",
+            "IF FS NOT = X\"3030\" DISPLAY \"CLOSE \" FS END-IF",
+            "STOP RUN.",
+            "@READ-ONE",
+            "READ F",
+            "IF NOT FS-OK AND NOT FS-EOF",
+            "    STOP RUN",
+            "END-IF.",
+        ],
+    };
+    usual(
+        "    88  FS-OK VALUE X\"3030\".",
+        "    88  FS-EOF VALUE X\"3130\".",
+        "IF FS NOT = X\"3030\" STOP RUN END-IF",
+    )
+    .spotless();
+    // Written in hexadecimal on one side and in characters on the other.
+    usual(
+        "    88  FS-OK VALUE \"00\".",
+        "    88  FS-EOF VALUE X\"3130\".",
+        "IF FS NOT = \"00\" STOP RUN END-IF",
+    )
+    .spotless();
+    // X"F0F0" is "00" in EBCDIC and not here: the bytes are what is
+    // written, so this tests for another status, and the record is not
+    // known to be there.
+    let ebcdic = usual(
+        "    88  FS-OK VALUE X\"F0F0\".",
+        "    88  FS-EOF VALUE X\"3130\".",
+        "IF FS NOT = X\"3030\" STOP RUN END-IF",
+    );
+    ebcdic.finds("NEO5", "MOVE REC TO W");
+}
+
+#[test]
+fn hexadecimal_literals_that_are_not_read_are_refused_with_their_line() {
+    // Not a literal of the Language Reference: "An even number of
+    // hexadecimal digits must be specified", of "'0' to '9', 'a' to
+    // 'f', and 'A' to 'F'", and 320 of them at most.
+    let syntax: [(&str, &str); 8] = [
+        ("MOVE X\"414\" TO B", "has 3 hexadecimal digits"),
+        (
+            "MOVE X\"4G\" TO B",
+            "'G' in X\"4G\" is not a hexadecimal digit",
+        ),
+        (
+            "MOVE X\"41 42\" TO B",
+            "' ' in X\"41 42\" is not a hexadecimal digit",
+        ),
+        ("MOVE X\"\" TO B", "has no digits"),
+        ("MOVE ALL X'' TO B", "has no digits"),
+        // Characters, not a number.
+        (
+            "COMPUTE A = X\"31\" + 1",
+            "an operand of arithmetic must be numeric",
+        ),
+        (
+            "PERFORM X\"02\" TIMES CONTINUE END-PERFORM",
+            "TIMES must be numeric",
+        ),
+        (
+            "STRING B DELIMITED BY ALL X\"20\" INTO B",
+            "cannot be a figurative constant that begins with ALL",
+        ),
+    ];
+    for (stmt, what) in syntax {
+        let s = src(
+            &["01  A PIC 9 VALUE 1.", "01  B PIC X(4) VALUE \"ABCD\"."],
+            &[stmt, "DISPLAY \"NEXT\"", "STOP RUN."],
+        );
+        let d = check_source(&s.text(), Level::Warn)
+            .err()
+            .unwrap_or_else(|| panic!("{} was let through", stmt));
+        assert_eq!(d.code, "NEO-SYNTAX", "{}: {:?}", stmt, d);
+        assert_eq!(d.sev, Sev::Error);
+        assert_eq!(d.line, s.line_of(stmt), "{}", stmt);
+        assert!(
+            d.msg.contains(what),
+            "{} should say {}: {}",
+            stmt,
+            what,
+            d.msg
+        );
+    }
+    // More than 320 digits, continued over six lines: the line is the
+    // one the literal begins on. With 320 it is read.
+    let head = src(&["01  B PIC X(4)."], &[]).text();
+    let first = head.lines().count() as u32 + 1;
+    let continued = |pairs: usize| {
+        let digits = "41".repeat(pairs);
+        let mut text = format!("{}           DISPLAY X\"{}\n", head, &digits[..51]);
+        let mut rest = &digits[51..];
+        while rest.len() > 60 {
+            text.push_str(&format!("      -    \"{}\n", &rest[..60]));
+            rest = &rest[60..];
+        }
+        text.push_str(&format!("      -    \"{}\".\n           STOP RUN.\n", rest));
+        text
+    };
+    let d = check_source(&continued(161), Level::Warn)
+        .err()
+        .expect("322 digits");
+    assert_eq!((d.code, d.line), ("NEO-SYNTAX", first), "{:?}", d);
+    assert!(d.msg.contains("has 322 hexadecimal digits"), "{}", d.msg);
+    if let Err(d) = check_source(&continued(160), Level::Warn) {
+        panic!("320 digits were refused: {}", d);
+    }
+
+    // A VALUE that is characters, on a number.
+    let s = src(&["01  N PIC 9(2) VALUE X\"3132\"."], &["STOP RUN."]);
+    let d = check_source(&s.text(), Level::Warn).err().expect("VALUE");
+    assert_eq!((d.code, d.line), ("NEO-SYNTAX", s.line_of("VALUE X")));
+    assert!(d.msg.contains("does not fit its PICTURE"), "{}", d.msg);
+
+    // Where a literal is a name, one in hexadecimal is not read.
+    let names: [(&str, &str); 2] = [
+        (
+            "CALL X\"C1C2\"",
+            "a hexadecimal literal as the name of a program",
+        ),
+        (
+            "CANCEL X\"C1C2\"",
+            "a hexadecimal literal as the name of a program",
+        ),
+    ];
+    for (stmt, what) in names {
+        let s = src(&["01  A PIC 9 VALUE 1."], &[stmt, "STOP RUN."]);
+        let d = check_source(&s.text(), Level::Warn)
+            .err()
+            .unwrap_or_else(|| panic!("{} was let through", stmt));
+        assert_eq!(d.code, UNSUPPORTED, "{}: {:?}", stmt, d);
+        assert_eq!(d.line, s.line_of(stmt), "{}", stmt);
+        assert!(d.msg.contains(what), "{}: {}", stmt, d.msg);
+    }
+    let base = src(&["01  A PIC 9 VALUE 1."], &["STOP RUN."]).text();
+    let d = check_source(
+        &base.replace("PROGRAM-ID. T.", "PROGRAM-ID. X\"E3\"."),
+        Level::Warn,
+    )
+    .err()
+    .expect("PROGRAM-ID");
+    assert_eq!((d.code, d.line), (UNSUPPORTED, 2), "{:?}", d);
+    assert!(d
+        .msg
+        .contains("a hexadecimal literal as the name of a program"));
+    let s = Src {
+        neo: false,
+        files: vec!["SELECT F ASSIGN TO X\"C6\"."],
+        fd: vec!["FD  F.", "01  REC PIC X(10)."],
+        data: vec!["01  A PIC 9."],
+        body: vec!["STOP RUN."],
+    };
+    let d = check_source(&s.text(), Level::Warn).err().expect("ASSIGN");
+    assert_eq!(
+        (d.code, d.line),
+        (UNSUPPORTED, s.line_of("SELECT F")),
+        "{:?}",
+        d
+    );
+    assert!(d
+        .msg
+        .contains("a hexadecimal literal as the name of a file"));
 }
 
 #[test]

@@ -21,17 +21,22 @@ test in this repository: the programs are not copied here.
   that is not an item of the record of its file but of WORKING-STORAGE
   (2; the Language Reference has that the key "must be described within
   a record description entry associated with the file", so these are
-  refused, not unread), EXEC DLI and EXEC SQL (2), and one each at a
-  hexadecimal literal, RECORDING MODE V, and a copybook whose lines
+  refused, not unread), EXEC DLI and EXEC SQL (2), and one each at
+  OCCURS DEPENDING ON, RECORDING MODE V, and a copybook whose lines
   begin with tab characters, which take its text past column 72
   (GnuCOBOL refuses it as well).
   Each is the first thing that stops the program, not all that would.
   Behind RECORDING MODE V (CBACT01C) there are records of
   varying length (RECORD IS VARYING ... DEPENDING ON) and a CALL of an
-  assembler routine. Behind the hexadecimal literal (CSUTLDTC) there
-  are level-88 names on a group, with such literals for values, OCCURS
-  DEPENDING ON and LENGTH OF, in a program that is there to call
-  CEEDAYS, a service of IBM Language Environment.
+  assembler routine. CSUTLDTC stopped at a literal in hexadecimal
+  notation until those were read (2026-12-06, after 1.1.1); it stops
+  at OCCURS DEPENDING ON now, and behind that there are level-88 names
+  on a group, with such literals for values, and LENGTH OF, in a
+  program that is there to call CEEDAYS, a service of IBM Language
+  Environment. Its literals are the tokens CEEDAYS hands back, eight
+  bytes each (`X'000309CB59C3C5C5'`): bytes, of which the last three
+  are the characters CEE in EBCDIC (by the tables of iconv for IBM-037
+  and IBM-1047).
 
 Four of the nine were added by reading one to three things each:
 FUNCTION CURRENT-DATE in a MOVE (CBTRN02C), reference modification with

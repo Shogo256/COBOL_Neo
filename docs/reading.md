@@ -43,6 +43,25 @@ the error comes a line or more later, and names the line that was cut.
   numeric-edited item (see below). USAGE DISPLAY, COMP-3
   (PACKED-DECIMAL) and BINARY (COMP, COMP-4), also on a group. VALUE.
   OCCURS n TIMES, nested. REDEFINES. Qualification with OF and IN.
+- **Literals in hexadecimal notation**, `X"C1C2"` and `X'C1C2'`, the
+  X and the digits in either case: an alphanumeric literal of the
+  bytes written, two digits to each. It is read wherever an
+  alphanumeric literal is: in VALUE (of a level-88 name too, and with
+  THRU), MOVE, a comparison, WHEN, a sending field and a delimiter of
+  STRING, DISPLAY, WRITE ... FROM, an argument BY CONTENT, after ALL,
+  and in COPY ... REPLACING. It is continued over a line as any
+  literal is. The Language Reference has that "an even number of
+  hexadecimal digits must be specified" and that "the maximum length
+  of a hexadecimal literal is 320 hexadecimal digits": an odd number,
+  more than 320, none at all, and a character that is no hexadecimal
+  digit are refused, with the line the literal begins on. To the
+  checks it is the characters it stands for: `X"3030"` is "00" where a
+  FILE STATUS is tested, and a MOVE of one to a numeric item is a
+  NEO8. Its bytes are what is written, on any machine; the characters
+  they are depend on the machine (see
+  [The COBOL it writes](writing.md)). Not read: such a literal as the
+  name of a program (PROGRAM-ID, CALL, CANCEL) or of a file (ASSIGN).
+  Not in a release yet: 1.1.1 refuses these literals.
 - **Binary items.** BINARY, COMP, COMPUTATIONAL, COMP-4 and
   COMPUTATIONAL-4 are one usage. An item of 1 to 4 digits is two bytes,
   of 5 to 9 four, of 10 to 18 eight, the high-order byte first, negative
@@ -262,7 +281,8 @@ Each of these is an error naming the line; nothing is skipped silently.
   options); alphanumeric-edited pictures, P, and PIC A; SIGN,
   JUSTIFIED, BLANK WHEN ZERO, SYNCHRONIZED;
   level 66; OCCURS DEPENDING ON and INDEXED BY; more than 18 digits;
-  VALUE on a group; hexadecimal and national literals.
+  VALUE on a group; national, DBCS, null-terminated and boolean
+  literals (N, NX, G, Z or B before the quotation mark).
 - Relative files; of indexed files: ACCESS MODE DYNAMIC, START,
   ALTERNATE RECORD KEY WITH DUPLICATES, a key that is not USAGE
   DISPLAY, and more than one record description; variable-length

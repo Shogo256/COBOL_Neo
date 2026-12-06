@@ -64,6 +64,38 @@
   [the differences](gnucobol-differences.md)); a note, `NEO-GNUCOBOL`, stands at each such item. And where a
   MOVE into such an item drops digits because TRUNCATED says so, a note
   stands at the MOVE (the nineteenth).
+- A literal in hexadecimal notation is written as it was written, its
+  digits as they stand, after `X"`. GnuCOBOL 3.2 takes it for the bytes
+  written, as the interpreter does. Every byte from 00 to FF, given as
+  a VALUE, is displayed the same under both, compares the same with
+  the byte before it, and is the same written to a file and read
+  back; and such literals moved, compared, strung, in an EVALUATE and
+  as the values of level-88 names do the same under both
+  ([tests/programs/hexliterals.cbl](../tests/programs/hexliterals.cbl)),
+  as do those of bytes taken at random in the generated programs
+  ([Stress tests](stress-tests.md)). So no note stands at such a
+  literal. `NEO-GNUCOBOL` marks a place
+  where GnuCOBOL does otherwise than COBOL says, and here it does what
+  COBOL says, on its machine. What is not the same is the machine. The
+  Language Reference has two digits for "one character in a
+  single-byte character set (EBCDIC or ASCII)". On z/OS that is
+  EBCDIC: `X'C3C5C5F0F1'` is the characters CEE01 there (by the tables
+  of iconv for IBM-037 and IBM-1047; not run on z/OS). On the ASCII
+  machine the tests run on, those five bytes are no characters, and
+  "CEE01" is `X"4345453031"`. A literal written in hexadecimal for
+  the characters it stands for, compared with data that is ASCII now,
+  no longer matches; one written for bytes that are no characters
+  (LOW-VALUES spelled out, a packed number, a token that a service
+  hands back) is the same bytes as before. COBOL Neo cannot tell which
+  was meant, and changes neither. This is of a kind with the collating
+  order: EBCDIC, which is not measured here (see
+  [Verification](verification.md)).
+- A record of a LINE SEQUENTIAL file is written as it stands. Where it
+  holds a byte below a space (after LOW-VALUES, in a packed or binary
+  item, from a literal in hexadecimal notation), GnuCOBOL 3.2 does not
+  write it, and gives status 71, unless it is run with
+  `COB_LS_VALIDATE=false` (the twentieth of
+  [the differences](gnucobol-differences.md)). No note says so.
 - Binary items are written as they stand. GnuCOBOL with `-std=default`
   gives a binary item of one or two digits one byte, where IBM (and
   COBOL Neo's interpreter) gives two: a translation that has such an

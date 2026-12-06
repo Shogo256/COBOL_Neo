@@ -56,14 +56,14 @@ fn fig(f: &Fig) -> Vec<String> {
         Fig::High => vec!["HIGH-VALUES".into()],
         Fig::Low => vec!["LOW-VALUES".into()],
         Fig::Quote => vec!["QUOTE".into()],
-        Fig::All(s) => vec!["ALL".into(), quote(s)],
+        Fig::All(s) => vec!["ALL".into(), s.quoted()],
     }
 }
 
 fn lit(l: &Lit) -> Vec<String> {
     match l {
         Lit::Num(n) => vec![n.text.clone()],
-        Lit::Str(s) => vec![quote(s)],
+        Lit::Str(s) => vec![s.quoted()],
         Lit::Fig(f) => fig(f),
     }
 }
@@ -108,7 +108,7 @@ fn operand(o: &Operand) -> Vec<String> {
     match o {
         Operand::Ref(r) => vec![ref_text(r)],
         Operand::Num(n) => vec![n.text.clone()],
-        Operand::Str(s) => vec![quote(s)],
+        Operand::Str(s) => vec![s.quoted()],
         Operand::Fig(f) => fig(f),
     }
 }

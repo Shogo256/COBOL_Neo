@@ -233,6 +233,7 @@ impl P {
         match self.tok().kind {
             Tk::Eof => "the end of the source".to_string(),
             Tk::Str => format!("\"{}\"", self.tok().text),
+            Tk::Hex => format!("X\"{}\"", self.tok().text),
             _ => format!("'{}'", self.tok().text),
         }
     }
@@ -296,6 +297,7 @@ impl P {
         self.prog.line = self.line();
         self.prog.name = match self.tok().kind {
             Tk::Word | Tk::Str => self.tok().text.clone(),
+            Tk::Hex => return self.unsupported("a hexadecimal literal as the name of a program"),
             _ => return self.syntax(format!("a program name expected, found {}", self.shown())),
         };
         self.i += 1;
@@ -486,6 +488,7 @@ impl P {
         self.eat("TO");
         let assign = match self.tok().kind {
             Tk::Str => Assign::Literal(self.tok().text.clone()),
+            Tk::Hex => return self.unsupported("a hexadecimal literal as the name of a file"),
             Tk::Word => Assign::Name(self.tok().text.clone()),
             _ => {
                 return self.syntax(format!(
@@ -787,7 +790,11 @@ impl P {
                 if t.text.is_empty() {
                     return Err(Diag::syntax(t.line, "an empty literal"));
                 }
-                Ok(Lit::Str(t.text))
+                Ok(Lit::Str(t.text.into()))
+            }
+            Tk::Hex => {
+                self.i += 1;
+                Ok(Lit::Str(Text::hex(&t.text)))
             }
             Tk::Word => match self.figurative()? {
                 Some(f) => Ok(Lit::Fig(f)),
@@ -806,7 +813,7 @@ impl P {
             "LOW-VALUE" | "LOW-VALUES" => Fig::Low,
             "QUOTE" | "QUOTES" => Fig::Quote,
             "ALL" => {
-                if self.at(1).kind != Tk::Str || self.at(1).text.is_empty() {
+                if !matches!(self.at(1).kind, Tk::Str | Tk::Hex) || self.at(1).text.is_empty() {
                     self.i += 1;
                     return match self.figurative()? {
                         Some(f) => Ok(Some(f)),
@@ -814,7 +821,11 @@ impl P {
                     };
                 }
                 self.i += 1;
-                Fig::All(self.tok().text.clone())
+                if self.tok().kind == Tk::Hex {
+                    Fig::All(Text::hex(&self.tok().text))
+                } else {
+                    Fig::All(self.tok().text.clone().into())
+                }
             }
             "NULL" | "NULLS" => return self.unsupported("NULL"),
             _ => return Ok(None),
@@ -2194,7 +2205,7 @@ impl P {
 
     fn operand(&mut self) -> R<Operand> {
         match self.tok().kind {
-            Tk::Num | Tk::Str | Tk::Op => match self.literal()? {
+            Tk::Num | Tk::Str | Tk::Hex | Tk::Op => match self.literal()? {
                 Lit::Num(n) => Ok(Operand::Num(n)),
                 Lit::Str(s) => Ok(Operand::Str(s)),
                 Lit::Fig(f) => Ok(Operand::Fig(f)),
@@ -2211,7 +2222,7 @@ impl P {
 
     fn operand_starts(&self) -> bool {
         match self.tok().kind {
-            Tk::Num | Tk::Str => true,
+            Tk::Num | Tk::Str | Tk::Hex => true,
             Tk::Op => (self.is_op("-") || self.is_op("+")) && self.at(1).kind == Tk::Num,
             Tk::Word => {
                 self.names.contains_key(&self.tok().up)
@@ -3126,6 +3137,9 @@ impl P {
     /// item that holds the name.
     fn call_target(&mut self, verb: &str) -> R<CallTarget> {
         let line = self.line();
+        if self.tok().kind == Tk::Hex {
+            return self.unsupported("a hexadecimal literal as the name of a program");
+        }
         if self.tok().kind == Tk::Str {
             let name = self.tok().text.trim().to_string();
             self.i += 1;
@@ -3590,7 +3604,7 @@ impl P {
                             return self
                                 .unsupported(format!("{} as an argument of CALL", self.tok().up));
                         }
-                        let literal = matches!(self.tok().kind, Tk::Num | Tk::Str)
+                        let literal = matches!(self.tok().kind, Tk::Num | Tk::Str | Tk::Hex)
                             || (self.tok().kind == Tk::Op && self.at(1).kind == Tk::Num);
                         let named = self.tok().kind == Tk::Word
                             && (self.names.contains_key(&self.tok().up)
@@ -3817,7 +3831,7 @@ impl P {
             }
             "CANCEL" => {
                 let mut list = vec![self.call_target("CANCEL")?];
-                while self.tok().kind == Tk::Str
+                while matches!(self.tok().kind, Tk::Str | Tk::Hex)
                     || (self.tok().kind == Tk::Word && self.names.contains_key(&self.tok().up))
                 {
                     list.push(self.call_target("CANCEL")?);
