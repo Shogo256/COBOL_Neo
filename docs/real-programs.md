@@ -10,39 +10,34 @@ test in this repository: the programs are not copied here.
 
 - 25 use EXEC CICS, and stop at the first COPY of a copybook that CICS
   supplies and CardDemo does not (DFHAID, DFHBMSCA) or at the EXEC.
-- Of the 19 batch programs, **9 are read, checked and translated**, and
-  GnuCOBOL accepts the translation (`cobc -fsyntax-only`, no message):
-  CBACT02C, CBACT03C, CBACT04C, CBCUS01C, CBSTM03B, CBTRN01C, CBTRN02C,
-  CBTRN03C and COBSWAIT, 3,331 lines. They were not run: their files
-  are VSAM data sets, which neither GnuCOBOL nor the reference
-  interpreter reads.
-- The other 10 stop at: USAGE COMP-5 (3; they are IMS programs, and
+- Of the 19 batch programs, **10 are read, checked and translated**,
+  and GnuCOBOL accepts the translation (`cobc -fsyntax-only`, no
+  message): CBACT02C, CBACT03C, CBACT04C, CBCUS01C, CBSTM03B, CBTRN01C,
+  CBTRN02C, CBTRN03C, COBSWAIT and CSUTLDTC, 3,488 lines. They were not
+  run: the files of the first eight are VSAM data sets, which neither
+  GnuCOBOL nor the reference interpreter reads, and the last two call
+  routines of the mainframe (MVSWAIT, CEEDAYS). (The tenth, CSUTLDTC, is read since 2026-12-06, and
+  by no release yet: 1.1.1 reads nine.)
+- The other 9 stop at: USAGE COMP-5 (3; they are IMS programs, and
   the ENTRY statement and the calls of DL/I come next), a RECORD KEY
   that is not an item of the record of its file but of WORKING-STORAGE
   (2; the Language Reference has that the key "must be described within
   a record description entry associated with the file", so these are
   refused, not unread), EXEC DLI and EXEC SQL (2), and one each at
-  OCCURS DEPENDING ON, RECORDING MODE V, and a copybook whose lines
-  begin with tab characters, which take its text past column 72
-  (GnuCOBOL refuses it as well).
+  RECORDING MODE V and a copybook whose lines begin with tab
+  characters, which take its text past column 72 (GnuCOBOL refuses it
+  as well).
   Each is the first thing that stops the program, not all that would.
   Behind RECORDING MODE V (CBACT01C) there are records of
   varying length (RECORD IS VARYING ... DEPENDING ON) and a CALL of an
-  assembler routine. CSUTLDTC stopped at a literal in hexadecimal
-  notation until those were read (2026-12-06, after 1.1.1); it stops
-  at OCCURS DEPENDING ON now, and behind that there are level-88 names
-  on a group, with such literals for values, and LENGTH OF, in a
-  program that is there to call CEEDAYS, a service of IBM Language
-  Environment. Its literals are the tokens CEEDAYS hands back, eight
-  bytes each (`X'000309CB59C3C5C5'`): bytes, of which the last three
-  are the characters CEE in EBCDIC (by the tables of iconv for IBM-037
-  and IBM-1047).
+  assembler routine.
 
-Four of the nine were added by reading one to three things each:
+Five of the ten were added by reading one to three things each:
 FUNCTION CURRENT-DATE in a MOVE (CBTRN02C), reference modification with
 an item for the length (CBSTM03B), ALTERNATE RECORD KEY with STRING
-(CBACT04C), and numeric-edited items with NEXT SENTENCE and FUNCTION
-MOD (CBTRN03C). An earlier count here gave "a RECORD KEY that is
+(CBACT04C), numeric-edited items with NEXT SENTENCE and FUNCTION MOD
+(CBTRN03C), and literals in hexadecimal notation with OCCURS DEPENDING
+ON and LENGTH OF in a MOVE (CSUTLDTC). An earlier count here gave "a RECORD KEY that is
 binary" and
 "a data description COBOL Neo does not read" for what are the key
 outside the record and the tab characters; that came of reading the
@@ -99,6 +94,22 @@ that fills them is known to have found one (NEO5, 10); one of those is
 the record it writes, which has a FILLER that nothing set and a
 description of 100 characters into which a STRING moves 24. Its two
 STRING statements fit their receivers, and NEO1 says nothing of them.
+
+CSUTLDTC (3, and one note) is there to call CEEDAYS, a service of IBM
+Language Environment, with a date and its format as strings that carry
+their length: a binary length and a table of characters DEPENDING ON
+it. The checks report its PERFORM ... THRU (NEO2) and two binary
+numbers that can be negative moved to items with no sign (NEO1). Where
+it sets the lengths by MOVE LENGTH OF, the checks know them and add
+nothing; after the CALL, which may have changed a length, a check is
+written before the record is moved. Its level-88 names are on a group,
+and their values are the tokens CEEDAYS hands back, eight bytes each
+in hexadecimal (`X'000309CB59C3C5C5'`), of which the last three are
+the characters CEE in EBCDIC (by the tables of iconv for IBM-037 and
+IBM-1047). One thing is read off the program, and is no finding of
+the checks: `MOVE WS-DATE-TO-TEST TO WS-DATE` moves the record, which
+begins with the two bytes of its length, into ten characters, so the
+message shows those two bytes and eight characters of the date.
 
 Before these programs were looked at, none was read: what they needed
 beyond COPY, sections, binary items and CALL was found by counting what

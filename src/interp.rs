@@ -689,6 +689,25 @@ impl<'a> I<'a> {
                 },
             ));
         };
+        if let (Some(odo), Some(Sub::Var(object, before))) = (&part.odo, &part.len) {
+            // A group that holds a table of OCCURS DEPENDING ON: what
+            // stands before the table, and as many occurrences as the
+            // object says now.
+            let n = self.position(&Sub::Var(object.clone(), 0), r.line)?;
+            if n < odo.min as i64 || n > odo.max as i64 {
+                return Err(format!(
+                    "line {}: {} is {}, outside {} to {}, the occurrences of {}: COBOL does not define the length of {}",
+                    r.line,
+                    object.text,
+                    n,
+                    odo.min,
+                    odo.max,
+                    self.p.items[odo.table].name,
+                    r.text
+                ));
+            }
+            return Ok((off, *before as usize + odo.each * n as usize));
+        }
         let size = self.p.items[part.base].size as i64;
         // The view starts where the start does, if that is written out.
         let from = match &part.start {
@@ -1025,11 +1044,19 @@ impl<'a> I<'a> {
                 let n = a.len().max(b.len());
                 (pad(&a, n), pad(&b, n))
             }
+            // "The length of the figurative constant character-string
+            // is equal to 1 or the number of character positions in the
+            // associated data item, whichever is greater": against a
+            // group of no length it is one character, and the group is
+            // "extended to the right with enough spaces".
             (Val::Bytes(a), Val::Fill(f)) => {
-                let n = a.len();
-                (a, fill(&f, n))
+                let n = a.len().max(1);
+                (pad(&a, n), fill(&f, n))
             }
-            (Val::Fill(f), Val::Bytes(b)) => (fill(&f, b.len()), b),
+            (Val::Fill(f), Val::Bytes(b)) => {
+                let n = b.len().max(1);
+                (fill(&f, n), pad(&b, n))
+            }
             _ => return Err(format!("line {}: two figurative constants compared", line)),
         };
         Ok(a.cmp(&b))

@@ -1753,8 +1753,8 @@ fn unsupported_constructs_are_errors_with_their_line() {
         ("01  A PIC A(3).", "PICTURE A(3)"),
         ("66  B RENAMES A.", "level 66"),
         (
-            "01  G. 05 E PIC 9 OCCURS 1 TO 5 DEPENDING ON N.",
-            "DEPENDING",
+            "01  G. 05 E PIC 9 OCCURS 1 TO UNBOUNDED DEPENDING ON N.",
+            "UNBOUNDED",
         ),
         ("01  G. 05 E PIC 9 OCCURS 5 INDEXED BY IX.", "INDEXED"),
         ("01  A PIC N(2) VALUE N\"AB\".", "N literals"),

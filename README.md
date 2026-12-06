@@ -14,11 +14,12 @@ the places where COBOL lets a mistake through without a word, and writes
 plain COBOL: the same names, laid out to be read, with nothing of COBOL
 Neo's needed to run it.
 
-This is version 1.1.1, with one thing read since that is in no release
-yet: literals in hexadecimal notation, the first step of 1.2. It covers
-a part of COBOL, and that part is still
-narrower than most COBOL in use: of the 19 batch programs of one public
-application, it reads nine ([Real programs](docs/real-programs.md)).
+This is version 1.1.1, with what has been read since and is in no
+release yet, the first steps of 1.2: literals in hexadecimal notation,
+OCCURS DEPENDING ON, and LENGTH OF in a MOVE. It covers a part of
+COBOL, and that part is still narrower than most COBOL in use: of the
+19 batch programs of one public application, it reads ten
+([Real programs](docs/real-programs.md); 1.1.1 reads nine).
 Anything outside it is refused with its line, never passed through
 unread.
 It has been verified with GnuCOBOL 3.2 only. **It has not been run against
@@ -175,6 +176,9 @@ file:
   TIMES, REDEFINES, VALUE.
 - Alphanumeric literals in hexadecimal notation (`X"C1C2"`), wherever
   an alphanumeric literal may stand.
+- OCCURS DEPENDING ON, for a table that is the last item of its
+  record, with the groups above it as long as its object makes them;
+  LENGTH OF, in a MOVE to a numeric item.
 - Sequential, line sequential and indexed files, the last with
   alternate keys that have no duplicates.
 - MOVE, COMPUTE, ADD, SUBTRACT, MULTIPLY, DIVIDE, IF, EVALUATE, PERFORM,
@@ -185,8 +189,8 @@ file:
   `DISCRIMINATED BY` and `TRUNCATED`.
 
 Not read, among others: UNSTRING, INSPECT, SEARCH, SORT, the other
-intrinsic functions, variable-length records, OCCURS DEPENDING ON, EXEC
-SQL and EXEC CICS.
+intrinsic functions, variable-length records, items that follow a table
+of OCCURS DEPENDING ON, EXEC SQL and EXEC CICS.
 
 [docs/reading.md](docs/reading.md) has every statement with what of it is
 read, and the list of what is not. Three things have a document of their
@@ -223,7 +227,7 @@ cryptography. See [docs/cbom.md](docs/cbom.md).
 ## Verification
 
 Measured on 2026-12-06 on Linux x86-64 with GnuCOBOL 3.2.0: `cargo test`
-runs 297 tests, and all pass. Without GnuCOBOL on the path (and
+runs 308 tests, and all pass. Without GnuCOBOL on the path (and
 cyclonedx-cli, for one test) the tests that need them fail; they do not
 skip. Both are in `shell.nix`.
 
@@ -239,11 +243,11 @@ skip. Both are in `shell.nix`.
   time been reported by the check for it. That shows the checks did
   not miss what these runs did; it does not show they miss nothing.
   ([docs/stress-tests.md](docs/stress-tests.md))
-- **Real programs.** Of the 19 batch programs of AWS CardDemo, nine are
-  read, checked and translated, 3,331 lines, and GnuCOBOL accepts the
+- **Real programs.** Of the 19 batch programs of AWS CardDemo, ten are
+  read, checked and translated, 3,488 lines, and GnuCOBOL accepts the
   translations. They were not run.
   ([docs/real-programs.md](docs/real-programs.md))
-- **GnuCOBOL 3.2 and the reference interpreter differ** in twenty
+- **GnuCOBOL 3.2 and the reference interpreter differ** in twenty-one
   places that are known. Each is listed, with what COBOL Neo does about
   it; five have been reported to GnuCOBOL (see below).
   ([docs/gnucobol-differences.md](docs/gnucobol-differences.md))
@@ -284,15 +288,15 @@ and is put right in GnuCOBOL's development branch, though not in 3.2.
 | [docs/verification.md](docs/verification.md) | the tests, suite by suite; three systems written in COBOL Neo; what has not been measured |
 | [docs/stress-tests.md](docs/stress-tests.md) | the stress tests, what they found and what they did not |
 | [docs/real-programs.md](docs/real-programs.md) | the programs of AWS CardDemo, and what the checks report on them |
-| [docs/gnucobol-differences.md](docs/gnucobol-differences.md) | the twenty places where GnuCOBOL 3.2 and the reference interpreter differ |
+| [docs/gnucobol-differences.md](docs/gnucobol-differences.md) | the twenty-one places where GnuCOBOL 3.2 and the reference interpreter differ |
 | [docs/plans.md](docs/plans.md) | what is planned, and what is to be proved with a solver |
 
 ## Plans
 
-For 1.2: first what real programs show is still missing (the other
-intrinsic functions, variable-length records, OCCURS DEPENDING ON;
-literals in hexadecimal notation are read already), then procedures
-with typed arguments, typed
+For 1.2: first what real programs show is still missing
+(variable-length records, the other intrinsic functions; literals in
+hexadecimal notation, OCCURS DEPENDING ON and LENGTH OF are read
+already), then procedures with typed arguments, typed
 imports in place of COPY, free-format source, a date type, a CRYPTO
 statement and a unit-test facility. Later: a string type, typing of
 EXEC SQL and EXEC CICS, and verification of the output for IBM

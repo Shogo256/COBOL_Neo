@@ -1155,3 +1155,53 @@ fn a_control_character_in_a_line_of_text_is_refused_by_gnucobol() {
     assert_eq!(String::from_utf8_lossy(&again.stdout), "AT THE END 10\n");
     assert_eq!(std::fs::read(gd.join("out.txt")).unwrap(), all);
 }
+
+/// A group of no length, which a table of OCCURS DEPENDING ON makes
+/// when its object is zero, compared with ZERO. The Language Reference
+/// gives a figurative constant that is compared with an item "1 or the
+/// number of character positions in the associated data item, whichever
+/// is greater", and has the shorter operand of a comparison "extended
+/// to the right with enough spaces": one space against one "0", which
+/// is below it. So the interpreter has it, and so has GnuCOBOL 3.2 for
+/// SPACE, QUOTE, LOW-VALUE, HIGH-VALUE and ALL of a literal. For ZERO
+/// GnuCOBOL answers that they are equal. Translated as written.
+#[test]
+fn a_group_of_no_length_is_equal_to_zero_for_gnucobol() {
+    let data = [
+        "01  N PIC 9 VALUE 0.",
+        "01  REC.",
+        "    05  TXT.",
+        "        10  C1 PIC X OCCURS 0 TO 4 TIMES DEPENDING ON N.",
+    ];
+    let mut body: Vec<String> = Vec::new();
+    for fig in [
+        "SPACES",
+        "ZERO",
+        "QUOTE",
+        "LOW-VALUES",
+        "HIGH-VALUES",
+        "ALL \"A\"",
+        "ALL \"  A\"",
+    ] {
+        let shown = fig.replace('"', "'");
+        body.push(format!("IF TXT = {} DISPLAY \"= {}\" END-IF.", fig, shown));
+        body.push(format!("IF TXT < {} DISPLAY \"< {}\" END-IF.", fig, shown));
+        body.push(format!("IF TXT > {} DISPLAY \"> {}\" END-IF.", fig, shown));
+    }
+    // With one occurrence both go by the character.
+    body.push("MOVE 1 TO N.".to_string());
+    body.push("MOVE \"0\" TO TXT.".to_string());
+    body.push("IF TXT = ZERO DISPLAY \"ONE 0 = ZERO\" END-IF.".to_string());
+    let body: Vec<&str> = body.iter().map(String::as_str).collect();
+    let (r, g) = both("differs-no-length", &data, &body);
+    assert_eq!(
+        r,
+        "= SPACES\n< ZERO\n< QUOTE\n> LOW-VALUES\n< HIGH-VALUES\n< ALL 'A'\n= ALL '  A'\nONE 0 = ZERO\n"
+    );
+    assert_eq!(
+        g,
+        "= SPACES\n= ZERO\n< QUOTE\n> LOW-VALUES\n< HIGH-VALUES\n< ALL 'A'\n= ALL '  A'\nONE 0 = ZERO\n",
+        "GnuCOBOL does this as it did in 3.2"
+    );
+    assert!(gnucobol_notes(&data, &body).is_empty());
+}

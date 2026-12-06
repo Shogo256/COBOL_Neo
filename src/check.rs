@@ -32,6 +32,10 @@ pub enum GuardKind {
     /// Its length; with a start that is an item too (the item, and what
     /// is added to it), start and length together must not pass `max`.
     Length(Option<(Ref, i64)>),
+    /// The object of OCCURS DEPENDING ON, where a group that holds the
+    /// table is referred to: it is to lie within the least occurrences
+    /// (given here) and `max`.
+    Occurrences(u32),
 }
 
 impl PartialEq for Guard {
@@ -40,6 +44,7 @@ impl PartialEq for Guard {
             GuardKind::Subscript => (0, None),
             GuardKind::Start => (1, None),
             GuardKind::Length(s) => (2, s.as_ref().map(|(r, off)| (r.item, *off))),
+            GuardKind::Occurrences(least) => (3, Some((*least as usize, 0))),
         };
         self.var.item == o.var.item
             && self.off == o.off
@@ -1847,6 +1852,9 @@ impl<'a> C<'a> {
         guardable: bool,
     ) -> Option<(usize, usize, Option<(usize, usize)>)> {
         let part = r.part.as_deref()?;
+        if let Some(odo) = &part.odo {
+            return self.odo_bounds(r, part, odo, st, sid, guardable);
+        }
         let base = &self.p.items[part.base];
         let (size, bname) = (base.size as i64, base.name.clone());
         let base_off = base.offset;
@@ -1980,6 +1988,92 @@ impl<'a> C<'a> {
             None
         };
         Some((reach.0, reach.1, always))
+    }
+
+    /// For a group that holds a table of OCCURS DEPENDING ON: the object
+    /// is read, and "must fall within the range integer-1 through
+    /// integer-2" when the group is referred to (NEO7, as for a
+    /// subscript). Gives the bytes of the group that can be reached at
+    /// most, and those it has whatever the object holds.
+    #[allow(clippy::type_complexity)]
+    fn odo_bounds(
+        &mut self,
+        r: &Ref,
+        part: &Part,
+        odo: &Odo,
+        st: &State,
+        sid: usize,
+        guardable: bool,
+    ) -> Option<(usize, usize, Option<(usize, usize)>)> {
+        let base = &self.p.items[part.base];
+        let (base_off, size) = (base.offset, base.size);
+        let Some(Sub::Var(object, before)) = &part.len else {
+            return None;
+        };
+        let before = *before as usize;
+        let table = self.p.items[odo.table].name.clone();
+        self.read(object, st, sid, guardable, Use::Source);
+        let (lo, hi) = self.range(st, object.item).unwrap_or((i64::MIN, i64::MAX));
+        let (least, most) = (odo.min as i64, odo.max as i64);
+        let sure = lo >= least && hi <= most;
+        let never = hi < least || lo > most;
+        if !sure {
+            if never {
+                self.report(
+                    7,
+                    r.line,
+                    format!(
+                        "{} is always outside {} to {}, the occurrences of {}: {} then has no length that COBOL defines",
+                        object.text, least, most, table, r.text
+                    ),
+                    format!(
+                        "give {} a value from {} to {} before this statement",
+                        object.text, least, most
+                    ),
+                );
+            }
+            if guardable {
+                let g = Guard {
+                    var: (**object).clone(),
+                    off: 0,
+                    max: odo.max,
+                    table: table.clone(),
+                    kind: GuardKind::Occurrences(odo.min),
+                };
+                let list = self.guards.entry(sid).or_default();
+                if !list.contains(&g) {
+                    list.push(g);
+                }
+                if !never {
+                    self.note(
+                        7,
+                        r.line,
+                        format!(
+                            "{} is not known to lie within {} to {}, the occurrences of {}, which give {} its length; a check is generated before this statement",
+                            object.text, least, most, table, r.text
+                        ),
+                    );
+                }
+            } else if !never {
+                self.report(
+                    7,
+                    r.line,
+                    format!(
+                        "{} is not known to lie within {} to {}, the occurrences of {}, which give {} its length, and no check can be generated here: \
+                         this part of the condition is reached only after another part, or is tested again by a loop",
+                        object.text, least, most, table, r.text
+                    ),
+                    format!("test {} before this statement", object.text),
+                );
+            }
+        }
+        // What can be reached: the group as long as the object can make
+        // it. What it has whatever the object holds: what stands before
+        // the table, and as many occurrences as there are at least.
+        let longest = before + odo.each * hi.clamp(least, most) as usize;
+        let shortest = before + odo.each * lo.clamp(least, most) as usize;
+        let always = (shortest >= 1).then_some((base_off, shortest));
+        Some((base_off, longest.min(size), always))
     }
 
     fn read(&mut self, r: &Ref, st: &State, sid: usize, guardable: bool, how: Use) {

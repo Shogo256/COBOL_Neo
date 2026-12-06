@@ -99,6 +99,7 @@ pub fn ref_text(r: &Ref) -> String {
     }
     // With neither qualifiers nor subscripts, `text` holds it already.
     if let (Some(part), false) = (&r.part, r.quals.is_empty() && r.subs.is_empty()) {
+        // (Nothing, for the length OCCURS DEPENDING ON gives a group.)
         s.push_str(&part.text());
     }
     s
@@ -544,8 +545,16 @@ impl<'a> E<'a> {
         if let Some(u) = &it.usage_text {
             t.push(u.clone());
         }
-        if let Some(n) = it.occurs {
-            t.extend(words(&format!("OCCURS {} TIMES", n)));
+        match (it.occurs, &it.depending) {
+            (Some(n), Some(d)) => {
+                t.extend(words(&format!(
+                    "OCCURS {} TO {} TIMES DEPENDING ON",
+                    d.min, n
+                )));
+                t.extend(words(&ref_text(&d.object)));
+            }
+            (Some(n), None) => t.extend(words(&format!("OCCURS {} TIMES", n))),
+            (None, _) => {}
         }
         if let Some(v) = &it.value {
             t.push("VALUE".into());

@@ -310,6 +310,8 @@ fn fuzz_library() -> cobol_neo::copy::Books {
 /// Each of the two runs has a directory of its own, so that neither finds
 /// what another left. None where the run of the source is cut off for
 /// not ending: there is nothing to hold the other against.
+const AS_IT_IS: &str = "a check of a binary item that holds more than its PICTURE";
+
 fn fuzz_read_again(
     b: &cobol_neo::Built,
     world: &cobol_neo::interp::World,
@@ -347,6 +349,26 @@ fn fuzz_read_again(
     if same {
         return Some(Ok(()));
     }
+    // A check COBOL Neo wrote reads a binary item as it is, and stops
+    // the run where it holds more than its PICTURE has digits for (a
+    // subscript, or the object of OCCURS DEPENDING ON, set through its
+    // group). Read again, the check is a statement like any other, and
+    // such a read is one the interpreter does not define: it stops
+    // there, having displayed the same up to it. See "Read again" in
+    // docs/stress-tests.md.
+    let check_stopped = first.error.is_none()
+        && first.code == 16
+        && text(&first.stdout)
+            .lines()
+            .last()
+            .is_some_and(|l| l.starts_with("COBOL-NEO:"));
+    let not_defined = second
+        .error
+        .as_ref()
+        .is_some_and(|e| e.contains("does not hold a number"));
+    if check_stopped && not_defined && first.stdout.starts_with(&second.stdout) {
+        return Some(Err(AS_IT_IS.to_string()));
+    }
     Some(Err(format!(
         "read again, the translation does something else\n---- the source displays (exit {}, {:?}) ----\n{}---- its translation, read again (exit {}, {:?}) ----\n{}---- the translation ----\n{}",
         first.code,
@@ -383,6 +405,9 @@ fn damaged_sources_get_an_answer_not_a_panic() {
     // Translations read again as sources and run, and those that then did
     // something else than the source they were written from.
     let (mut reread, mut parted) = (0u64, 0u64);
+    // Translations whose check read a binary item as it is (see
+    // `fuzz_read_again`).
+    let mut as_it_is = 0u64;
     let mut partings: Vec<String> = Vec::new();
     // The same date, time and (empty) input for both runs of a pair.
     let world = cobol_neo::interp::World {
@@ -431,6 +456,10 @@ fn damaged_sources_get_an_answer_not_a_panic() {
                 ran += finished as u64;
                 match again {
                     Some(Ok(())) => reread += 1,
+                    Some(Err(what)) if what == AS_IT_IS => {
+                        reread += 1;
+                        as_it_is += 1;
+                    }
                     Some(Err(what)) => {
                         reread += 1;
                         parted += 1;
@@ -462,7 +491,8 @@ fn damaged_sources_get_an_answer_not_a_panic() {
     std::panic::set_hook(Box::new(move |info| shown(info)));
     println!(
         "stress ({}): {} damaged sources in {:.1} s: {} translated ({} ran to an end), {} refused, {} panics; \
-         {} translations were read again and run, and {} did something else than their source",
+         {} translations were read again and run, and {} did something else than their source \
+         ({} more stopped at a check of a binary item that held more than its PICTURE, which read again is a statement the interpreter does not define)",
         s.name,
         s.mutants,
         start.elapsed().as_secs_f64(),
@@ -470,8 +500,9 @@ fn damaged_sources_get_an_answer_not_a_panic() {
         ran,
         refused,
         s.mutants - built - refused,
-        reread,
-        parted
+        reread - as_it_is,
+        parted,
+        as_it_is
     );
     assert!(
         partings.is_empty(),
@@ -741,7 +772,7 @@ impl Gen {
                 let ops: Vec<String> = (0..1 + self.r.below(3)).map(|_| self.operand()).collect();
                 self.put(depth, format!("DISPLAY \"D \" {}", ops.join(" \" \" ")));
             }
-            6 => match self.r.below(42) {
+            6 => match self.r.below(54) {
                 0 => self.put(depth, "MOVE \"AB\" TO X1".to_string()),
                 1 => self.put(depth, "MOVE X1 TO X2".to_string()),
                 2 => self.put(depth, "MOVE \"XYZ042\" TO G1".to_string()),
@@ -924,6 +955,66 @@ impl Gen {
                     self.put(depth + 1, "WHEN OTHER DISPLAY \"H OUT\"".to_string());
                     self.put(depth, "END-EVALUATE".to_string());
                 }
+                // A table of OCCURS DEPENDING ON and the groups above
+                // it, which are as long as the object VN says: at times
+                // more than the table has, so that a check stops the
+                // run, and at times not set at all.
+                42 => {
+                    let v = if self.r.chance(80) {
+                        self.r.below(7)
+                    } else {
+                        self.r.below(10)
+                    };
+                    self.put(depth, format!("MOVE {} TO VN", v));
+                }
+                43 => self.put(depth, "MOVE X2 TO VTXT".to_string()),
+                44 => {
+                    let t = *self.r.pick(&["X1", "X2", "GA"]);
+                    self.put(depth, format!("MOVE VTXT TO {}", t));
+                }
+                45 => self.put(depth, "DISPLAY \"V \" VTXT \" \" VREC".to_string()),
+                46 => {
+                    let c = *self.r.pick(&[
+                        "VTXT = \"AB\"",
+                        "VREC > \"vvA\"",
+                        "VTXT = SPACES",
+                        "VTXT NOT = X2",
+                    ]);
+                    self.put(depth, format!("IF {}", c));
+                    self.put(depth + 1, "DISPLAY \"V1\"".to_string());
+                    self.put(depth, "END-IF".to_string());
+                }
+                47 => {
+                    let a = self.sub(6);
+                    self.put(depth, format!("MOVE \"Q\" TO VC({})", a));
+                }
+                48 => {
+                    let a = self.sub(6);
+                    self.put(depth, format!("DISPLAY \"W \" VC({})", a));
+                }
+                49 => {
+                    // With six occurrences, one character more than X2
+                    // holds.
+                    self.put(
+                        depth,
+                        "STRING VTXT \"-\" DELIMITED BY SIZE INTO X2".to_string(),
+                    );
+                    if self.r.chance(30) {
+                        self.put(depth + 1, "ON OVERFLOW DISPLAY \"V OVER\"".to_string());
+                    }
+                    self.put(depth, "END-STRING".to_string());
+                }
+                50 => self.put(depth, "MOVE \"LMNOPQRS\" TO VREC".to_string()),
+                51 => self.put(depth, "ADD 1 TO VN".to_string()),
+                // LENGTH OF, a number written out.
+                52 => {
+                    let x = *self
+                        .r
+                        .pick(&["X2", "G1", "T1", "E1", "N4", "VC", "ED1", "E2"]);
+                    let n = *self.r.pick(&["N1", "N2", "N6"]);
+                    self.put(depth, format!("MOVE LENGTH OF {} TO {}", x, n));
+                }
+                53 => self.put(depth, "MOVE VREC TO X2".to_string()),
                 // INITIALIZE gives a value to what was never set.
                 11 => self.put(depth, "INITIALIZE G1".to_string()),
                 12 => self.put(depth, "INITIALIZE T1".to_string()),
@@ -1073,6 +1164,17 @@ fn program(seed: u64) -> String {
         }
     ));
     head.push("       01  X2 PIC X(6) VALUE \"ABCDEF\".".into());
+    // A table of none to six characters, its object in another record:
+    // most often set to a number the table has, at times to seven.
+    head.push(if g.r.chance(85) {
+        format!("       01  VN PIC 9 VALUE {}.", g.r.below(8))
+    } else {
+        "       01  VN PIC 9.".to_string()
+    });
+    head.push("       01  VREC.".into());
+    head.push("           05  VHEAD PIC X(2) VALUE \"vv\".".into());
+    head.push("           05  VTXT.".into());
+    head.push("               10  VC PIC X OCCURS 0 TO 6 TIMES DEPENDING ON VN.".into());
     head.push(if g.r.chance(80) {
         format!("       01  SP PIC 9(2) VALUE {}.", 1 + g.r.below(5))
     } else {
@@ -1192,6 +1294,10 @@ fn what_a_run_does_the_checks_have_reported() {
     // and how many such literals there are in all.
     let (mut sentences, mut modulos, mut edited) = (0u64, 0u64, 0u64);
     let (mut hexed, mut hex_literals) = (0u64, 0u64);
+    // Programs that refer to a group as long as an object makes it,
+    // runs that a check of the object stopped, and programs with
+    // LENGTH OF.
+    let (mut varying, mut past, mut lengths) = (0u64, 0u64, 0u64);
     let start = Instant::now();
     // COBNEO_STRESS_SEED=n runs that one program, GnuCOBOL included.
     let only: Option<u64> = std::env::var("COBNEO_STRESS_SEED")
@@ -1209,6 +1315,9 @@ fn what_a_run_does_the_checks_have_reported() {
         let literals = (src.matches("X\"").count() + src.matches("X'").count()) as u64;
         hexed += (literals > 0) as u64;
         hex_literals += literals;
+        let procedure = src.split("PROCEDURE DIVISION").nth(1).unwrap_or("");
+        varying += (procedure.contains("VTXT") || procedure.contains("VREC")) as u64;
+        lengths += src.contains("LENGTH OF") as u64;
         let fail = |what: String| -> ! {
             panic!("seed {}: {}\n---- the program ----\n{}", seed, what, src)
         };
@@ -1227,6 +1336,7 @@ fn what_a_run_does_the_checks_have_reported() {
         } else {
             ended += 1;
         }
+        past += String::from_utf8_lossy(&run.stdout).contains("the occurrences of VC") as u64;
         if let Some(d) = read_again(
             &format!("seed {}", seed),
             &built,
@@ -1273,7 +1383,9 @@ fn what_a_run_does_the_checks_have_reported() {
         "stress ({}): {} generated programs in {:.1} s: {} ran to their end, {} were stopped by a generated subscript check; \
          {} lossy stores and {} reads of unset storage were seen, all reported; {} also agreed with GnuCOBOL; \
          {} have NEXT SENTENCE, {} FUNCTION MOD, {} a number moved into an edited item, \
-         {} a literal in hexadecimal notation ({} such literals)",
+         {} a literal in hexadecimal notation ({} such literals), \
+         {} a group as long as the object of OCCURS DEPENDING ON makes it ({} runs stopped by the check of that object), \
+         {} LENGTH OF",
         s.name,
         s.programs,
         start.elapsed().as_secs_f64(),
@@ -1286,7 +1398,10 @@ fn what_a_run_does_the_checks_have_reported() {
         modulos,
         edited,
         hexed,
-        hex_literals
+        hex_literals,
+        varying,
+        past,
+        lengths
     );
     if only.is_some() {
         return;
@@ -1299,7 +1414,10 @@ fn what_a_run_does_the_checks_have_reported() {
             && sentences > 0
             && modulos > 0
             && edited > 0
-            && hexed > 0,
+            && hexed > 0
+            && varying > 0
+            && past > 0
+            && lengths > 0,
         "the generator should reach every kind of run"
     );
 }

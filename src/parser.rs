@@ -100,6 +100,9 @@ struct P {
     key_names: Vec<(usize, String, Vec<String>, Line, bool)>,
     /// DISCRIMINATED BY names, resolved the same way.
     disc_names: Vec<(ItemId, String, Line)>,
+    /// Tables of OCCURS DEPENDING ON: the table, its least occurrences,
+    /// and the object as written (its name and qualifiers).
+    odo_names: Vec<(ItemId, u32, String, Vec<String>, Line)>,
     /// The subject and operator of the last relation, for abbreviated ones.
     abbrev: Vec<Option<(Expr, RelOp)>>,
     /// How deep the statement, expression or condition being read lies.
@@ -139,6 +142,7 @@ pub fn parse_in(src: &str, library: &dyn Library) -> Result<Program, Diag> {
         status_names: Vec::new(),
         key_names: Vec::new(),
         disc_names: Vec::new(),
+        odo_names: Vec::new(),
         abbrev: Vec::new(),
         nest: 0,
         cur_section: None,
@@ -976,6 +980,7 @@ impl P {
                 usage: Usage::Display,
                 usage_text: None,
                 occurs: None,
+                depending: None,
                 redefines: None,
                 discriminator: None,
                 value: None,
@@ -1059,12 +1064,51 @@ impl P {
                         .parse()
                         .map_err(|_| Diag::syntax(cl, "OCCURS count is too large"))?;
                     self.i += 1;
-                    if self.is("TO") || self.is("DEPENDING") {
-                        return self
-                            .unsupported("OCCURS ... DEPENDING ON (only fixed-length tables)");
+                    // OCCURS least TO most TIMES DEPENDING ON object:
+                    // "If integer-1 is omitted, a value of 1 is assumed
+                    // and the keyword TO must also be omitted."
+                    let mut least = None;
+                    let mut n = n;
+                    if self.eat("TO") {
+                        if self.is("UNBOUNDED") {
+                            return self.unsupported("OCCURS ... UNBOUNDED");
+                        }
+                        if self.tok().kind != Tk::Num || self.tok().text.contains('.') {
+                            return self.syntax("OCCURS ... TO needs a whole number");
+                        }
+                        least = Some(n);
+                        n = self
+                            .tok()
+                            .text
+                            .parse()
+                            .map_err(|_| Diag::syntax(cl, "OCCURS count is too large"))?;
+                        self.i += 1;
                     }
                     self.eat("TIMES");
-                    if self.is_any(&["INDEXED", "ASCENDING", "DESCENDING", "DEPENDING"]) {
+                    if self.eat("DEPENDING") {
+                        self.eat("ON");
+                        let object = self.word("the object of OCCURS DEPENDING ON")?;
+                        let mut quals = Vec::new();
+                        while self.is_any(&["OF", "IN"]) {
+                            self.i += 1;
+                            quals.push(self.word("a qualifying name")?.text);
+                        }
+                        let least = least.unwrap_or(1);
+                        if least >= n {
+                            // "integer-2 must be greater than integer-1."
+                            return Err(Diag::syntax(
+                                cl,
+                                format!(
+                                    "OCCURS {} TO {}: the least occurrences must be fewer than the most",
+                                    least, n
+                                ),
+                            ));
+                        }
+                        self.odo_names.push((id, least, object.text, quals, cl));
+                    } else if least.is_some() {
+                        return Err(Diag::syntax(cl, "OCCURS ... TO ... needs DEPENDING ON"));
+                    }
+                    if self.is_any(&["INDEXED", "ASCENDING", "DESCENDING"]) {
                         return self.unsupported(format!("OCCURS ... {}", self.tok().up));
                     }
                     if n == 0 {
@@ -1378,6 +1422,7 @@ impl P {
             usage: Usage::Binary,
             usage_text: None,
             occurs: None,
+            depending: None,
             redefines: None,
             discriminator: None,
             value: None,
@@ -1412,6 +1457,7 @@ impl P {
                 usage: Usage::Display,
                 usage_text: None,
                 occurs: None,
+                depending: None,
                 redefines: None,
                 discriminator: None,
                 value: None,
@@ -1586,6 +1632,129 @@ impl P {
             }
             self.prog.items[id].discriminator = Some(d);
         }
+        for (id, least, name, quals, line) in std::mem::take(&mut self.odo_names) {
+            self.depending(id, least, name, quals, line)?;
+        }
+        Ok(())
+    }
+
+    /// OCCURS DEPENDING ON, once the whole division is read: the object,
+    /// and where such a table may stand. Read is a table that is the
+    /// last of its record, so that nothing has a place that varies.
+    fn depending(
+        &mut self,
+        id: ItemId,
+        least: u32,
+        name: String,
+        quals: Vec<String>,
+        line: Line,
+    ) -> R<()> {
+        let object = match self.lookup(&name, &quals, line)? {
+            Found::Item(o) => o,
+            Found::Cond(_) => {
+                return Err(Diag::syntax(
+                    line,
+                    format!(
+                        "{} is a condition name; OCCURS DEPENDING ON needs the item",
+                        name
+                    ),
+                ))
+            }
+        };
+        let t = &self.prog.items[id];
+        let table = t.name.clone();
+        let (t_off, t_end) = (t.offset, t.offset + t.total());
+        let o = &self.prog.items[object];
+        // "must describe an integer data item", "must not occupy any
+        // storage position within the range of the table", and "cannot
+        // be subscripted or indexed".
+        let integer = matches!(o.kind, Kind::Num { scale: 0, .. });
+        let inside = o.offset < t_end && t_off < o.offset + o.size;
+        if !integer
+            || inside
+            || !self.prog.dims(object).is_empty()
+            || Some(object) == self.prog.return_code
+        {
+            return Err(Diag::syntax(
+                line,
+                format!(
+                    "the object {} of OCCURS DEPENDING ON must be an integer item that is in no table and not in the table {}",
+                    name, table
+                ),
+            ));
+        }
+        if matches!(t.section, Section::File(_)) {
+            return Err(Diag::unsupported(
+                line,
+                "OCCURS DEPENDING ON in the FILE SECTION (a record of varying length)",
+            ));
+        }
+        if self
+            .prog
+            .ancestors(id)
+            .iter()
+            .any(|&a| self.prog.items[a].occurs.is_some())
+        {
+            return Err(Diag::unsupported(
+                line,
+                "OCCURS DEPENDING ON inside a table (a table whose elements vary in length)",
+            ));
+        }
+        if self.prog.in_redefinition(id) {
+            return Err(Diag::unsupported(
+                line,
+                "OCCURS DEPENDING ON in storage that is redefined or redefines",
+            ));
+        }
+        let root = self.prog.root(id);
+        let r = &self.prog.items[root];
+        if t_end != r.offset + r.size {
+            return Err(Diag::unsupported(
+                line,
+                format!(
+                    "an item after the table {} of OCCURS DEPENDING ON (an item whose place varies)",
+                    table
+                ),
+            ));
+        }
+        if r.untrusted {
+            return Err(Diag::unsupported(
+                line,
+                "OCCURS DEPENDING ON in an UNTRUSTED record",
+            ));
+        }
+        let mut under = self.prog.descendants(id);
+        under.push(id);
+        if under.iter().any(|&d| self.prog.items[d].value.is_some()) {
+            return Err(Diag::unsupported(
+                line,
+                "VALUE in a table of OCCURS DEPENDING ON",
+            ));
+        }
+        // A group above the table is as long as the object says.
+        for a in self.prog.ancestors(id) {
+            if !self.prog.items[a].conds.is_empty() {
+                return Err(Diag::unsupported(
+                    self.prog.items[a].line,
+                    format!(
+                        "a level-88 name on {}, a group whose length the table {} gives",
+                        self.prog.items[a].name, table
+                    ),
+                ));
+            }
+        }
+        self.prog.items[id].depending = Some(Depending {
+            min: least,
+            object: Ref {
+                item: object,
+                text: name,
+                quals,
+                subs: Vec::new(),
+                line,
+                refmod: None,
+                part: None,
+            },
+        });
         Ok(())
     }
 
@@ -1800,9 +1969,77 @@ impl P {
                     ),
                 ));
             }
+            if self.prog.odo_in(r.item).is_some() {
+                return Err(Diag::unsupported(
+                    r.line,
+                    format!(
+                        "reference modification of {}, a group whose length a table of OCCURS DEPENDING ON gives",
+                        r.text
+                    ),
+                ));
+            }
             self.reference_modification(&mut r)?;
         }
+        if matches!(found, Found::Item(_)) {
+            self.odo_length(&mut r);
+        }
         Ok((found, r))
+    }
+
+    /// A group that holds a table of OCCURS DEPENDING ON is as long as
+    /// the object says when a statement refers to it: "only that part of
+    /// the table area that is specified by the object at the start of
+    /// the operation is used". The reference comes to name that many
+    /// characters of the group, as a reference modification by an item
+    /// does, but nothing of it is written.
+    fn odo_length(&mut self, r: &mut Ref) {
+        if !r.subs.is_empty() || r.part.is_some() || r.refmod.is_some() {
+            return;
+        }
+        let Some(table) = self.prog.odo_in(r.item) else {
+            return;
+        };
+        let t = &self.prog.items[table];
+        let Some(dep) = &t.depending else { return };
+        let mut object = dep.object.clone();
+        object.line = r.line;
+        let before = (t.offset - self.prog.items[r.item].offset) as i64;
+        r.part = Some(Box::new(Part {
+            start: Sub::Lit(1),
+            len: Some(Sub::Var(Box::new(object), before)),
+            base: r.item,
+            odo: Some(Odo {
+                min: dep.min,
+                max: t.occurs.unwrap_or(1),
+                each: t.size,
+                table,
+            }),
+        }));
+    }
+
+    /// The same group as what a statement stores into, or passes BY
+    /// REFERENCE. "If the object is included in the same group and the
+    /// group data item is referenced as a receiving item, the maximum
+    /// length of the group item is used"; and a group that nothing
+    /// follows is passed BY REFERENCE at its maximum length.
+    fn odo_whole(&self, r: &mut Ref, passed: bool) {
+        let Some(part) = r.part.as_deref() else {
+            return;
+        };
+        if part.odo.is_none() {
+            return;
+        }
+        let g = &self.prog.items[part.base];
+        let inside = match &part.len {
+            Some(Sub::Var(o, _)) => {
+                let o = &self.prog.items[o.item];
+                o.offset >= g.offset && o.offset < g.offset + g.size
+            }
+            _ => false,
+        };
+        if passed || inside {
+            r.part = None;
+        }
     }
 
     /// At a parenthesis: a colon before it closes makes what is inside
@@ -1887,7 +2124,12 @@ impl P {
         self.i += 1;
         let base = r.item;
         let it = &self.prog.items[base];
-        let part = Part { start, len, base };
+        let part = Part {
+            start,
+            len,
+            base,
+            odo: None,
+        };
         if Some(base) == self.prog.return_code
             || (it.usage != Usage::Display && it.kind != Kind::Group)
         {
@@ -1958,6 +2200,7 @@ impl P {
                     usage: Usage::Display,
                     usage_text: None,
                     occurs: None,
+                    depending: None,
                     // It lies over the item, and has no storage of its own.
                     redefines: Some(base),
                     discriminator: None,
@@ -2004,6 +2247,13 @@ impl P {
     /// into by MOVE alone.
     fn whole(&self, r: &Ref, what: &str) -> R<()> {
         match &r.part {
+            Some(part) if part.odo.is_some() => Err(Diag::unsupported(
+                r.line,
+                format!(
+                    "{} of {}, a group whose length a table of OCCURS DEPENDING ON gives (MOVE reads and stores into such a group, and CALL passes it BY REFERENCE)",
+                    what, r.text
+                ),
+            )),
             Some(_) => Err(Diag::unsupported(
                 r.line,
                 format!(
@@ -3112,6 +3362,63 @@ impl P {
         Ok(Operand::Ref(r))
     }
 
+    /// LENGTH OF item, as what a MOVE moves to a numeric item: "the
+    /// number of bytes used by a data item", of one occurrence where the
+    /// item is in a table ("the element name need not be subscripted").
+    /// It is a number written out, like a literal.
+    fn length_of(&mut self) -> R<Operand> {
+        let line = self.line();
+        self.i += 2;
+        let t = self.word("a data name")?;
+        let mut quals = Vec::new();
+        while self.is_any(&["OF", "IN"]) {
+            self.i += 1;
+            quals.push(self.word("a qualifying name")?.text);
+        }
+        let id = match self.lookup(&t.text, &quals, t.line)? {
+            Found::Item(id) => id,
+            Found::Cond(_) => {
+                return Err(Diag::syntax(
+                    line,
+                    format!("{} is a condition name and has no length", t.text),
+                ))
+            }
+        };
+        if self.tok().kind == Tk::LParen {
+            // "cannot be applied to any operand that is
+            // reference-modified"; a subscript changes nothing of it.
+            return Err(Diag::unsupported(
+                line,
+                format!(
+                    "LENGTH OF {} with subscripts or reference modification (the name alone gives the length of one occurrence)",
+                    t.text
+                ),
+            ));
+        }
+        if Some(id) == self.prog.return_code {
+            return Err(Diag::unsupported(line, "LENGTH OF RETURN-CODE"));
+        }
+        if self.prog.odo_in(id).is_some() {
+            return Err(Diag::unsupported(
+                line,
+                format!(
+                    "LENGTH OF {}, a group whose length a table of OCCURS DEPENDING ON gives",
+                    t.text
+                ),
+            ));
+        }
+        let size = self.prog.items[id].size;
+        let mut text = format!("LENGTH OF {}", t.text);
+        for q in &quals {
+            text.push_str(" OF ");
+            text.push_str(q);
+        }
+        Ok(Operand::Num(NumLit {
+            text,
+            val: Dec::from_i64(size as i64),
+        }))
+    }
+
     fn is_return_code(&self, o: &Operand) -> bool {
         matches!(o, Operand::Ref(r) if Some(r.item) == self.prog.return_code)
     }
@@ -3222,15 +3529,28 @@ impl P {
                 if self.is_any(&["CORRESPONDING", "CORR"]) {
                     return self.unsupported("MOVE CORRESPONDING");
                 }
+                let length_of = self.is("LENGTH") && self.at(1).up == "OF";
                 let src = if self.is("FUNCTION") && self.at(1).up == "CURRENT-DATE" {
                     self.current_date()?
+                } else if length_of {
+                    self.length_of()?
                 } else {
                     self.operand()?
                 };
                 self.expect("TO")?;
                 let mut dst = Vec::new();
                 loop {
-                    let r = self.item_ref()?;
+                    let mut r = self.item_ref()?;
+                    self.odo_whole(&mut r, false);
+                    if length_of && self.prog.items[r.item].shape().is_none() {
+                        return Err(Diag::unsupported(
+                            r.line,
+                            format!(
+                                "LENGTH OF moved to {}, which is not numeric (it is a number, of nine digits in binary, and is read as what a MOVE moves to a numeric item)",
+                                r.text
+                            ),
+                        ));
+                    }
                     let tr = self.is("TRUNCATED") && !self.names.contains_key("TRUNCATED");
                     if tr {
                         self.i += 1;
@@ -3613,9 +3933,17 @@ impl P {
                             break;
                         }
                         let at = self.line();
-                        let o = self.operand()?;
-                        if let Operand::Ref(r) = &o {
-                            self.whole(r, "passing to a called program")?;
+                        let mut o = self.operand()?;
+                        if let Operand::Ref(r) = &mut o {
+                            if by == By::Reference {
+                                self.odo_whole(r, true);
+                            }
+                            let what = if by == By::Content {
+                                "passing BY CONTENT to a called program"
+                            } else {
+                                "passing to a called program"
+                            };
+                            self.whole(r, what)?;
                         }
                         if by == By::Reference && !matches!(o, Operand::Ref(_)) {
                             return Err(Diag::syntax(

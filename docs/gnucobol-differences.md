@@ -210,12 +210,26 @@ branch. Neither has been answered yet.
     than what found it: literals in hexadecimal notation, read since
     2026-12-06, with which every byte was written to a file that day.
     Translated as written, with no note.
+21. A group of no length, compared with ZERO. A table of OCCURS
+    DEPENDING ON whose object is zero leaves the group above it with
+    no character. The Language Reference gives a figurative constant
+    that is compared with an item the length "1 or the number of
+    character positions in the associated data item, whichever is
+    greater", and has the shorter operand of a comparison "extended to
+    the right with enough spaces": one space against one "0", which
+    is below it. So the interpreter has it, and so has GnuCOBOL for
+    SPACE (equal), QUOTE, LOW-VALUE, HIGH-VALUE and ALL of a literal.
+    Compared with ZERO, GnuCOBOL has the group equal. Found on
+    2026-12-06, the day such tables were first read, by comparing a
+    group of no length with each figurative constant under both; the
+    interpreter had all of them equal until then, and was put right by
+    the Reference. Translated as written, with no note.
 
-The last twelve are translated as they are written, so there a
+The last thirteen are translated as they are written, so there a
 translation under GnuCOBOL does what GnuCOBOL does, and the generated
 tests keep away from the ninth to the eleventh and from the thirteenth
 on. For the fourteenth to the eighteenth a note, `NEO-GNUCOBOL`, stands
-at each item of such a PICTURE. Of the twelve, the tenth and the
+at each item of such a PICTURE. Of the thirteen, the tenth and the
 sixteenth have been reported from here (#1314 and #1315), and the
 fifteenth GnuCOBOL has from another (their #1278).
 

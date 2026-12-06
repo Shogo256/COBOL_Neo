@@ -38,11 +38,14 @@ the error comes a line or more later, and names the line that was cut.
   under it. A copybook that copies itself is refused. See
   [Copybooks](copybooks.md) for where they are looked for and how
   their lines are named.
-- **Data.** Levels 01 to 49 and 77, and 88 (condition names, with THRU).
+- **Data.** Levels 01 to 49 and 77, and 88 (condition names, with THRU,
+  on an elementary item or on a group, whose values are then
+  alphanumeric literals or figurative constants).
   PIC 9, S, V and X, up to 18 digits, and the PICTURE of a
   numeric-edited item (see below). USAGE DISPLAY, COMP-3
   (PACKED-DECIMAL) and BINARY (COMP, COMP-4), also on a group. VALUE.
-  OCCURS n TIMES, nested. REDEFINES. Qualification with OF and IN.
+  OCCURS n TIMES, nested, and OCCURS DEPENDING ON (see below).
+  REDEFINES. Qualification with OF and IN.
 - **Literals in hexadecimal notation**, `X"C1C2"` and `X'C1C2'`, the
   X and the digits in either case: an alphanumeric literal of the
   bytes written, two digits to each. It is read wherever an
@@ -61,7 +64,51 @@ the error comes a line or more later, and names the line that was cut.
   they are depend on the machine (see
   [The COBOL it writes](writing.md)). Not read: such a literal as the
   name of a program (PROGRAM-ID, CALL, CANCEL) or of a file (ASSIGN).
-  Not in a release yet: 1.1.1 refuses these literals.
+- **OCCURS DEPENDING ON**, `OCCURS least TO most TIMES DEPENDING ON
+  object` (without `least TO`, the least is 1): a table of as many
+  occurrences as the object holds when a statement refers to it.
+  Storage is laid out for the most. Such a table is read where it is
+  the last item of its record, in WORKING-STORAGE or in the LINKAGE
+  SECTION, so that no item has a place that varies. The object is an
+  integer item, in no table and not in this one: in the same record
+  before the table, or in another.
+  A group that holds the table (each group above it, up to the record)
+  is as long as the object makes it: what stands before the table, and
+  that many occurrences. So it is sent by a MOVE, compared, displayed
+  and strung. A MOVE into it stores as much, but for a group that
+  holds its own object, where "the maximum length of the group item is
+  used"; and the record is passed BY REFERENCE whole. With no
+  occurrence a group can have no length: nothing is moved from it or
+  into it, and compared it is as spaces are.
+  When such a group is referred to, the object "must fall within the
+  range integer-1 through integer-2", and otherwise "the behavior is
+  undefined". Where what is known of the object shows that it does,
+  nothing is added; where it does not, a check is generated before the
+  statement, and the run stops there (NEO7, as for a subscript); an
+  object that is always outside is reported.
+  The occurrences are reached by their subscripts as those of any
+  table, up to the most, whatever the object holds. The Language
+  Reference has that "the contents of items whose occurrence numbers
+  exceed the value of the object are undefined"; here they are storage
+  like any other, as they are under GnuCOBOL. The checks count as read
+  all that such a group can reach, and as set what a MOVE stores
+  whatever the object holds: with an object that is not known, the
+  least.
+  Not read: UNBOUNDED; an item after the table (a place that varies),
+  such a table inside a table, in the FILE SECTION, in an UNTRUSTED
+  record, or in storage that is redefined; VALUE in the table; a
+  level-88 name on a group above it; and of a group above it:
+  reference modification, LENGTH OF, INITIALIZE, ACCEPT, READ ... INTO,
+  STRING ... INTO, WRITE ... FROM and passing BY CONTENT.
+- **LENGTH OF**, as what a MOVE moves to numeric items: `MOVE LENGTH OF
+  item TO n`. It is the bytes of the item, of one occurrence for an
+  item in a table (named without its subscripts), as IBM lays the item
+  out. To the checks it is that number. Not read: LENGTH OF anywhere
+  else (in arithmetic, in a condition, displayed, as an argument);
+  moved to an item that is not numeric; of an item with subscripts or
+  reference modification; of RETURN-CODE.
+  These two, and the literals in hexadecimal notation above, are in no
+  release yet: 1.1.1 refuses them.
 - **Binary items.** BINARY, COMP, COMPUTATIONAL, COMP-4 and
   COMPUTATIONAL-4 are one usage. An item of 1 to 4 digits is two bytes,
   of 5 to 9 four, of 10 to 18 eight, the high-order byte first, negative
@@ -280,7 +327,8 @@ Each of these is an error naming the line; nothing is skipped silently.
   if under TRUNC(STD), with no warning: COBOL Neo does not see compiler
   options); alphanumeric-edited pictures, P, and PIC A; SIGN,
   JUSTIFIED, BLANK WHEN ZERO, SYNCHRONIZED;
-  level 66; OCCURS DEPENDING ON and INDEXED BY; more than 18 digits;
+  level 66; INDEXED BY, and of OCCURS DEPENDING ON what is named
+  above; more than 18 digits;
   VALUE on a group; national, DBCS, null-terminated and boolean
   literals (N, NX, G, Z or B before the quotation mark).
 - Relative files; of indexed files: ACCESS MODE DYNAMIC, START,
@@ -293,7 +341,8 @@ Each of these is an error naming the line; nothing is skipped silently.
   MOVE CORRESPONDING, NEXT SENTENCE other than in place of the
   statements of an IF, GO TO ... DEPENDING ON, EVALUATE ... ALSO,
   exponentiation, intrinsic functions (but for CURRENT-DATE in a MOVE,
-  and MOD), LENGTH OF, class tests other than NUMERIC, SPECIAL-NAMES;
+  and MOD), LENGTH OF other than in a MOVE to numeric items, class
+  tests other than NUMERIC, SPECIAL-NAMES;
   INITIALIZE with REPLACING or any other phrase; reference modification
   with a start or a length that is an expression other than an item
   plus or minus a number, or of an item that has OCCURS itself, or with

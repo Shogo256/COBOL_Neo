@@ -247,6 +247,9 @@ pub struct Item {
     /// The USAGE clause as written on this entry, if any.
     pub usage_text: Option<String>,
     pub occurs: Option<u32>,
+    /// OCCURS ... DEPENDING ON: `occurs` is then the most occurrences
+    /// the table can have, and its storage is laid out for that many.
+    pub depending: Option<Depending>,
     pub redefines: Option<ItemId>,
     /// Neo: the item that tells which view of the storage is live.
     pub discriminator: Option<ItemId>,
@@ -266,6 +269,17 @@ pub struct Item {
     pub generated: bool,
     /// For a numeric-edited item: its PICTURE, position by position.
     pub edit: Option<Box<crate::edit::Edit>>,
+}
+
+/// OCCURS least TO most TIMES DEPENDING ON object: a table of as many
+/// occurrences as the object says when a statement refers to it.
+#[derive(Clone, Debug)]
+pub struct Depending {
+    /// The least occurrences: 0 or more, and fewer than the most.
+    pub min: u32,
+    /// The object, as written in the clause: an integer item that is in
+    /// no table and not in this one.
+    pub object: Ref,
 }
 
 impl Item {
@@ -347,11 +361,33 @@ pub struct Part {
     pub len: Option<Sub>,
     /// The item named, whose characters these are.
     pub base: ItemId,
+    /// Not written by the program: the length a group has that holds a
+    /// table of OCCURS DEPENDING ON. `start` is then 1 and `len` the
+    /// object of the table, with the bytes of the group before the
+    /// table added; the object counts occurrences, each of `each`
+    /// bytes.
+    pub odo: Option<Odo>,
+}
+
+/// The table whose object gives a group its length.
+#[derive(Clone, Debug)]
+pub struct Odo {
+    /// The least and the most occurrences.
+    pub min: u32,
+    pub max: u32,
+    /// Bytes of one occurrence.
+    pub each: usize,
+    /// The table.
+    pub table: ItemId,
 }
 
 impl Part {
-    /// As it is written: (start:length).
+    /// As it is written: (start:length). The length of a group that
+    /// holds a table of OCCURS DEPENDING ON is not written.
     pub fn text(&self) -> String {
+        if self.odo.is_some() {
+            return String::new();
+        }
         // The item with its qualifiers, as it has to be written.
         let name = |v: &Ref| {
             let mut s = v.text.clone();
@@ -820,6 +856,14 @@ impl Program {
             len = t.offset + t.total() - it.offset;
         }
         (it.offset, len)
+    }
+
+    /// The table of OCCURS DEPENDING ON that lies in a group, if one
+    /// does: the group is then as long as the object of the table says.
+    pub fn odo_in(&self, id: ItemId) -> Option<ItemId> {
+        self.descendants(id)
+            .into_iter()
+            .find(|&d| self.items[d].depending.is_some())
     }
 
     /// True when an entry of the source redefines the item. (The views

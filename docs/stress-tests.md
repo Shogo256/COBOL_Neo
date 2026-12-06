@@ -7,7 +7,7 @@ default; `medium`; `strong`). All three were run on 2026-12-06 and pass.
 | | weak | medium | strong |
 |---|---|---|---|
 | Sources damaged at random (lines dropped, swapped, words and characters changed, COPY statements put in) | 3,000 | 40,000 | 400,000 |
-| Generated programs with loops, tables, branches and paragraphs, sentences and NEXT SENTENCE, EXIT PARAGRAPH, INITIALIZE, STRING, FUNCTION MOD, reference modification (by numbers and by items) and literals in hexadecimal notation, over zoned, packed, binary and numeric-edited items, run with the monitor | 150 | 2,000 | 20,000 |
+| Generated programs with loops, tables, branches and paragraphs, sentences and NEXT SENTENCE, EXIT PARAGRAPH, INITIALIZE, STRING, FUNCTION MOD, reference modification (by numbers and by items), literals in hexadecimal notation, a table of OCCURS DEPENDING ON and LENGTH OF, over zoned, packed, binary and numeric-edited items, run with the monitor | 150 | 2,000 | 20,000 |
 | Of those, also compiled and run by GnuCOBOL | 12 | 80 | 400 |
 | Generated programs that write a file and read it back, run with the monitor | 75 | 1,000 | 10,000 |
 | Of those, also compiled and run by GnuCOBOL | 6 | 40 | 200 |
@@ -28,7 +28,7 @@ default; `medium`; `strong`). All three were run on 2026-12-06 and pass.
   reference interpreter panic. The damage includes COPY statements,
   with and without REPLACING, of copybooks that are sound, damaged,
   missing, or copy themselves, and literals in hexadecimal notation,
-  sound and not. At strong: 45,369 translated, 354,631
+  sound and not. At strong: 46,931 translated, 353,069
   refused, 0 panics.
 - **Soundness.** The reference interpreter records what a run does:
   stores that drop digits, reads of storage never set, FILE STATUS left
@@ -37,15 +37,22 @@ default; `medium`; `strong`). All three were run on 2026-12-06 and pass.
   and no reference modification its item, without a generated check
   stopping the run; and GnuCOBOL must display what the interpreter
   displays. A STRING that drops characters with no ON OVERFLOW counts
-  as a lossy store. At strong, 23,769 lossy stores and 74,037 reads of
+  as a lossy store. At strong, 23,640 lossy stores and 76,277 reads of
   unset storage were seen in 20,000 programs, and every one had been
-  reported; 10,217 runs were stopped by a generated check, none ran
-  outside a table or an item. Of the 20,000, 8,152 have a NEXT
-  SENTENCE, 12,528 a FUNCTION MOD, 4,840 move a number into a
-  numeric-edited item, and 8,365 have a literal in hexadecimal
-  notation (17,893 such literals, of one to five bytes taken at
+  reported; 10,311 runs were stopped by a generated check, none ran
+  outside a table or an item. Of the 20,000, 8,245 have a NEXT
+  SENTENCE, 12,554 a FUNCTION MOD, 3,785 move a number into a
+  numeric-edited item, and 6,950 have a literal in hexadecimal
+  notation (13,716 such literals, of one to five bytes taken at
   random from all 256, moved, compared, displayed, strung, after ALL
-  and in an EVALUATE). This shows the checks did not miss what
+  and in an EVALUATE). Every program has a table of none to six
+  characters DEPENDING ON an item, which is at times not set and at
+  times past the six; 7,794 refer to a group above the table (moved
+  into and out of, compared, displayed, strung), and in 340 runs the
+  check written for the object stopped the run. A group taken at a
+  length its object does not allow stops the interpreter with an
+  error, which fails the test: none did. 1,335 have a LENGTH OF. This
+  shows the checks did not miss what
   these runs did. It does not show they miss nothing: a run covers the
   paths it takes. Four changes that make the checks wrong for a
   reference modification by an item (a store counted as setting all it
@@ -77,6 +84,15 @@ default; `medium`; `strong`). All three were run on 2026-12-06 and pass.
   else, in the 9th). The third it did not catch at weak: the checks
   going by the digits written and not by the characters they stand
   for. `tests/checks.rs` and `tests/switches.rs` caught that one.
+  Three were tried for OCCURS DEPENDING ON. This test caught one at
+  weak, in its fifth program: no check written for the object (the
+  interpreter stops, at a length nothing defines). The other two it
+  did not catch at weak: a store into a group above the table counted
+  as setting all the group can reach, and a group that holds its own
+  object received into at the length the object gives, where the
+  Language Reference has its longest (the generated programs keep the
+  object in another record). `tests/odo.rs` caught both, and the
+  written program of `tests/differential.rs` the second.
 - **Soundness with files.** The second kind of generated program writes
   none to three records and reads them back in one of twelve ways (a
   loop on the status, AT END, READ INTO, GO TO, EVALUATE of the status,
@@ -155,10 +171,10 @@ default; `medium`; `strong`). All three were run on 2026-12-06 and pass.
   and the same run with the same events seen at the same lines; or be
   refused for the same reason at the same line. (The message of a
   generated subscript check names its line, and so differs: `44` whole,
-  `8 of CUT3` cut.) At strong, 20,000 programs were cut into 78,131
-  copybooks, 28,852 of them copied with REPLACING and 16,066 from inside
-  a copybook; 19,805 were translated alike, with 364,773 findings, and
-  195 refused alike. This shows that COPY changes nothing where the text
+  `8 of CUT3` cut.) At strong, 20,000 programs were cut into 78,241
+  copybooks, 28,984 of them copied with REPLACING and 15,956 from inside
+  a copybook; 19,820 were translated alike, with 368,737 findings, and
+  180 refused alike. This shows that COPY changes nothing where the text
   is the same. It says nothing of text that REPLACING makes differ in
   more than one word, which the 15 phrases of `tests/copy.rs` cover.
 - **Sections.** Section headers are put before paragraphs of a program
@@ -171,10 +187,10 @@ default; `medium`; `strong`). All three were run on 2026-12-06 and pass.
   sections and without, a program must have the same findings at the
   same lines and the same run with the same events; some are compiled
   by GnuCOBOL as well, which must take the sections the same way. At
-  strong, 20,000 programs were put into 38,017 sections and 15,327
-  PERFORM and GO TO statements turned; 19,431 came out alike, with
-  361,306 findings, 161 were refused alike, and 400 agreed with
-  GnuCOBOL. (The other 408 were left as they are: they have sections
+  strong, 20,000 programs were put into 37,834 sections and 15,238
+  PERFORM and GO TO statements turned; 19,496 came out alike, with
+  366,443 findings, 168 were refused alike, and 400 agreed with
+  GnuCOBOL. (The other 336 were left as they are: they have sections
   already, or no paragraph.) This found one thing: a loop that performs
   a section did not see through the empty header to what the paragraph
   stores, and reported a read of a table the loop had filled.
@@ -189,8 +205,17 @@ default; `medium`; `strong`). All three were run on 2026-12-06 and pass.
   what was meant. The generators write a statement closed by its END-
   word as the last before a NOT phrase, inside ON SIZE ERROR, AT END
   and INVALID KEY. At strong, the translations of 50,000 generated
-  programs and of 45,097 damaged sources were read again, and none did
-  anything else than its source. With the error of 1.0.0 put back (a
+  programs and of 46,644 damaged sources were read again, and none did
+  anything else than its source. Twenty more damaged sources are left
+  out of that count: in each, a check COBOL Neo wrote met a binary
+  item that held more than its PICTURE has digits for (the object of a
+  table DEPENDING ON it, given a value through its group) and stopped
+  the run, as it does under GnuCOBOL; read again, that check is a
+  statement like any other, and the interpreter stops at it as at any
+  read of such an item (see [The COBOL it writes](writing.md)). They
+  came to light on 2026-12-06, when a written program with such an
+  object joined the sources that are damaged; before that no damaged
+  source had come to this. With the error of 1.0.0 put back (a
   statement left open before a NOT phrase), six tests fail at the weak
   strength: the written program, the soundness tests without files,
   with files and with indexed files (the first of these by its seventh

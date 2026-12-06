@@ -115,6 +115,7 @@ impl<'a> L<'a> {
             usage: Usage::Display,
             usage_text: None,
             occurs: None,
+            depending: None,
             redefines: None,
             discriminator: None,
             value: None,
@@ -520,6 +521,10 @@ pub fn guard_message(g: &Guard, line: &str) -> String {
             g.table,
             line
         ),
+        GuardKind::Occurrences(least) => format!(
+            "COBOL-NEO: {} is outside {} to {}, the occurrences of {} (source line {})",
+            sub, least, g.max, g.table, line
+        ),
     }
 }
 
@@ -561,10 +566,23 @@ fn guard(p: &mut Program, g: &Guard, line: Line) -> Stmt {
         }
         _ => Cond::Rel(sub(), RelOp::Gt, num(g.max as i64)),
     };
-    let test = Cond::Or(
-        Box::new(Cond::Rel(sub(), RelOp::Lt, num(1))),
-        Box::new(past),
-    );
+    // The object of OCCURS DEPENDING ON is held against the least
+    // occurrences; an item with no sign is never below none.
+    let test = match &g.kind {
+        GuardKind::Occurrences(0)
+            if matches!(p.items[g.var.item].kind, Kind::Num { signed: false, .. }) =>
+        {
+            past
+        }
+        GuardKind::Occurrences(least) => Cond::Or(
+            Box::new(Cond::Rel(sub(), RelOp::Lt, num(*least as i64))),
+            Box::new(past),
+        ),
+        _ => Cond::Or(
+            Box::new(Cond::Rel(sub(), RelOp::Lt, num(1))),
+            Box::new(past),
+        ),
+    };
     let body = vec![
         p.new_stmt(
             line,

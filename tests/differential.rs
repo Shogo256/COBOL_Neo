@@ -448,3 +448,65 @@ fn hexadecimal_literals_are_the_bytes_written() {
     assert_eq!(r.files["bytes.dat"], file);
     assert_eq!(r.files["lines.txt"], b"A\xE9B\xFF~\x7F\x80 \x9F\n");
 }
+
+#[test]
+fn tables_of_occurs_depending_on_and_the_groups_they_lie_in() {
+    let name = "odo.cbl";
+    let src = load(name);
+    let built = cobol_neo::build(&src, name, cobol_neo::diag::Level::Warn).expect("builds");
+    let cobol = &built.output.cobol;
+    // The clause is written as it was read, the object with its
+    // qualifier; LENGTH OF as it stands.
+    for text in [
+        "10  V-CHAR PIC X OCCURS 0 TO 8 TIMES DEPENDING ON V-LEN\n",
+        "                   OF VSTRING.\n",
+        "10  O-LINE OCCURS 1 TO 4 TIMES DEPENDING ON LINES-USED.",
+        "MOVE LENGTH OF SRC TO L.",
+        "MOVE LENGTH OF WHOLE TO L L9.",
+        "MOVE LENGTH OF T-INFO OF FEEDBACK TO L.",
+        "MOVE LENGTH OF T-FACILITY TO V-LEN OF VSTRING.",
+        "88  TOKEN-NONE VALUE X\"0000000000000000\".",
+    ] {
+        assert!(cobol.contains(text), "{} is not in:\n{}", text, cobol);
+    }
+    // Where the object was just given a number that fits, no check is
+    // written; after a MOVE to the record that holds it, one is.
+    let checks = cobol.matches("COBOL-NEO: V-LEN is outside 0 to 8").count();
+    assert_eq!(checks, 1, "{}", cobol);
+    let t = text(&run(name, &[]));
+    assert_eq!(
+        t,
+        "A [ABCD]\nB [ABCD        ]\nC IS ABCD\nD AND WITH SPACES\nE BELOW ABCE\n\
+         F [ABCD..]\nG [xyz   ]\nH []\nI [            ]\nJ [xyz   ..]\n\
+         K [xyz       ]\nL +0003 [STU]\nM [STUVWXYZ]\n\
+         N 00 [] <>----------\nN 01 [S] <S>---------\nN 02 [ST] <ST>--------\n\
+         N 03 [STU] <STU>-------\nN 04 [STUV] <STUV>------\nN 05 [STUVW] <STUVW>-----\n\
+         N 06 [STUVWX] <STUVWX>----\nN 07 [STUVWXY] <STUVWXY>---\n\
+         N 08 [STUVWXYZ] <STUVWXYZ>--\nO [X]\nP [STUVWZYZ]\n\
+         Q [<<aa11bb22]\nR [<<aa11bb22cc33dd44] [aa11bb22cc33dd44]\nS 0110\nT ONE LINE\n\
+         U [<<aa11!     ]\nV +0010\nW +0010 010\nX +0001\nY +0004\nZ +0004\n\
+         LEN +0003 [STU]\nTOKEN-NONE\nTOKEN-AB [    ]\nTOKEN-LOW\nANOTHER TOKEN\n"
+    );
+}
+
+#[test]
+fn an_object_past_its_table_stops_the_program() {
+    let name = "odo_stops.cbl";
+    let src = load(name);
+    let r = run(name, &[]);
+    let t = text(&r);
+    assert_eq!(r.code, 16, "RETURN-CODE 16 from the check");
+    let line = src
+        .lines()
+        .position(|l| l.contains("MOVE \"06\" TO COUNTS"))
+        .unwrap()
+        + 2;
+    assert_eq!(
+        t,
+        format!(
+            "WITH 03 [AAABBBCCC      ]\nWITH 05 [AAABBBCCCDDDEEE]\n\
+             COBOL-NEO: USED is outside 1 to 5, the occurrences of L-ENTRY (source line {})\n",
+            line
+        )
+    );
+}

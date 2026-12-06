@@ -96,6 +96,17 @@
   write it, and gives status 71, unless it is run with
   `COB_LS_VALIDATE=false` (the twentieth of
   [the differences](gnucobol-differences.md)). No note says so.
+- OCCURS DEPENDING ON is written with its least and its most
+  (`OCCURS 1 TO 5 TIMES DEPENDING ON N`, also where the source left the
+  least out), and LENGTH OF as it stands. Before a statement that
+  refers to a group as long as an object makes it, where the object is
+  not known to lie within the least and the most, a check is written,
+  as before a subscript: `IF N < 1 OR N > 5`, a DISPLAY that names the
+  object, the table and the line, MOVE 16 TO RETURN-CODE and STOP RUN.
+  GnuCOBOL 3.2 takes such groups as the interpreter does, at every
+  length they can have ([tests/programs/odo.cbl](../tests/programs/odo.cbl)),
+  but for one comparison (the twenty-first of
+  [the differences](gnucobol-differences.md)).
 - Binary items are written as they stand. GnuCOBOL with `-std=default`
   gives a binary item of one or two digits one byte, where IBM (and
   COBOL Neo's interpreter) gives two: a translation that has such an
@@ -108,12 +119,18 @@
   source is read, and runs in the reference interpreter as the program
   it was written from. The tests ask this of every translation they
   make (see "Read again" in [Stress tests](stress-tests.md)). One
-  translation is
-  left out, of a VALIDATE of a binary item: the test it becomes (is the
-  value one the PICTURE has digits for?) reads the item as it is, which
-  in the interpreter only a generated statement may. Read again it is a
-  statement like any other, and where the item holds more than its
-  PICTURE the interpreter stops there, as it does for any such read.
+  kind of translation is left out: where a test COBOL Neo wrote reads
+  a binary item that holds more than its PICTURE has digits for. Such
+  a test reads the item as it is, which in the interpreter only a
+  generated statement may. Read again it is a statement like any
+  other, and the interpreter stops there, as it does for any such
+  read. That is so of a VALIDATE of a binary item (the test it becomes
+  is whether the value is one the PICTURE has digits for), and of the
+  check written for a binary subscript or for a binary object of
+  OCCURS DEPENDING ON, when the item was given such a value through
+  the group it lies in: the check stops the run, under GnuCOBOL too,
+  and the translation read again stops at the check as at a read
+  nothing defines.
 - A source map (JSON) beside it: for each line written, the line of the
   source it came from and whether it was carried over (`source`),
   generated for a Neo construct on that line (`generated`), a comment
