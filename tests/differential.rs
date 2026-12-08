@@ -510,3 +510,51 @@ fn an_object_past_its_table_stops_the_program() {
         )
     );
 }
+
+#[test]
+fn records_of_varying_length_are_written_as_long_as_their_item_says() {
+    let name = "varying.cbl";
+    let built = cobol_neo::build(&load(name), name, cobol_neo::diag::Level::Warn).expect("builds");
+    // The clauses are written as they were read.
+    for text in [
+        "       FD  LOG-F\n",
+        "           RECORDING MODE IS V\n",
+        "           RECORD IS VARYING IN SIZE FROM 3 TO 12 CHARACTERS DEPENDING\n",
+        "               ON REC-LEN.\n",
+    ] {
+        assert!(
+            built.output.cobol.contains(text),
+            "{:?} is not in:\n{}",
+            text,
+            built.output.cobol
+        );
+    }
+    let r = run(name, &[]);
+    let mut shown = String::from("OPEN 00\nSHORT 00\nLONG 00\n");
+    for k in 0..=12 {
+        // Below the least the file has, the record is not written.
+        shown.push_str(&format!(
+            "LENGTH {:02} {}\n",
+            k,
+            if k < 3 { "44" } else { "00" }
+        ));
+    }
+    shown.push_str("FROM 00 [xyz         ]\nCLOSE 00\nEXTEND 00\nLAST 00 0003\nCLOSE 00\n");
+    assert_eq!(text(&r), shown);
+    // The file, as GnuCOBOL lays it out: before each record its length
+    // in two bytes, the high-order first, and two bytes of zero.
+    let mut file: Vec<u8> = Vec::new();
+    let mut record = |data: &[u8]| {
+        file.extend_from_slice(&(data.len() as u16).to_be_bytes());
+        file.extend_from_slice(&[0, 0]);
+        file.extend_from_slice(data);
+    };
+    record(b"S007");
+    record(b"L008\x12\x34\x5DNAMED");
+    for k in 3..=12 {
+        record(&b"ABCDEFGHIJKL"[..k]);
+    }
+    record(b"xyz  ");
+    record(b"END");
+    assert_eq!(r.files["log.dat"], file);
+}

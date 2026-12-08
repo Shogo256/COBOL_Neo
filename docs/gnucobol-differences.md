@@ -224,12 +224,25 @@ branch. Neither has been answered yet.
     group of no length with each figurative constant under both; the
     interpreter had all of them equal until then, and was put right by
     the Reference. Translated as written, with no note.
+22. WRITE of a record longer than the most its file has, in a file of
+    records of varying length (RECORD IS VARYING ... DEPENDING ON).
+    The Language Reference has status 44 for "an attempt ... to write
+    or rewrite a record that was larger than the largest or smaller
+    than the smallest record allowed by the RECORD IS VARYING clause",
+    and so the interpreter answers both, writing nothing. GnuCOBOL 3.2
+    answers a record that is too short with 44, and writes one that is
+    too long cut to the most, with status 00. Found on 2026-12-06, the
+    day such files were first written, by writing every length from
+    none to past the most under both. Translated as written; a note
+    stands at each WRITE whose length is not known to be within the
+    most.
 
-The last thirteen are translated as they are written, so there a
+The last fourteen are translated as they are written, so there a
 translation under GnuCOBOL does what GnuCOBOL does, and the generated
 tests keep away from the ninth to the eleventh and from the thirteenth
 on. For the fourteenth to the eighteenth a note, `NEO-GNUCOBOL`, stands
-at each item of such a PICTURE. Of the thirteen, the tenth and the
+at each item of such a PICTURE, and for the twenty-second at the
+WRITE. Of the fourteen, the tenth and the
 sixteenth have been reported from here (#1314 and #1315), and the
 fifteenth GnuCOBOL has from another (their #1278).
 

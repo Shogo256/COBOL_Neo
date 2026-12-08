@@ -13,14 +13,16 @@
   the semantics written out in it first; that is not started, and is not
   planned before the language stops moving.
 - **1.2.** First, what a look at real programs shows is still missing:
-  variable-length records, the other intrinsic functions, de-editing
-  and arithmetic into edited items, ACCESS MODE DYNAMIC with START.
-  Read already (2026-12-06; in no release yet): literals in
-  hexadecimal notation, OCCURS DEPENDING ON for a table that is the
-  last of its record, and LENGTH OF in a MOVE. Of the batch programs
-  of CardDemo that are not read, one more is within reach, by
-  variable-length records; no other intrinsic function is used in
-  those 19 than the two that are read.
+  reading a file of records of varying length, the other intrinsic
+  functions, de-editing and arithmetic into edited items, ACCESS MODE
+  DYNAMIC with START. Read already (2026-12-06; in no release yet):
+  literals in hexadecimal notation, OCCURS DEPENDING ON for a table
+  that is the last of its record, LENGTH OF in a MOVE, and a file of
+  records of varying length that is written. With these, 11 of the 19
+  batch programs of CardDemo are read; the other eight stop at IMS,
+  SQL, a RECORD KEY outside its record and a copybook with tabs, and
+  none of them at an intrinsic function (the 19 use the two that are
+  read, and no other).
   Then what was planned
   for 1.1 and not done there, since 1.1 went to reading more of
   existing COBOL: procedures with typed arguments and local variables;

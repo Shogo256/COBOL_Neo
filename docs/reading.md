@@ -126,7 +126,32 @@ the error comes a line or more later, and names the line that was cut.
   without DUPLICATES; FILE STATUS, in an item of two characters or a
   group of two. See [Indexed files](indexed-files.md).
   FD with RECORD CONTAINS n CHARACTERS, BLOCK CONTAINS, LABEL RECORDS,
-  RECORDING MODE F, DATA RECORD.
+  RECORDING MODE F, DATA RECORD; and RECORD IS VARYING, with RECORDING
+  MODE V, for a sequential file that is written (below).
+- **Records of varying length**, written: `RECORD IS VARYING IN SIZE
+  FROM least TO most CHARACTERS DEPENDING ON item` in the FD of a
+  sequential file. The item is an unsigned integer item of
+  WORKING-STORAGE or of the LINKAGE SECTION, in no table. The most is
+  the size of the record as it is described, and what FROM or TO
+  leaves out is that size. "The number of bytes in the record must be
+  placed into the data item ... before any ... WRITE statement is
+  executed": a WRITE writes that many characters of the record, from
+  its first, and with FROM all of the record is moved to before. A
+  length below the least or above the most writes nothing, and the
+  FILE STATUS is 44. Such a file is opened OUTPUT or EXTEND. To the
+  checks a WRITE reads the item, and as many characters of the record
+  as the item can say (NEO5 where some of them have no value).
+  In the file each record has its length before it, in two bytes with
+  the high-order byte first, and two bytes of zero: that is how
+  GnuCOBOL lays such a file out, and the interpreter with it. It is
+  not a data set of z/OS, where each record and each block of
+  recording mode V has a field of four bytes that "are not available
+  to you".
+  Not read: reading such a file (OPEN INPUT or I-O, READ) and REWRITE;
+  RECORD IS VARYING without DEPENDING ON, RECORD CONTAINS n TO m, and
+  records of different lengths under one FD; such records in a LINE
+  SEQUENTIAL or an indexed file; RECORDING MODE U and S. In no release
+  yet.
 - **Statements.** MOVE; COMPUTE (+ - * / and parentheses); ADD,
   SUBTRACT, MULTIPLY and DIVIDE with TO, FROM, BY, INTO, GIVING,
   REMAINDER, ROUNDED (and ROUNDED MODE IS ...), ON SIZE ERROR; IF;
@@ -333,8 +358,8 @@ Each of these is an error naming the line; nothing is skipped silently.
   literals (N, NX, G, Z or B before the quotation mark).
 - Relative files; of indexed files: ACCESS MODE DYNAMIC, START,
   ALTERNATE RECORD KEY WITH DUPLICATES, a key that is not USAGE
-  DISPLAY, and more than one record description; variable-length
-  records (RECORDING MODE V, RECORD VARYING), SORT and MERGE,
+  DISPLAY, and more than one record description; of records of
+  varying length what is named above, SORT and MERGE,
   WRITE ... ADVANCING, records of different lengths under one FD.
 - ACCEPT from the console or any other name, and of a numeric item from
   the system input; UNSTRING, INSPECT, SEARCH, SET for indexes,

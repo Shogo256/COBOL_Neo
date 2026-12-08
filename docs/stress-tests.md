@@ -9,7 +9,7 @@ default; `medium`; `strong`). All three were run on 2026-12-06 and pass.
 | Sources damaged at random (lines dropped, swapped, words and characters changed, COPY statements put in) | 3,000 | 40,000 | 400,000 |
 | Generated programs with loops, tables, branches and paragraphs, sentences and NEXT SENTENCE, EXIT PARAGRAPH, INITIALIZE, STRING, FUNCTION MOD, reference modification (by numbers and by items), literals in hexadecimal notation, a table of OCCURS DEPENDING ON and LENGTH OF, over zoned, packed, binary and numeric-edited items, run with the monitor | 150 | 2,000 | 20,000 |
 | Of those, also compiled and run by GnuCOBOL | 12 | 80 | 400 |
-| Generated programs that write a file and read it back, run with the monitor | 75 | 1,000 | 10,000 |
+| Generated programs that write a file and read it back, about half of them writing a file of records of varying length as well, run with the monitor | 75 | 1,000 | 10,000 |
 | Of those, also compiled and run by GnuCOBOL | 6 | 40 | 200 |
 | Generated programs that make an indexed file and read, write, rewrite or delete in it by key (about a third of them with an alternate key too), run with the monitor | 75 | 1,000 | 10,000 |
 | Of those, also compiled and run by GnuCOBOL | 6 | 40 | 200 |
@@ -28,7 +28,7 @@ default; `medium`; `strong`). All three were run on 2026-12-06 and pass.
   reference interpreter panic. The damage includes COPY statements,
   with and without REPLACING, of copybooks that are sound, damaged,
   missing, or copy themselves, and literals in hexadecimal notation,
-  sound and not. At strong: 46,931 translated, 353,069
+  sound and not. At strong: 47,864 translated, 352,136
   refused, 0 panics.
 - **Soundness.** The reference interpreter records what a run does:
   stores that drop digits, reads of storage never set, FILE STATUS left
@@ -111,11 +111,23 @@ default; `medium`; `strong`). All three were run on 2026-12-06 and pass.
   it lies in, of one of its characters), and some store into it or read
   what lies beside it, which is no look: a status read in the line
   after the statement that set it must not be reported. At strong,
-  7,679 such reads and 27,400 statuses left unread were seen in 10,000
+  10,126 such reads and 27,400 statuses left unread were seen in 10,000
   programs, and every one had been reported; 3,971 statuses were handed
   on or shown and none of those was reported; of the 1,621 programs
-  that go by a switch set from a result, 509 had nothing for NEO5 to
-  report. Four changes that make NEO6 wrong were tried (any read taken
+  that go by a switch set from a result, 404 had nothing for NEO5 to
+  report. About half of the programs (4,944) also write a file of
+  records of varying length, two to eight characters as an item says,
+  before anything else: the record set whole, in part or not at all,
+  the item to a number from none to eight or not at all, every status
+  shown. A WRITE reads the item and that much of the record, and what
+  of them had no value is among the reads above; 2,691 WRITEs were
+  answered with 44, a length the file has not; and where such a
+  program was also run by GnuCOBOL (200 of the 10,000 were, with this
+  file or without), the file it leaves is the same, byte for byte. Two changes that make this wrong were tried, and this test
+  caught both at weak, as `tests/varying.rs` did: a WRITE taken to
+  read neither the item nor the record (in its second program), and a
+  record written whole whatever the item says (in its tenth, by the
+  file GnuCOBOL leaves). Four changes that make NEO6 wrong were tried (any read taken
   for a look at every status; a store taken for a look; characters that
   a start or a length can reach, but need not, taken for a look; a CALL
   that finds no program taken to have read what it was to pass): this
@@ -171,10 +183,10 @@ default; `medium`; `strong`). All three were run on 2026-12-06 and pass.
   and the same run with the same events seen at the same lines; or be
   refused for the same reason at the same line. (The message of a
   generated subscript check names its line, and so differs: `44` whole,
-  `8 of CUT3` cut.) At strong, 20,000 programs were cut into 78,241
-  copybooks, 28,984 of them copied with REPLACING and 15,956 from inside
-  a copybook; 19,820 were translated alike, with 368,737 findings, and
-  180 refused alike. This shows that COPY changes nothing where the text
+  `8 of CUT3` cut.) At strong, 20,000 programs were cut into 78,216
+  copybooks, 28,977 of them copied with REPLACING and 16,034 from inside
+  a copybook; 19,841 were translated alike, with 369,410 findings, and
+  159 refused alike. This shows that COPY changes nothing where the text
   is the same. It says nothing of text that REPLACING makes differ in
   more than one word, which the 15 phrases of `tests/copy.rs` cover.
 - **Sections.** Section headers are put before paragraphs of a program
@@ -187,10 +199,10 @@ default; `medium`; `strong`). All three were run on 2026-12-06 and pass.
   sections and without, a program must have the same findings at the
   same lines and the same run with the same events; some are compiled
   by GnuCOBOL as well, which must take the sections the same way. At
-  strong, 20,000 programs were put into 37,834 sections and 15,238
-  PERFORM and GO TO statements turned; 19,496 came out alike, with
-  366,443 findings, 168 were refused alike, and 400 agreed with
-  GnuCOBOL. (The other 336 were left as they are: they have sections
+  strong, 20,000 programs were put into 37,712 sections and 15,240
+  PERFORM and GO TO statements turned; 19,513 came out alike, with
+  366,964 findings, 171 were refused alike, and 400 agreed with
+  GnuCOBOL. (The other 316 were left as they are: they have sections
   already, or no paragraph.) This found one thing: a loop that performs
   a section did not see through the empty header to what the paragraph
   stores, and reported a read of a table the loop had filled.
@@ -205,8 +217,8 @@ default; `medium`; `strong`). All three were run on 2026-12-06 and pass.
   what was meant. The generators write a statement closed by its END-
   word as the last before a NOT phrase, inside ON SIZE ERROR, AT END
   and INVALID KEY. At strong, the translations of 50,000 generated
-  programs and of 46,644 damaged sources were read again, and none did
-  anything else than its source. Twenty more damaged sources are left
+  programs and of 47,553 damaged sources were read again, and none did
+  anything else than its source. Thirty-seven more damaged sources are left
   out of that count: in each, a check COBOL Neo wrote met a binary
   item that held more than its PICTURE has digits for (the object of a
   table DEPENDING ON it, given a value through its group) and stopped

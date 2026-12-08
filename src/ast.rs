@@ -379,6 +379,22 @@ pub struct Odo {
     pub each: usize,
     /// The table.
     pub table: ItemId,
+    /// The object must lie within the least and the most when the group
+    /// is referred to: outside them nothing is defined. Not so for the
+    /// record of a file of records of varying length, where a WRITE of
+    /// a length outside them is answered by a FILE STATUS.
+    pub checked: bool,
+}
+
+/// RECORD IS VARYING IN SIZE FROM least TO most DEPENDING ON item: a
+/// file whose records are as long as the item says when they are
+/// written.
+#[derive(Clone, Debug)]
+pub struct Varying {
+    pub min: usize,
+    pub max: usize,
+    /// The item that gives the length, as written in the clause.
+    pub depending: Ref,
 }
 
 impl Part {
@@ -741,6 +757,8 @@ pub struct FileDef {
     pub status: Option<Ref>,
     pub fd_line: Line,
     pub fd_clauses: Vec<String>,
+    /// Records of varying length, as long as an item says.
+    pub varying: Option<Varying>,
     pub records: Vec<ItemId>,
     pub rec_size: usize,
     pub offset: usize,

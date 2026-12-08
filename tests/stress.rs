@@ -2497,6 +2497,7 @@ fn file_program(seed: u64) -> String {
     }
     b(&mut l, "DISPLAY \"DONE \" CNT");
     b(&mut l, "STOP RUN.");
+    varying_file(&mut l, seed);
     let mut out = String::new();
     for line in l {
         assert!(
@@ -2508,6 +2509,77 @@ fn file_program(seed: u64) -> String {
         out.push('\n');
     }
     out
+}
+
+/// Into about half of the programs with files: a file of records of
+/// varying length, two to eight characters as VLEN says, written before
+/// anything else is done. The record is set whole, in part or not at
+/// all, VLEN to a number from none to eight or not at all, and every
+/// status is shown, so that NEO6 has nothing to say of this file. It
+/// has random numbers of its own, so that the rest of the program is
+/// what it was without it.
+fn varying_file(l: &mut Vec<String>, seed: u64) {
+    let mut r = Rng::new(seed ^ 0x5EED_0000_0000_0001);
+    if !r.chance(50) {
+        return;
+    }
+    let at = |l: &[String], what: &str| -> usize {
+        l.iter()
+            .position(|t| t.trim() == what)
+            .unwrap_or_else(|| panic!("the generated program has no {}", what))
+    };
+    let a = |t: &str| format!("       {}", t);
+    let b = |t: &str| format!("           {}", t);
+    let k = at(l, "DATA DIVISION.");
+    l.splice(
+        k..k,
+        [
+            a("    SELECT V-F ASSIGN TO \"varying.dat\""),
+            a("        ORGANIZATION IS SEQUENTIAL FILE STATUS IS FS3."),
+        ],
+    );
+    let k = at(l, "WORKING-STORAGE SECTION.");
+    let vlen = if r.chance(70) {
+        format!("01  VLEN PIC 9(2) VALUE {}.", r.below(9))
+    } else {
+        "01  VLEN PIC 9(2).".to_string()
+    };
+    l.splice(
+        k..k + 1,
+        [
+            a("FD  V-F"),
+            a("    RECORD IS VARYING IN SIZE FROM 2 TO 8 DEPENDING ON VLEN."),
+            a("01  V-REC PIC X(8)."),
+            a("WORKING-STORAGE SECTION."),
+            a("01  FS3 PIC XX."),
+            a(&vlen),
+        ],
+    );
+    let mut block = vec![
+        b("OPEN OUTPUT V-F"),
+        b("IF FS3 NOT = \"00\" DISPLAY \"V OPEN \" FS3 END-IF"),
+    ];
+    for _ in 0..1 + r.below(3) {
+        match r.below(5) {
+            0 | 1 => block.push(b("MOVE \"ABCDEFGH\" TO V-REC")),
+            2 => block.push(b("MOVE \"ab\" TO V-REC(1:2)")),
+            3 => block.push(b("MOVE \"wxyz\" TO V-REC(3:4)")),
+            _ => {}
+        }
+        if r.chance(70) {
+            block.push(b(&format!("MOVE {} TO VLEN", r.below(9))));
+        }
+        if r.chance(25) {
+            block.push(b("WRITE V-REC FROM \"12345678\""));
+        } else {
+            block.push(b("WRITE V-REC"));
+        }
+        block.push(b("DISPLAY \"V WRITE \" FS3"));
+    }
+    block.push(b("CLOSE V-F"));
+    block.push(b("IF FS3 NOT = \"00\" DISPLAY \"V CLOSE \" FS3 END-IF"));
+    let k = at(l, "P-WRITE.");
+    l.splice(k + 1..k + 1, block);
 }
 
 /// True for a generated program whose input file has no FILE STATUS.
@@ -2525,6 +2597,9 @@ fn what_a_run_does_with_files_the_checks_have_reported() {
     // Programs that go by a switch set from a result set from the status,
     // and those of them in which NEO5 found nothing to report.
     let (mut chained, mut followed) = (0u64, 0u64);
+    // Programs that write a file of records of varying length, and
+    // WRITEs of it answered with 44 (a length the file has not).
+    let (mut varying, mut refused_lengths) = (0u64, 0u64);
     // Statements whose status is handed on or shown in the next line,
     // where others test it.
     let mut handed = 0u64;
@@ -2543,6 +2618,7 @@ fn what_a_run_does_with_files_the_checks_have_reported() {
             Ok(b) => b,
             Err(d) => fail(format!("not translated: {:#?}", d)),
         };
+        varying += src.contains("SELECT V-F") as u64;
         if src.contains("\n       P-GET.\n") {
             chained += 1;
             followed += !built.diags.iter().any(|d| d.code == "NEO5") as u64;
@@ -2586,6 +2662,9 @@ fn what_a_run_does_with_files_the_checks_have_reported() {
         }
         let dir = common::workdir("stress-files");
         let run = cobol_neo::interp::run_limited(&built.lowered, &dir, 200_000);
+        refused_lengths += String::from_utf8_lossy(&run.stdout)
+            .matches("V WRITE 44")
+            .count() as u64;
         // An I/O error on a file with no FILE STATUS ends the run, as
         // COBOL has it. What the run did until then is still looked at.
         // So does the abend a program asks for.
@@ -2639,6 +2718,11 @@ fn what_a_run_does_with_files_the_checks_have_reported() {
             if let Ok(data) = std::fs::read(dir.join("stress.dat")) {
                 files.insert("stress.dat".to_string(), data);
             }
+            if src.contains("SELECT V-F") {
+                if let Ok(data) = std::fs::read(dir.join("varying.dat")) {
+                    files.insert("varying.dat".to_string(), data);
+                }
+            }
             let reference = common::Ran {
                 stdout: run.stdout.clone(),
                 code: run.code,
@@ -2658,7 +2742,8 @@ fn what_a_run_does_with_files_the_checks_have_reported() {
         "stress ({}): {} generated programs with files in {:.1} s: {} reads of unset storage or of a record not read and \
          {} FILE STATUS left unread were seen, all reported; {} runs read nothing unset; {} also agreed with GnuCOBOL; \
          of {} programs that go by a switch set from a result, {} had nothing for NEO5 to report; \
-         {} statuses were handed on or shown and not tested, and none of those was reported",
+         {} statuses were handed on or shown and not tested, and none of those was reported; \
+         {} programs write a file of records of varying length, and {} WRITEs of it were answered with 44",
         s.name,
         programs,
         start.elapsed().as_secs_f64(),
@@ -2668,10 +2753,19 @@ fn what_a_run_does_with_files_the_checks_have_reported() {
         compiled,
         chained,
         followed,
-        handed
+        handed,
+        varying,
+        refused_lengths
     );
     assert!(
-        unset > 0 && unread > 0 && clean > 0 && followed > 0 && followed < chained && handed > 0,
+        unset > 0
+            && unread > 0
+            && clean > 0
+            && followed > 0
+            && followed < chained
+            && handed > 0
+            && varying > 0
+            && refused_lengths > 0,
         "the generator should reach every kind of run"
     );
 }

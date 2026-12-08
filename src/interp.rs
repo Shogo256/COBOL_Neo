@@ -1715,7 +1715,9 @@ impl<'a> I<'a> {
         "00"
     }
 
-    fn write(&mut self, f: usize, rewrite: bool) -> &'static str {
+    /// `varying`: the length of a record of varying length, which lies
+    /// within the least and the most of its file.
+    fn write(&mut self, f: usize, rewrite: bool, varying: Option<usize>) -> &'static str {
         if self.p.files[f].indexed {
             return self.write_indexed(f, rewrite);
         }
@@ -1723,7 +1725,14 @@ impl<'a> I<'a> {
         let rec = self.mem[fd.offset..fd.offset + fd.rec_size].to_vec();
         match (&mut self.files[f], rewrite) {
             (Mode::Output { data, .. }, false) => {
-                if fd.line_sequential {
+                if let Some(n) = varying {
+                    // As GnuCOBOL lays such a file out: before each
+                    // record its length in two bytes, the high-order
+                    // first, and two bytes of zero.
+                    data.extend_from_slice(&(n as u16).to_be_bytes());
+                    data.extend_from_slice(&[0, 0]);
+                    data.extend_from_slice(&rec[..n]);
+                } else if fd.line_sequential {
                     let end = rec
                         .iter()
                         .rposition(|b| *b != b' ')
@@ -2460,8 +2469,32 @@ impl<'a> I<'a> {
                 // Every record of a file shares its record area.
                 let (base, own) = (self.p.files[f].offset, self.p.items[rec.item].offset);
                 debug_assert_eq!(base, own);
-                self.rd(base, self.p.files[f].rec_size);
-                let st = self.write(f, matches!(s.kind, S::Rewrite { .. }));
+                // A record of varying length is as long as its item
+                // says: outside the least and the most it is not
+                // written, and the status says so.
+                let varying = match self.p.files[f].varying.clone() {
+                    Some(v) => {
+                        let mut len = v.depending.clone();
+                        len.line = line;
+                        let (n, _) = self.num_of(&len)?.to_scale(0, Round::Truncation);
+                        let n = n.to_i64().unwrap_or(i64::MAX);
+                        Some(((v.min as i64..=v.max as i64).contains(&n)).then_some(n as usize))
+                    }
+                    None => None,
+                };
+                self.rd(
+                    base,
+                    match varying {
+                        Some(Some(n)) => n,
+                        Some(None) => 0,
+                        None => self.p.files[f].rec_size,
+                    },
+                );
+                let st = match varying {
+                    Some(None) => "44",
+                    Some(Some(n)) => self.write(f, false, Some(n)),
+                    None => self.write(f, matches!(s.kind, S::Rewrite { .. }), None),
+                };
                 let answered = st.starts_with('2') && invalid.is_some();
                 self.status(f, st, line, answered)?;
                 if answered {

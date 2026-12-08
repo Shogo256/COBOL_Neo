@@ -103,6 +103,20 @@ struct P {
     /// Tables of OCCURS DEPENDING ON: the table, its least occurrences,
     /// and the object as written (its name and qualifiers).
     odo_names: Vec<(ItemId, u32, String, Vec<String>, Line)>,
+    /// Files of records of varying length: the file, the least and the
+    /// most bytes where they are written, and the item that gives the
+    /// length (its name and qualifiers).
+    #[allow(clippy::type_complexity)]
+    varying_names: Vec<(
+        usize,
+        Option<usize>,
+        Option<usize>,
+        String,
+        Vec<String>,
+        Line,
+    )>,
+    /// Files with RECORDING MODE V.
+    mode_v: Vec<(usize, Line)>,
     /// The subject and operator of the last relation, for abbreviated ones.
     abbrev: Vec<Option<(Expr, RelOp)>>,
     /// How deep the statement, expression or condition being read lies.
@@ -143,6 +157,8 @@ pub fn parse_in(src: &str, library: &dyn Library) -> Result<Program, Diag> {
         key_names: Vec::new(),
         disc_names: Vec::new(),
         odo_names: Vec::new(),
+        varying_names: Vec::new(),
+        mode_v: Vec::new(),
         abbrev: Vec::new(),
         nest: 0,
         cur_section: None,
@@ -515,6 +531,7 @@ impl P {
             status: None,
             fd_line: 0,
             fd_clauses: Vec::new(),
+            varying: None,
             records: Vec::new(),
             rec_size: 0,
             offset: 0,
@@ -707,10 +724,60 @@ impl P {
         let mut clauses: Vec<String> = Vec::new();
         while self.tok().kind != Tk::Dot {
             let start = self.i;
-            if self.eat("RECORD") {
+            if self.is("RECORD")
+                && (self.is_at(1, "VARYING") || (self.is_at(1, "IS") && self.is_at(2, "VARYING")))
+            {
+                // RECORD IS VARYING IN SIZE FROM least TO most CHARACTERS
+                // DEPENDING ON item.
+                let cl = self.line();
+                self.i += 1;
+                self.eat("IS");
+                self.i += 1;
+                self.eat("IN");
+                self.eat("SIZE");
+                let number = |p: &mut Self| -> R<usize> {
+                    if p.tok().kind != Tk::Num || p.tok().text.contains('.') {
+                        return p.syntax("RECORD IS VARYING needs whole numbers of characters");
+                    }
+                    let n = p.tok().text.parse().map_err(|_| {
+                        Diag::syntax(cl, "the number in RECORD IS VARYING is too large")
+                    })?;
+                    p.i += 1;
+                    Ok(n)
+                };
+                let least = if self.eat("FROM") {
+                    Some(number(self)?)
+                } else {
+                    None
+                };
+                let most = if self.eat("TO") {
+                    Some(number(self)?)
+                } else {
+                    None
+                };
+                self.eat("CHARACTERS");
+                if !self.eat("DEPENDING") {
+                    return Err(Diag::unsupported(
+                        cl,
+                        "RECORD IS VARYING without DEPENDING ON (records as long as their descriptions, or as a table in them)",
+                    ));
+                }
+                self.eat("ON");
+                let item = self.word("the item RECORD IS VARYING depends on")?;
+                let mut quals = Vec::new();
+                while self.is_any(&["OF", "IN"]) {
+                    self.i += 1;
+                    quals.push(self.word("a qualifying name")?.text);
+                }
+                if self.varying_names.iter().any(|v| v.0 == idx) {
+                    return Err(Diag::syntax(cl, "RECORD IS VARYING appears twice"));
+                }
+                self.varying_names
+                    .push((idx, least, most, item.text, quals, cl));
+            } else if self.eat("RECORD") {
                 self.eat("CONTAINS");
                 if self.tok().kind != Tk::Num || self.is_at(1, "TO") {
-                    return self.unsupported("RECORD clauses other than RECORD CONTAINS n CHARACTERS (variable-length records)");
+                    return self.unsupported("RECORD CONTAINS n TO m CHARACTERS (records of varying length are read as RECORD IS VARYING ... DEPENDING ON)");
                 }
                 self.i += 1;
                 self.eat("CHARACTERS");
@@ -730,8 +797,14 @@ impl P {
             } else if self.eat("RECORDING") {
                 self.eat("MODE");
                 self.eat("IS");
-                if !self.eat("F") {
-                    return self.unsupported(format!("RECORDING MODE {} (only F)", self.tok().up));
+                if self.eat("V") {
+                    // Read with RECORD IS VARYING, which says the same.
+                    self.mode_v.push((idx, self.line()));
+                } else if !self.eat("F") {
+                    return self.unsupported(format!(
+                        "RECORDING MODE {} (only F, and V with RECORD IS VARYING)",
+                        self.tok().up
+                    ));
                 }
             } else if self.eat("DATA") {
                 self.eat_any(&["RECORD", "RECORDS"]);
@@ -1378,6 +1451,9 @@ impl P {
                 size = s;
             }
             for c in self.prog.files[f].fd_clauses.clone() {
+                if c.contains(" VARYING ") {
+                    continue;
+                }
                 if let Some(rest) = c.strip_prefix("RECORD ") {
                     let num: Option<usize> = rest.split(' ').find_map(|w| w.parse().ok());
                     if num != Some(size) {
@@ -1635,6 +1711,112 @@ impl P {
         for (id, least, name, quals, line) in std::mem::take(&mut self.odo_names) {
             self.depending(id, least, name, quals, line)?;
         }
+        for (f, least, most, name, quals, line) in std::mem::take(&mut self.varying_names) {
+            self.varying(f, least, most, name, quals, line)?;
+        }
+        for (f, line) in std::mem::take(&mut self.mode_v) {
+            if self.prog.files[f].varying.is_none() {
+                return Err(Diag::unsupported(
+                    line,
+                    "RECORDING MODE V without RECORD IS VARYING ... DEPENDING ON",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// RECORD IS VARYING, once the whole division is read: a sequential
+    /// file whose records are as long as an item says when they are
+    /// written. "data-name-1 must be an elementary unsigned integer."
+    fn varying(
+        &mut self,
+        f: usize,
+        least: Option<usize>,
+        most: Option<usize>,
+        name: String,
+        quals: Vec<String>,
+        line: Line,
+    ) -> R<()> {
+        let fd = &self.prog.files[f];
+        if fd.line_sequential || fd.indexed {
+            return Err(Diag::unsupported(
+                line,
+                format!(
+                    "RECORD IS VARYING for {}, which is not ORGANIZATION SEQUENTIAL",
+                    fd.name
+                ),
+            ));
+        }
+        let size = fd.rec_size;
+        // "If integer-7 is not specified, the maximum number of bytes ...
+        // is equal to the greatest number of bytes described for a record
+        // in that file", and so for the least.
+        let (min, max) = (least.unwrap_or(size), most.unwrap_or(size));
+        if max != size {
+            return Err(Diag::syntax(
+                line,
+                format!(
+                    "RECORD IS VARYING ... TO {}, but the record is {} bytes",
+                    max, size
+                ),
+            ));
+        }
+        if min == 0 || min > max {
+            return Err(Diag::syntax(
+                line,
+                format!(
+                    "RECORD IS VARYING FROM {} TO {}: the least must be 1 or more and not above the most",
+                    min, max
+                ),
+            ));
+        }
+        let item = match self.lookup(&name, &quals, line)? {
+            Found::Item(i) => i,
+            Found::Cond(_) => {
+                return Err(Diag::syntax(
+                    line,
+                    format!(
+                        "{} is a condition name; RECORD IS VARYING needs the item",
+                        name
+                    ),
+                ))
+            }
+        };
+        let it = &self.prog.items[item];
+        let unsigned_integer = matches!(
+            it.kind,
+            Kind::Num {
+                scale: 0,
+                signed: false,
+                ..
+            }
+        );
+        if !unsigned_integer
+            || !self.prog.dims(item).is_empty()
+            || matches!(it.section, Section::File(_))
+            || Some(item) == self.prog.return_code
+        {
+            return Err(Diag::syntax(
+                line,
+                format!(
+                    "{}, which RECORD IS VARYING depends on, must be an unsigned integer item of WORKING-STORAGE or the LINKAGE SECTION that is in no table",
+                    name
+                ),
+            ));
+        }
+        self.prog.files[f].varying = Some(Varying {
+            min,
+            max,
+            depending: Ref {
+                item,
+                text: name,
+                quals,
+                subs: Vec::new(),
+                line,
+                refmod: None,
+                part: None,
+            },
+        });
         Ok(())
     }
 
@@ -2013,6 +2195,7 @@ impl P {
                 max: t.occurs.unwrap_or(1),
                 each: t.size,
                 table,
+                checked: true,
             }),
         }));
     }
@@ -3702,6 +3885,18 @@ impl P {
                                 "OPEN I-O on a LINE SEQUENTIAL file",
                             ));
                         }
+                        if matches!(mode, OpenMode::Input | OpenMode::IO)
+                            && self.prog.files[f].varying.is_some()
+                        {
+                            return Err(Diag::unsupported(
+                                line,
+                                format!(
+                                    "OPEN {} of {}, a file of records of varying length (such a file is written: OPEN OUTPUT or EXTEND, and WRITE)",
+                                    if mode == OpenMode::Input { "INPUT" } else { "I-O" },
+                                    self.prog.files[f].name
+                                ),
+                            ));
+                        }
                         list.push((mode, f));
                         any = true;
                     }
@@ -3717,6 +3912,15 @@ impl P {
             }
             "READ" => {
                 let file = self.file()?;
+                if self.prog.files[file].varying.is_some() {
+                    return Err(Diag::unsupported(
+                        line,
+                        format!(
+                            "READ of {}, a file of records of varying length (such a file is written: OPEN OUTPUT or EXTEND, and WRITE)",
+                            self.prog.files[file].name
+                        ),
+                    ));
+                }
                 self.eat("NEXT");
                 self.eat("RECORD");
                 let into = if self.eat("INTO") {
@@ -3850,6 +4054,12 @@ impl P {
                             return Err(Diag::unsupported(
                                 line,
                                 "REWRITE on a LINE SEQUENTIAL file",
+                            ));
+                        }
+                        if self.prog.files[f].varying.is_some() {
+                            return Err(Diag::unsupported(
+                                line,
+                                "REWRITE on a file of records of varying length",
                             ));
                         }
                     }

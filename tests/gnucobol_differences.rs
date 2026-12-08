@@ -1205,3 +1205,88 @@ fn a_group_of_no_length_is_equal_to_zero_for_gnucobol() {
     );
     assert!(gnucobol_notes(&data, &body).is_empty());
 }
+
+/// A WRITE to a file of records of varying length, of a record longer
+/// than the most the file has. The Language Reference has status 44
+/// for "an attempt ... to write or rewrite a record that was larger
+/// than the largest or smaller than the smallest record allowed by the
+/// RECORD IS VARYING clause", and so the interpreter answers both ends,
+/// writing nothing. GnuCOBOL 3.2 answers a record that is too short
+/// with 44, and writes one that is too long cut to the most, with
+/// status 00. A note stands at a WRITE whose length is not known to be
+/// within the most.
+#[test]
+fn a_record_longer_than_the_most_is_written_cut_by_gnucobol() {
+    let src = "\
+\x20      IDENTIFICATION DIVISION.
+       PROGRAM-ID. DIFFERS.
+       ENVIRONMENT DIVISION.
+       INPUT-OUTPUT SECTION.
+       FILE-CONTROL.
+           SELECT F ASSIGN TO \"f.dat\"
+               ORGANIZATION IS SEQUENTIAL
+               FILE STATUS IS FS.
+       DATA DIVISION.
+       FILE SECTION.
+       FD  F
+           RECORD IS VARYING IN SIZE FROM 3 TO 6 DEPENDING ON LEN.
+       01  REC                 PIC X(6).
+       WORKING-STORAGE SECTION.
+       01  FS                  PIC XX.
+       01  LEN                 PIC 9(2).
+       PROCEDURE DIVISION.
+       MAIN-PARA.
+           OPEN OUTPUT F.
+           DISPLAY \"OPEN \" FS.
+           MOVE \"ABCDEF\" TO REC.
+           MOVE 2 TO LEN.
+           WRITE REC.
+           DISPLAY \"TWO \" FS.
+           MOVE 7 TO LEN.
+           WRITE REC.
+           DISPLAY \"SEVEN \" FS.
+           MOVE 99 TO LEN.
+           WRITE REC.
+           DISPLAY \"NINETY-NINE \" FS.
+           MOVE 4 TO LEN.
+           WRITE REC.
+           DISPLAY \"FOUR \" FS.
+           CLOSE F.
+           DISPLAY \"CLOSE \" FS.
+           STOP RUN.
+";
+    let name = "differs-too-long";
+    let built = cobol_neo::build(src, name, Level::Warn).unwrap_or_else(|d| panic!("{:#?}", d));
+    let noted: Vec<u32> = built
+        .diags
+        .iter()
+        .filter(|d| d.code == cobol_neo::diag::GNUCOBOL)
+        .map(|d| d.line)
+        .collect();
+    assert_eq!(
+        noted,
+        [26, 29],
+        "the two WRITEs past the most: {:#?}",
+        built.diags
+    );
+    let dir = common::workdir(name);
+    let (rd, gd) = (dir.join("reference"), dir.join("gnucobol"));
+    std::fs::create_dir_all(&rd).unwrap();
+    std::fs::create_dir_all(&gd).unwrap();
+    let r = common::run_reference(&built.lowered, &rd, &[]);
+    let g = common::run_cobol(&built.output.cobol, &gd, &[]);
+    assert_eq!(
+        String::from_utf8_lossy(&r.stdout),
+        "OPEN 00\nTWO 44\nSEVEN 44\nNINETY-NINE 44\nFOUR 00\nCLOSE 00\n"
+    );
+    assert_eq!(r.files["f.dat"], b"\x00\x04\x00\x00ABCD");
+    assert_eq!(
+        String::from_utf8_lossy(&g.stdout),
+        "OPEN 00\nTWO 44\nSEVEN 00\nNINETY-NINE 00\nFOUR 00\nCLOSE 00\n",
+        "GnuCOBOL does this as it did in 3.2"
+    );
+    assert_eq!(
+        g.files["f.dat"],
+        b"\x00\x06\x00\x00ABCDEF\x00\x06\x00\x00ABCDEF\x00\x04\x00\x00ABCD"
+    );
+}

@@ -107,6 +107,15 @@
   length they can have ([tests/programs/odo.cbl](../tests/programs/odo.cbl)),
   but for one comparison (the twenty-first of
   [the differences](gnucobol-differences.md)).
+- RECORD IS VARYING and RECORDING MODE V are written as they stand.
+  GnuCOBOL 3.2 writes such a file as the interpreter does, byte for
+  byte, at every length from the least to the most, and answers a
+  record that is too short with status 44 as the Language Reference
+  has it ([tests/programs/varying.cbl](../tests/programs/varying.cbl)).
+  A record that is too long it writes cut to the most, with status 00
+  (the twenty-second of [the differences](gnucobol-differences.md)): a
+  note, `NEO-GNUCOBOL`, stands at each WRITE to such a file whose
+  length is not known to be within the most.
 - Binary items are written as they stand. GnuCOBOL with `-std=default`
   gives a binary item of one or two digits one byte, where IBM (and
   COBOL Neo's interpreter) gives two: a translation that has such an

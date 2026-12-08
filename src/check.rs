@@ -2015,7 +2015,9 @@ impl<'a> C<'a> {
         self.read(object, st, sid, guardable, Use::Source);
         let (lo, hi) = self.range(st, object.item).unwrap_or((i64::MIN, i64::MAX));
         let (least, most) = (odo.min as i64, odo.max as i64);
-        let sure = lo >= least && hi <= most;
+        // (For the record of a file of records of varying length, a
+        // length outside them is answered by the FILE STATUS.)
+        let sure = (lo >= least && hi <= most) || !odo.checked;
         let never = hi < least || lo > most;
         if !sure {
             if never {
@@ -4002,6 +4004,18 @@ impl<'a> C<'a> {
                 invalid,
                 not_invalid,
             } => {
+                // The record of a file of records of varying length is
+                // written as long as an item says: that item is read, and
+                // of the record as many characters as it can say.
+                let varying = match self.p.items[rec.item].section {
+                    Section::File(f) => self.p.files[f].varying.clone(),
+                    _ => None,
+                };
+                let length = varying.as_ref().map(|v| {
+                    let mut len = v.depending.clone();
+                    len.line = s.line;
+                    len
+                });
                 match from {
                     Some(o) => {
                         // Not a use that NEO3 reports: a record that failed
@@ -4009,8 +4023,52 @@ impl<'a> C<'a> {
                         // this way, whole and as it came.
                         self.read_operand(o, &st, sid, true, Use::Other);
                         self.store(rec, &mut st, sid);
+                        if let Some(len) = &length {
+                            self.read(len, &st, sid, true, Use::Source);
+                        }
                     }
-                    None => self.read(rec, &st, sid, true, Use::Other),
+                    None => match (&varying, &length) {
+                        (Some(v), Some(len)) => {
+                            let mut written = rec.clone();
+                            written.part = Some(Box::new(Part {
+                                start: Sub::Lit(1),
+                                len: Some(Sub::Var(Box::new(len.clone()), 0)),
+                                base: rec.item,
+                                odo: Some(Odo {
+                                    min: v.min as u32,
+                                    max: v.max as u32,
+                                    each: 1,
+                                    table: rec.item,
+                                    checked: false,
+                                }),
+                            }));
+                            self.read(&written, &st, sid, true, Use::Other);
+                        }
+                        _ => self.read(rec, &st, sid, true, Use::Other),
+                    },
+                }
+                if let (Some(v), Some(len)) = (&varying, &length) {
+                    // GnuCOBOL 3.2 writes a record of more than the most
+                    // at the most, where the Language Reference has
+                    // status 44 and no record.
+                    let (_, hi) = self.range(&st, len.item).unwrap_or((i64::MIN, i64::MAX));
+                    if hi > v.max as i64 {
+                        let d = Diag {
+                            line: s.line,
+                            sev: Sev::Note,
+                            code: GNUCOBOL,
+                            msg: format!(
+                                "WRITE {}: {} is not known to be {} or less, the most a record of this file has. Past it the WRITE writes nothing and the FILE STATUS is 44; GnuCOBOL 3.2 writes the record cut to {} characters, with status 00",
+                                rec.text, len.text, v.max, v.max
+                            ),
+                            fix: format!("test {} before the WRITE", len.text),
+                            file: None,
+                            copied_at: None,
+                        };
+                        if !self.diags.contains(&d) {
+                            self.diags.push(d);
+                        }
+                    }
                 }
                 if let Section::File(f) = self.p.items[rec.item].section {
                     let verb = if matches!(s.kind, S::Write { .. }) {
