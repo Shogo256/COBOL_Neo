@@ -448,7 +448,7 @@ fn what_is_not_supported_is_an_error_with_its_line() {
     assert_eq!(o.status.code(), Some(1));
     assert!(
         err(&o).contains(
-            "asks.cbl:8: error[NEO-UNSUPPORTED]: unsupported in COBOL Neo 1.1: the INSPECT statement"
+            "asks.cbl:8: error[NEO-UNSUPPORTED]: unsupported in COBOL Neo 1.2: the INSPECT statement"
         ),
         "{}",
         err(&o)

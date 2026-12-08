@@ -17,7 +17,7 @@ test in this repository: the programs are not copied here.
   They were not run: nine read VSAM data sets, which neither GnuCOBOL
   nor the reference interpreter reads, and the other two call routines
   of the mainframe (MVSWAIT, CEEDAYS). (CSUTLDTC and CBACT01C are read
-  since 2026-12-06, and by no release yet: 1.1.1 reads nine.)
+  since 1.2.0; 1.1.1 reads nine.)
 - The other 8 stop at: USAGE COMP-5 (3; they are IMS programs, and
   the ENTRY statement and the calls of DL/I come next), a RECORD KEY
   that is not an item of the record of its file but of WORKING-STORAGE

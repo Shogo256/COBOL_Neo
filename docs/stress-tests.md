@@ -2,7 +2,7 @@
 # Stress tests
 
 `tests/stress.rs` runs at three strengths (`COBNEO_STRESS=weak`, the
-default; `medium`; `strong`). All three were run on 2026-12-06 and pass.
+default; `medium`; `strong`). All three were run on 2026-12-08 and pass.
 
 | | weak | medium | strong |
 |---|---|---|---|

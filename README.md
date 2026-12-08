@@ -14,13 +14,10 @@ the places where COBOL lets a mistake through without a word, and writes
 plain COBOL: the same names, laid out to be read, with nothing of COBOL
 Neo's needed to run it.
 
-This is version 1.1.1, with what has been read since and is in no
-release yet, the first steps of 1.2: literals in hexadecimal notation,
-OCCURS DEPENDING ON, LENGTH OF in a MOVE, and files of records of
-varying length. It covers a part of COBOL, and that
-part is still narrower than most COBOL in use: of the 19 batch
-programs of one public application, it reads eleven
-([Real programs](docs/real-programs.md); 1.1.1 reads nine).
+This is version 1.2.0. It covers a part of COBOL, and that part is
+still narrower than most COBOL in use: of the 19 batch programs of one
+public application, it reads eleven
+([Real programs](docs/real-programs.md)).
 Anything outside it is refused with its line, never passed through
 unread.
 It has been verified with GnuCOBOL 3.2 only. **It has not been run against
@@ -230,7 +227,7 @@ cryptography. See [docs/cbom.md](docs/cbom.md).
 
 ## Verification
 
-Measured on 2026-12-06 on Linux x86-64 with GnuCOBOL 3.2.0: `cargo test`
+Measured on 2026-12-08 on Linux x86-64 with GnuCOBOL 3.2.0: `cargo test`
 runs 321 tests, and all pass. Without GnuCOBOL on the path (and
 cyclonedx-cli, for one test) the tests that need them fail; they do not
 skip. Both are in `shell.nix`.

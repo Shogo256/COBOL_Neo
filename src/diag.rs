@@ -119,7 +119,12 @@ impl Diag {
             line,
             sev: Sev::Error,
             code: UNSUPPORTED,
-            msg: format!("unsupported in COBOL Neo 1.1: {}", what.into()),
+            msg: format!(
+                "unsupported in COBOL Neo {}.{}: {}",
+                env!("CARGO_PKG_VERSION_MAJOR"),
+                env!("CARGO_PKG_VERSION_MINOR"),
+                what.into()
+            ),
             fix: String::new(),
             file: None,
             copied_at: None,

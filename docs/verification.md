@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-only -->
 # Verification
 
-Measured on 2026-12-06, Linux x86-64, rustc 1.99.1, `cobc (GnuCOBOL) 3.2.0`
+Measured on 2026-12-08, Linux x86-64, rustc 1.99.1, `cobc (GnuCOBOL) 3.2.0`
 with `-std=default -fbinary-size=2-4-8`, cyclonedx-cli 0.30.0.
 `cargo test` runs 321 tests; all
 pass.

@@ -51,8 +51,8 @@ the error comes a line or more later, and names the line that was cut.
   (Language Reference, "Basic alphanumeric literals"). A longer one,
   continued over lines or not, is refused with the line it begins on,
   as the IBM compiler refuses it; GnuCOBOL 3.2 takes one of 300
-  without a word (measured on 2026-12-08). In no release yet: 1.1.1
-  takes it as well.
+  without a word (measured on 2026-12-08). Refused since 1.2.0; 1.1.1
+  takes it.
 - **Literals in hexadecimal notation**, `X"C1C2"` and `X'C1C2'`, the
   X and the digits in either case: an alphanumeric literal of the
   bytes written, two digits to each. It is read wherever an
@@ -114,8 +114,8 @@ the error comes a line or more later, and names the line that was cut.
   else (in arithmetic, in a condition, displayed, as an argument);
   moved to an item that is not numeric; of an item with subscripts or
   reference modification; of RETURN-CODE.
-  These two, and the literals in hexadecimal notation above, are in no
-  release yet: 1.1.1 refuses them.
+  These two, and the literals in hexadecimal notation above, are read
+  since 1.2.0; 1.1.1 refuses them.
 - **Binary items.** BINARY, COMP, COMPUTATIONAL, COMP-4 and
   COMPUTATIONAL-4 are one usage. An item of 1 to 4 digits is two bytes,
   of 5 to 9 four, of 10 to 18 eight, the high-order byte first, negative
@@ -197,8 +197,8 @@ the error comes a line or more later, and names the line that was cut.
   without DEPENDING ON, RECORD CONTAINS n TO m, and records of
   different lengths under one FD; such records in a LINE SEQUENTIAL or
   an indexed file; an UNTRUSTED record of such a file; an item with
-  too few digits for the most; RECORDING MODE U and S. In no release
-  yet.
+  too few digits for the most; RECORDING MODE U and S. Read since
+  1.2.0; 1.1.1 refuses RECORDING MODE V and RECORD IS VARYING.
 - **Statements.** MOVE; COMPUTE (+ - * / and parentheses); ADD,
   SUBTRACT, MULTIPLY and DIVIDE with TO, FROM, BY, INTO, GIVING,
   REMAINDER, ROUNDED (and ROUNDED MODE IS ...), ON SIZE ERROR; IF;

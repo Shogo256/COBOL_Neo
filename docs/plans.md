@@ -12,8 +12,8 @@
   theorem about all programs (that the analysis is sound), which needs
   the semantics written out in it first; that is not started, and is not
   planned before the language stops moving.
-- **1.2.** What a look at real programs shows is missing. Read already
-  (2026-12-06 to 2026-12-08; in no release yet): literals in
+- **1.2.** What a look at real programs shows is missing. Read in
+  1.2.0: literals in
   hexadecimal notation, OCCURS DEPENDING ON for a table that is the
   last of its record, LENGTH OF in a MOVE, and a sequential file of
   records of varying length, written and read (under IBM's default
