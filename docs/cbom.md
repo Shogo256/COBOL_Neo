@@ -44,5 +44,4 @@ one with none, and one over two sources all pass, and a BOM with a
 primitive the schema does not know is refused. The tool is used by the
 tests only; `cobneo` depends on nothing.
 
-COBOL Neo implements no cryptography; a CRYPTO statement and its
-expansion to ICSF and PKCS #11 are planned for 1.2.
+COBOL Neo implements no cryptography.

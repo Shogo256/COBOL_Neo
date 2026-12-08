@@ -209,7 +209,8 @@ branch. Neither has been answered yet.
     the record (a packed 123 is X"123C"), so the difference is older
     than what found it: literals in hexadecimal notation, read since
     2026-12-06, with which every byte was written to a file that day.
-    Translated as written, with no note.
+    Translated as written. Since 2026-12-08 a note stands at the first
+    packed or binary item of a record of a LINE SEQUENTIAL file.
 21. A group of no length, compared with ZERO. A table of OCCURS
     DEPENDING ON whose object is zero leaves the group above it with
     no character. The Language Reference gives a figurative constant
@@ -270,15 +271,31 @@ branch. Neither has been answered yet.
     every WRITE was refused, then read back. Translated as written;
     the generated programs write a record before they read such a file
     back.
+25. REWRITE of a record of a file of records of varying length that is
+    shorter than the record description, at the length it has (a
+    record of 4 characters, read and rewritten with the item at 4, in a
+    file `FROM 3 TO 6` whose record is `PIC X(6)`). The Language
+    Reference has 44 only where "the record was not the same size as
+    the record being replaced", and so the interpreter rewrites it.
+    GnuCOBOL 3.2 rewrites only a record as long as the record
+    description, and gives 44 for a shorter one, at its own length or
+    not. Where both refuse they give the same status, in the same
+    order: 49 for a file not open I-O, then 43 with no READ just
+    before (a REWRITE that failed counts as one in between), then 44.
+    Found on 2026-12-08, the day such records were first rewritten.
+    Translated as written; a note stands at each REWRITE of such a
+    file.
 
-The last sixteen are translated as they are written, so there a
+The last seventeen are translated as they are written, so there a
 translation under GnuCOBOL does what GnuCOBOL does, and the generated
 tests keep away from the ninth to the eleventh and from the thirteenth
 on (of the twenty-third, by showing what a READ found, never the
-status it gave). For the fourteenth to the eighteenth a note,
-`NEO-GNUCOBOL`, stands at each item of such a PICTURE, for the
-twenty-second at the WRITE, and for the twenty-third at the FD. Of
-the sixteen, the tenth and the
+status it gave; of the twenty-fifth, by rewriting only records of
+eight characters, the length of the description). For the fourteenth
+to the eighteenth a note, `NEO-GNUCOBOL`, stands at each item of such
+a PICTURE, for the twentieth at a packed or binary item, for the
+twenty-second at the WRITE, for the twenty-third at the FD, and for
+the twenty-fifth at the REWRITE. Of the seventeen, the tenth and the
 sixteenth have been reported from here (#1314 and #1315), and the
 fifteenth GnuCOBOL has from another (their #1278).
 

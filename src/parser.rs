@@ -3911,15 +3911,6 @@ impl P {
                                 "OPEN I-O on a LINE SEQUENTIAL file",
                             ));
                         }
-                        if mode == OpenMode::IO && self.prog.files[f].varying.is_some() {
-                            return Err(Diag::unsupported(
-                                line,
-                                format!(
-                                    "OPEN I-O of {}, a file of records of varying length (such a file is read or written, and REWRITE of its records is not read)",
-                                    self.prog.files[f].name
-                                ),
-                            ));
-                        }
                         list.push((mode, f));
                         any = true;
                     }
@@ -4068,12 +4059,6 @@ impl P {
                             return Err(Diag::unsupported(
                                 line,
                                 "REWRITE on a LINE SEQUENTIAL file",
-                            ));
-                        }
-                        if self.prog.files[f].varying.is_some() {
-                            return Err(Diag::unsupported(
-                                line,
-                                "REWRITE on a file of records of varying length",
                             ));
                         }
                     }

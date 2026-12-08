@@ -543,6 +543,44 @@ pub fn check_with(p: &Program, options: &Options) -> Analysis {
             copied_at: None,
         });
     }
+    // A packed or binary item in a record of a LINE SEQUENTIAL file: its
+    // bytes are a number, and not characters.
+    for fd in &p.files {
+        if !fd.line_sequential {
+            continue;
+        }
+        let first = fd
+            .records
+            .iter()
+            .flat_map(|&r| {
+                let mut all = p.descendants(r);
+                all.push(r);
+                all
+            })
+            .filter(|&i| {
+                let it = &p.items[i];
+                it.children.is_empty()
+                    && it.is_num()
+                    && matches!(it.usage, Usage::Comp3 | Usage::Binary)
+            })
+            .min_by_key(|&i| p.items[i].line);
+        let Some(i) = first else { continue };
+        let it = &p.items[i];
+        diags.push(Diag {
+            line: it.line,
+            sev: Sev::Note,
+            code: GNUCOBOL,
+            msg: format!(
+                "{} is {} in a record of the LINE SEQUENTIAL file {}: its bytes are a number, not characters, and many values have a byte below a space. GnuCOBOL 3.2 does not WRITE a record with such a byte (status 71) unless it is run with COB_LS_VALIDATE=false, and reads one with status 09. Under any compiler a byte that is the newline character (X\"0A\" here, X\"15\" on z/OS) ends the line when the file is read, and spaces at the end of a record are not written",
+                it.name,
+                if it.usage == Usage::Comp3 { "packed" } else { "binary" },
+                fd.name
+            ),
+            fix: "keep such numbers in a sequential file, or move them to items of USAGE DISPLAY for the line".to_string(),
+            file: None,
+            copied_at: None,
+        });
+    }
     // A file of records of varying length that is read, whose records can
     // be shorter than the record description.
     for (f, fd) in p.files.iter().enumerate() {
@@ -4217,7 +4255,30 @@ impl<'a> C<'a> {
                         _ => self.read(rec, &st, sid, true, Use::Other),
                     },
                 }
-                if let (Some(v), Some(len)) = (&varying, &length) {
+                let rewrite = matches!(s.kind, S::Rewrite { .. });
+                if let (Some(v), true) = (&varying, rewrite) {
+                    // GnuCOBOL 3.2 rewrites a record of varying length
+                    // only where it is as long as the record description.
+                    let size = self.p.files[f_of(self.p, rec)].rec_size;
+                    if v.min < size {
+                        let d = Diag {
+                            line: s.line,
+                            sev: Sev::Note,
+                            code: GNUCOBOL,
+                            msg: format!(
+                                "REWRITE {}: a record as long as the record it replaces is rewritten, and one shorter than the record description ({} characters) can be. GnuCOBOL 3.2 rewrites only a record of {} characters, and refuses a shorter one with 44",
+                                rec.text, size, size
+                            ),
+                            fix: String::new(),
+                            file: None,
+                            copied_at: None,
+                        };
+                        if !self.diags.contains(&d) {
+                            self.diags.push(d);
+                        }
+                    }
+                }
+                if let (Some(v), Some(len), false) = (&varying, &length, rewrite) {
                     // GnuCOBOL 3.2 writes a record of more than the most
                     // at the most, where the Language Reference has
                     // status 44 and no record.
@@ -4909,6 +4970,14 @@ fn some<'a>(b: &'a Option<Vec<Stmt>>, out: &mut Vec<&'a Vec<Stmt>>) {
 }
 
 /// The statement lists nested in a statement.
+/// The file whose record a reference names.
+fn f_of(p: &Program, r: &Ref) -> usize {
+    match p.items[r.item].section {
+        Section::File(f) => f,
+        _ => unreachable!("WRITE and REWRITE name a record of a file"),
+    }
+}
+
 /// True when a statement among these, or among those inside them, is a
 /// READ of the file.
 fn reads_file(stmts: &[Stmt], f: usize) -> bool {

@@ -2561,10 +2561,21 @@ fn varying_file(l: &mut Vec<String>, seed: u64) {
             a("01  V-KEEP PIC X(8)."),
         ],
     );
+    let read_back = r.chance(80);
+    // Some open it I-O, and rewrite the records of eight characters,
+    // which GnuCOBOL rewrites too (a shorter one it refuses: the
+    // twenty-fifth of the differences). Their first record is one of
+    // eight, and their first READ rewrites what it reads.
+    let io = read_back && r.chance(40);
     let mut block = vec![
         b("OPEN OUTPUT V-F"),
         b("IF FS3 NOT = \"00\" DISPLAY \"V OPEN \" FS3 END-IF"),
     ];
+    if io {
+        block.push(b("MOVE 8 TO VLEN"));
+        block.push(b("WRITE V-REC FROM \"zzzzzzzz\""));
+        block.push(b("DISPLAY \"V WRITE \" FS3"));
+    }
     for _ in 0..1 + r.below(3) {
         match r.below(5) {
             0 | 1 => block.push(b("MOVE \"ABCDEFGH\" TO V-REC")),
@@ -2582,8 +2593,7 @@ fn varying_file(l: &mut Vec<String>, seed: u64) {
         }
         block.push(b("DISPLAY \"V WRITE \" FS3"));
     }
-    let read_back = r.chance(80);
-    if read_back {
+    if read_back && !io {
         // One record surely written: GnuCOBOL 3.2 does not open for input
         // a file that every WRITE of the run left empty (the
         // twenty-fourth of the differences).
@@ -2594,11 +2604,25 @@ fn varying_file(l: &mut Vec<String>, seed: u64) {
     block.push(b("CLOSE V-F"));
     block.push(b("IF FS3 NOT = \"00\" DISPLAY \"V CLOSE \" FS3 END-IF"));
     if read_back {
-        block.push(b("OPEN INPUT V-F"));
+        block.push(b(if io { "OPEN I-O V-F" } else { "OPEN INPUT V-F" }));
         block.push(b("DISPLAY \"V INPUT \" FS3"));
-        for _ in 0..1 + r.below(4) {
+        for k in 0..1 + r.below(4) {
             let found = "IF FS3 = \"00\" OR FS3 = \"04\"";
-            match r.below(7) {
+            let choice = if io && (k == 0 || r.chance(30)) {
+                7
+            } else {
+                r.below(7)
+            };
+            match choice {
+                7 => {
+                    block.push(b("READ V-F"));
+                    block.push(b("IF (FS3 = \"00\" OR FS3 = \"04\") AND VLEN = 8"));
+                    if r.chance(50) {
+                        block.push(b("    MOVE \"RSTUVWXY\" TO V-REC"));
+                    }
+                    block.push(b("    REWRITE V-REC"));
+                    block.push(b("    DISPLAY \"V REWRITE \" FS3 END-IF"));
+                }
                 0 | 1 => {
                     block.push(b("READ V-F"));
                     block.push(b(found));
@@ -2666,9 +2690,9 @@ fn what_a_run_does_with_files_the_checks_have_reported() {
     // Programs that write a file of records of varying length, and
     // WRITEs of it answered with 44 (a length the file has not).
     let (mut varying, mut refused_lengths) = (0u64, 0u64);
-    // Programs that read such a file back, and records read shorter than
-    // eight ("04" here, "00" under GnuCOBOL).
-    let (mut read_back, mut short_reads) = (0u64, 0u64);
+    // Programs that read such a file back, records read shorter than
+    // eight ("04" here, "00" under GnuCOBOL), and records rewritten.
+    let (mut read_back, mut short_reads, mut rewritten) = (0u64, 0u64, 0u64);
     // Statements whose status is handed on or shown in the next line,
     // where others test it.
     let mut handed = 0u64;
@@ -2733,7 +2757,8 @@ fn what_a_run_does_with_files_the_checks_have_reported() {
         let run = cobol_neo::interp::run_limited(&built.lowered, &dir, 200_000);
         let shown = String::from_utf8_lossy(&run.stdout);
         refused_lengths += shown.matches("V WRITE 44").count() as u64;
-        read_back += src.contains("OPEN INPUT V-F") as u64;
+        read_back += (src.contains("OPEN INPUT V-F") || src.contains("OPEN I-O V-F")) as u64;
+        rewritten += shown.matches("V REWRITE 00").count() as u64;
         short_reads += shown
             .lines()
             .filter_map(|l| l.strip_prefix("V GOT "))
@@ -2818,7 +2843,7 @@ fn what_a_run_does_with_files_the_checks_have_reported() {
          of {} programs that go by a switch set from a result, {} had nothing for NEO5 to report; \
          {} statuses were handed on or shown and not tested, and none of those was reported; \
          {} programs write a file of records of varying length, and {} WRITEs of it were answered with 44; \
-         {} read it back, and {} records read were shorter than their description",
+         {} read it back, {} records read were shorter than their description, and {} were rewritten",
         s.name,
         programs,
         start.elapsed().as_secs_f64(),
@@ -2832,7 +2857,8 @@ fn what_a_run_does_with_files_the_checks_have_reported() {
         varying,
         refused_lengths,
         read_back,
-        short_reads
+        short_reads,
+        rewritten
     );
     assert!(
         unset > 0
@@ -2844,7 +2870,8 @@ fn what_a_run_does_with_files_the_checks_have_reported() {
             && varying > 0
             && refused_lengths > 0
             && read_back > 0
-            && short_reads > 0,
+            && short_reads > 0
+            && rewritten > 0,
         "the generator should reach every kind of run"
     );
 }

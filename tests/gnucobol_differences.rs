@@ -1458,3 +1458,176 @@ fn a_file_of_varying_records_is_opened_otherwise_by_gnucobol() {
     assert_eq!(r, "INPUT 00\nREAD 10\n");
     assert_eq!(g, r);
 }
+
+/// The twentieth difference as a program meets it: a packed number in a
+/// record of a LINE SEQUENTIAL file. 123 packed is X"123C", and X"12" is
+/// below a space: GnuCOBOL 3.2 does not write the record (71), and the
+/// interpreter does (00). A note stands at the item.
+#[test]
+fn a_packed_item_in_a_line_of_text_gets_a_note() {
+    let src = "\
+\x20      IDENTIFICATION DIVISION.
+       PROGRAM-ID. DIFFERS.
+       ENVIRONMENT DIVISION.
+       INPUT-OUTPUT SECTION.
+       FILE-CONTROL.
+           SELECT F ASSIGN TO \"f.txt\"
+               ORGANIZATION IS LINE SEQUENTIAL
+               FILE STATUS IS FS.
+       DATA DIVISION.
+       FILE SECTION.
+       FD  F.
+       01  REC.
+           05  R-NAME          PIC X(4).
+           05  R-AMOUNT        PIC S9(3) COMP-3.
+           05  R-COUNT         PIC 9(4) BINARY.
+       WORKING-STORAGE SECTION.
+       01  FS                  PIC XX.
+       PROCEDURE DIVISION.
+       MAIN-PARA.
+           OPEN OUTPUT F.
+           DISPLAY \"OPEN \" FS.
+           MOVE \"ABCD\" TO R-NAME.
+           MOVE 123 TO R-AMOUNT.
+           MOVE 100 TO R-COUNT.
+           WRITE REC.
+           DISPLAY \"WRITE \" FS.
+           CLOSE F.
+           DISPLAY \"CLOSE \" FS.
+           STOP RUN.
+";
+    let name = "differs-packed-line";
+    let built = cobol_neo::build(src, name, Level::Warn).unwrap_or_else(|d| panic!("{:#?}", d));
+    let notes: Vec<&cobol_neo::diag::Diag> = built
+        .diags
+        .iter()
+        .filter(|d| d.code == cobol_neo::diag::GNUCOBOL)
+        .collect();
+    assert_eq!(notes.len(), 1, "{:#?}", built.diags);
+    assert_eq!(notes[0].line, 14, "the first such item: {:#?}", notes);
+    assert!(
+        notes[0]
+            .msg
+            .starts_with("R-AMOUNT is packed in a record of the LINE SEQUENTIAL file F"),
+        "{}",
+        notes[0].msg
+    );
+    let dir = common::workdir(name);
+    let (rd, gd) = (dir.join("reference"), dir.join("gnucobol"));
+    std::fs::create_dir_all(&rd).unwrap();
+    std::fs::create_dir_all(&gd).unwrap();
+    let r = common::run_reference(&built.lowered, &rd, &[]);
+    let g = common::run_cobol(&built.output.cobol, &gd, &[]);
+    assert_eq!(
+        String::from_utf8_lossy(&r.stdout),
+        "OPEN 00\nWRITE 00\nCLOSE 00\n"
+    );
+    assert_eq!(r.files["f.txt"], b"ABCD\x12\x3C\x00\x64\n");
+    assert_eq!(
+        String::from_utf8_lossy(&g.stdout),
+        "OPEN 00\nWRITE 71\nCLOSE 00\n",
+        "GnuCOBOL does this as it did in 3.2"
+    );
+    // The same record in a sequential file: no note.
+    let plain = src.replace("               ORGANIZATION IS LINE SEQUENTIAL\n", "");
+    let built = cobol_neo::build(&plain, name, Level::Warn).unwrap();
+    assert!(!built
+        .diags
+        .iter()
+        .any(|d| d.code == cobol_neo::diag::GNUCOBOL));
+}
+
+/// REWRITE of a record of a file of records of varying length that is
+/// shorter than the record description, at the length it has. The
+/// Language Reference has 44 only where "the record was not the same
+/// size as the record being replaced"; so the interpreter rewrites it.
+/// GnuCOBOL 3.2 rewrites only a record as long as the record
+/// description, and refuses a shorter one with 44 even at its own
+/// length. Where both refuse, they give the same status: 49 for a file
+/// not open I-O, 43 with no READ just before (or after a REWRITE that
+/// failed), 44 for another length. A note stands at each REWRITE of
+/// such a file.
+#[test]
+fn a_record_shorter_than_its_description_is_not_rewritten_by_gnucobol() {
+    let src = "\
+\x20      IDENTIFICATION DIVISION.
+       PROGRAM-ID. DIFFERS.
+       ENVIRONMENT DIVISION.
+       INPUT-OUTPUT SECTION.
+       FILE-CONTROL.
+           SELECT F ASSIGN TO \"f.dat\"
+               ORGANIZATION IS SEQUENTIAL
+               FILE STATUS IS FS.
+       DATA DIVISION.
+       FILE SECTION.
+       FD  F
+           RECORD IS VARYING IN SIZE FROM 3 TO 6 DEPENDING ON LEN.
+       01  REC                 PIC X(6).
+       WORKING-STORAGE SECTION.
+       01  FS                  PIC XX.
+       01  LEN                 PIC 9(2) VALUE 0.
+       PROCEDURE DIVISION.
+       MAIN-PARA.
+           REWRITE REC.
+           DISPLAY \"CLOSED \" FS.
+           OPEN I-O F.
+           REWRITE REC.
+           DISPLAY \"NO READ \" FS.
+           READ F.
+           MOVE \"wxyz\" TO REC.
+           REWRITE REC.
+           DISPLAY \"FOUR AT FOUR \" FS.
+           READ F.
+           MOVE 4 TO LEN.
+           REWRITE REC.
+           DISPLAY \"THREE AT FOUR \" FS.
+           REWRITE REC.
+           DISPLAY \"AGAIN \" FS.
+           READ F.
+           REWRITE REC FROM \"uvwxyz\".
+           DISPLAY \"SIX AT SIX \" FS.
+           CLOSE F.
+           STOP RUN.
+";
+    let mut data: Vec<u8> = Vec::new();
+    for r in [&b"ABCD"[..], b"EFG", b"HIJKLM"] {
+        data.extend_from_slice(&(r.len() as u16).to_be_bytes());
+        data.extend_from_slice(&[0, 0]);
+        data.extend_from_slice(r);
+    }
+    let name = "differs-short-rewrite";
+    let built = cobol_neo::build(src, name, Level::Warn).unwrap_or_else(|d| panic!("{:#?}", d));
+    let notes = built
+        .diags
+        .iter()
+        .filter(|d| d.code == cobol_neo::diag::GNUCOBOL && d.msg.starts_with("REWRITE REC"))
+        .count();
+    assert_eq!(notes, 6, "one at each REWRITE: {:#?}", built.diags);
+    let dir = common::workdir(name);
+    let (rd, gd) = (dir.join("reference"), dir.join("gnucobol"));
+    std::fs::create_dir_all(&rd).unwrap();
+    std::fs::create_dir_all(&gd).unwrap();
+    let inputs: [(&str, &[u8]); 1] = [("f.dat", &data)];
+    let r = common::run_reference(&built.lowered, &rd, &inputs);
+    let g = common::run_cobol(&built.output.cobol, &gd, &inputs);
+    assert_eq!(
+        String::from_utf8_lossy(&r.stdout),
+        "CLOSED 49\nNO READ 43\nFOUR AT FOUR 00\nTHREE AT FOUR 44\nAGAIN 43\nSIX AT SIX 00\n"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&g.stdout),
+        "CLOSED 49\nNO READ 43\nFOUR AT FOUR 44\nTHREE AT FOUR 44\nAGAIN 43\nSIX AT SIX 00\n",
+        "GnuCOBOL does this as it did in 3.2"
+    );
+    let file = |recs: &[&[u8]]| {
+        let mut out = Vec::new();
+        for r in recs {
+            out.extend_from_slice(&(r.len() as u16).to_be_bytes());
+            out.extend_from_slice(&[0, 0]);
+            out.extend_from_slice(r);
+        }
+        out
+    };
+    assert_eq!(r.files["f.dat"], file(&[b"wxyz", b"EFG", b"uvwxyz"]));
+    assert_eq!(g.files["f.dat"], file(&[b"ABCD", b"EFG", b"uvwxyz"]));
+}

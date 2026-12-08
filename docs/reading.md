@@ -46,6 +46,13 @@ the error comes a line or more later, and names the line that was cut.
   (PACKED-DECIMAL) and BINARY (COMP, COMP-4), also on a group. VALUE.
   OCCURS n TIMES, nested, and OCCURS DEPENDING ON (see below).
   REDEFINES. Qualification with OF and IN.
+- **Alphanumeric literals** of 1 to 160 bytes: "The maximum length of
+  an alphanumeric literal is 160 bytes. The minimum length is 1 byte"
+  (Language Reference, "Basic alphanumeric literals"). A longer one,
+  continued over lines or not, is refused with the line it begins on,
+  as the IBM compiler refuses it; GnuCOBOL 3.2 takes one of 300
+  without a word (measured on 2026-12-08). In no release yet: 1.1.1
+  takes it as well.
 - **Literals in hexadecimal notation**, `X"C1C2"` and `X'C1C2'`, the
   X and the digits in either case: an alphanumeric literal of the
   bytes written, two digits to each. It is read wherever an
@@ -139,7 +146,7 @@ the error comes a line or more later, and names the line that was cut.
   executed": a WRITE writes that many characters of the record, from
   its first, and with FROM all of the record is moved to before. A
   length below the least or above the most writes nothing, and the
-  FILE STATUS is 44. Such a file is opened OUTPUT, EXTEND or INPUT. To
+  FILE STATUS is 44. Such a file is opened OUTPUT, EXTEND, INPUT or I-O. To
   the checks a WRITE reads the item, and as many characters of the
   record as the item can say (NEO5 where some of them have no value).
   A READ puts the next record into the record area as far as it goes
@@ -171,13 +178,22 @@ the error comes a line or more later, and names the line that was cut.
   it. Once the item is stored into, it says nothing of the record.
   A file that is not records each after its length is not opened: the
   status is 39.
+  REWRITE, in a file opened I-O, replaces the record last read with as
+  many characters of the record area as the item says. That length
+  must be the length of the record replaced, and lie within the least
+  and the most; else the status is 44, "an attempt was made to rewrite
+  a record to a file and the record was not the same size as the
+  record being replaced", and nothing changes. With no READ that found
+  a record just before (a REWRITE that failed counts as a statement in
+  between) the status is 43. To the checks a REWRITE reads what a WRITE
+  reads.
   In the file each record has its length before it, in two bytes with
   the high-order byte first, and two bytes of zero: that is how
   GnuCOBOL lays such a file out, and the interpreter with it. It is
   not a data set of z/OS, where each record and each block of
   recording mode V has a field of four bytes that "are not available
   to you".
-  Not read: OPEN I-O and REWRITE of such a file; RECORD IS VARYING
+  Not read: RECORD IS VARYING
   without DEPENDING ON, RECORD CONTAINS n TO m, and records of
   different lengths under one FD; such records in a LINE SEQUENTIAL or
   an indexed file; an UNTRUSTED record of such a file; an item with

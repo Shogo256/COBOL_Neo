@@ -3,7 +3,7 @@
       * long as an item says, from the least to the most the file has.
       * A length the file has not is answered by status 44, and no
       * record is written. Then each record is read back as long as it
-      * is.
+      * is, and the one of the most characters rewritten.
        IDENTIFICATION DIVISION.
        PROGRAM-ID. VARYING-RECORDS.
        ENVIRONMENT DIVISION.
@@ -84,6 +84,23 @@
                END-READ
            END-PERFORM.
            IF FS = "10" DISPLAY "THE END" ELSE DISPLAY "READ " FS.
+           CLOSE LOG-F.
+           DISPLAY "CLOSE " FS.
+      * Rewritten at the length it has: the record of twelve. (One
+      * shorter than its description GnuCOBOL does not rewrite.)
+           OPEN I-O LOG-F.
+           DISPLAY "I-O " FS.
+           PERFORM UNTIL FS NOT = "00" AND FS NOT = "04"
+               READ LOG-F
+                   AT END DISPLAY "AT END"
+                   NOT AT END
+                       IF REC-LEN = 12
+                           MOVE "abcdefghijkl" TO LOG-REC
+                           REWRITE LOG-REC
+                           DISPLAY "REWRITE " FS
+                       END-IF
+               END-READ
+           END-PERFORM.
            CLOSE LOG-F.
            DISPLAY "CLOSE " FS.
            STOP RUN.

@@ -155,9 +155,7 @@ fn what_is_not_read_of_such_files_is_refused() {
     // (the SELECT clauses, the FD clauses, statements, the code, what
     // the message says).
     let seq = "ORGANIZATION IS SEQUENTIAL";
-    let cases: [(&str, &str, &str, &str, &str); 19] = [
-        (seq, VARYING, "OPEN I-O F", UNSUPPORTED, "OPEN I-O of F, a file of records of varying length"),
-        (seq, VARYING, "REWRITE REC", UNSUPPORTED, "REWRITE on a file of records of varying length"),
+    let cases: [(&str, &str, &str, &str, &str); 17] = [
         (
             seq,
             "RECORD IS VARYING IN SIZE FROM 2 TO 8",
@@ -523,4 +521,94 @@ fn a_file_that_is_not_records_of_varying_length_is_not_opened() {
             data
         );
     }
+}
+
+#[test]
+fn a_record_is_rewritten_at_the_length_it_has() {
+    // Records of 4, 3, 8 and 2 characters. Each is read and rewritten:
+    // at the length it has; at another length (44); with no READ just
+    // before, and after a REWRITE that failed (43); past the most (44).
+    let body = "\
+\x20          OPEN I-O F.
+           DISPLAY \"I-O \" FS.
+           REWRITE REC.
+           DISPLAY \"NO READ \" FS.
+           READ F.
+           MOVE \"wxyz\" TO REC.
+           REWRITE REC.
+           DISPLAY \"AS LONG \" FS \" \" LEN.
+           READ F.
+           MOVE 4 TO LEN.
+           REWRITE REC FROM \"pqrs\".
+           DISPLAY \"LONGER \" FS.
+           REWRITE REC.
+           DISPLAY \"AGAIN \" FS.
+           READ F.
+           MOVE 9 TO LEN.
+           REWRITE REC.
+           DISPLAY \"PAST THE MOST \" FS.
+           READ F.
+           REWRITE REC FROM \"jk\".
+           DISPLAY \"FROM \" FS \" \" LEN.
+           CLOSE F.
+           DISPLAY \"CLOSE \" FS.
+";
+    let src = program("ORGANIZATION IS SEQUENTIAL", VARYING, "", body);
+    let b = build(&src, "t.cbl", Level::Warn).unwrap();
+    // A note for GnuCOBOL at each REWRITE: it rewrites only records of
+    // the record description's length.
+    let rewrites: Vec<u32> = src
+        .lines()
+        .enumerate()
+        .filter(|(_, l)| l.contains("REWRITE REC"))
+        .map(|(n, _)| n as u32 + 1)
+        .collect();
+    let noted: Vec<u32> = b
+        .diags
+        .iter()
+        .filter(|d| d.code == GNUCOBOL && d.msg.starts_with("REWRITE REC"))
+        .map(|d| d.line)
+        .collect();
+    assert_eq!(noted, rewrites);
+    let dir = common::workdir("varying_rewrite");
+    std::fs::write(
+        dir.join("f.dat"),
+        records(&[b"ABCD", b"EFG", b"HIJKLMNO", b"PQ"]),
+    )
+    .unwrap();
+    let run = cobol_neo::interp::run(&b.lowered, &dir);
+    assert!(run.error.is_none(), "{:?}", run.error);
+    assert_eq!(
+        String::from_utf8_lossy(&run.stdout),
+        "I-O 00\nNO READ 43\nAS LONG 00 04\nLONGER 44\nAGAIN 43\nPAST THE MOST 44\nFROM 00 02\nCLOSE 00\n"
+    );
+    assert_eq!(
+        std::fs::read(dir.join("f.dat")).unwrap(),
+        records(&[b"wxyz", b"EFG", b"HIJKLMNO", b"jk"])
+    );
+    // To the checks a REWRITE reads the length and as much of the record
+    // as it says, as a WRITE does.
+    let neo5: Vec<u32> = b
+        .diags
+        .iter()
+        .filter(|d| d.code == "NEO5")
+        .map(|d| d.line)
+        .collect();
+    // Before any READ the length and the record have no value. After the
+    // first READ, whose status is not looked at, the length has none at
+    // the end of the file (an unsuccessful READ leaves it as it was),
+    // for the REWRITE and for the DISPLAY after it. Past the most, the
+    // length no longer says what the READ put there.
+    assert_eq!(
+        neo5,
+        [
+            rewrites[0],
+            rewrites[0],
+            rewrites[1],
+            rewrites[1] + 1,
+            rewrites[4]
+        ],
+        "{:#?}",
+        b.diags
+    );
 }

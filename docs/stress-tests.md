@@ -28,7 +28,7 @@ default; `medium`; `strong`). All three were run on 2026-12-06 and pass.
   reference interpreter panic. The damage includes COPY statements,
   with and without REPLACING, of copybooks that are sound, damaged,
   missing, or copy themselves, and literals in hexadecimal notation,
-  sound and not. At strong: 47,988 translated, 352,012
+  sound and not. At strong: 47,972 translated, 352,028
   refused, 0 panics.
 - **Soundness.** The reference interpreter records what a run does:
   stores that drop digits, reads of storage never set, FILE STATUS left
@@ -111,25 +111,31 @@ default; `medium`; `strong`). All three were run on 2026-12-06 and pass.
   it lies in, of one of its characters), and some store into it or read
   what lies beside it, which is no look: a status read in the line
   after the statement that set it must not be reported. At strong,
-  11,653 such reads and 27,400 statuses left unread were seen in 10,000
+  10,492 such reads and 27,400 statuses left unread were seen in 10,000
   programs, and every one had been reported; 3,971 statuses were handed
   on or shown and none of those was reported; of the 1,621 programs
-  that go by a switch set from a result, 341 had nothing for NEO5 to
+  that go by a switch set from a result, 383 had nothing for NEO5 to
   report. About half of the programs (4,944) also write a file of
   records of varying length, two to eight characters as an item says,
   before anything else: the record set whole, in part or not at all,
   the item to a number from none to eight or not at all, every status
   shown. A WRITE reads the item and that much of the record, and what
-  of them had no value is among the reads above; 2,691 WRITEs were
+  of them had no value is among the reads above; 2,325 WRITEs were
   answered with 44, a length the file has not; and where such a
   program was also run by GnuCOBOL (200 of the 10,000 were, with this
   file or without), the file it leaves is the same, byte for byte.
-  Most of them (3,953) then write one record more and read the file
+  Most of them (3,956) then write one record more and read the file
   back, using the record as long as its length says, whole, whole
-  under "00" alone, after the length was changed, and by INTO; 4,739
+  under "00" alone, after the length was changed, and by INTO; 3,407
   records read were shorter than their description, which is "04"
   here and "00" under GnuCOBOL, so what is shown goes by "00 or 04"
-  and never by the status alone. Every read past a length was among
+  and never by the status alone. Some open it I-O and rewrite what
+  they read where it has the eight characters of the description
+  (1,729 records rewritten); a shorter record GnuCOBOL does not
+  rewrite (the twenty-fifth of the differences), which
+  `tests/varying.rs` and `tests/gnucobol_differences.rs` hold to, and
+  where a REWRITE at another length was taken to succeed, those two
+  caught it and this test did not. Every read past a length was among
   the reads above, and reported. Two changes that make the writing
   wrong were tried, and this test
   caught both at weak, as `tests/varying.rs` did: a WRITE taken to
@@ -198,9 +204,9 @@ default; `medium`; `strong`). All three were run on 2026-12-06 and pass.
   and the same run with the same events seen at the same lines; or be
   refused for the same reason at the same line. (The message of a
   generated subscript check names its line, and so differs: `44` whole,
-  `8 of CUT3` cut.) At strong, 20,000 programs were cut into 78,270
-  copybooks, 29,125 of them copied with REPLACING and 15,880 from inside
-  a copybook; 19,841 were translated alike, with 375,679 findings, and
+  `8 of CUT3` cut.) At strong, 20,000 programs were cut into 78,253
+  copybooks, 29,036 of them copied with REPLACING and 15,922 from inside
+  a copybook; 19,841 were translated alike, with 375,476 findings, and
   159 refused alike. This shows that COPY changes nothing where the text
   is the same. It says nothing of text that REPLACING makes differ in
   more than one word, which the 15 phrases of `tests/copy.rs` cover.
@@ -216,7 +222,7 @@ default; `medium`; `strong`). All three were run on 2026-12-06 and pass.
   by GnuCOBOL as well, which must take the sections the same way. At
   strong, 20,000 programs were put into 37,712 sections and 15,240
   PERFORM and GO TO statements turned; 19,513 came out alike, with
-  373,097 findings, 171 were refused alike, and 400 agreed with
+  372,975 findings, 171 were refused alike, and 400 agreed with
   GnuCOBOL. (The other 316 were left as they are: they have sections
   already, or no paragraph.) This found one thing: a loop that performs
   a section did not see through the empty header to what the paragraph
@@ -232,7 +238,7 @@ default; `medium`; `strong`). All three were run on 2026-12-06 and pass.
   what was meant. The generators write a statement closed by its END-
   word as the last before a NOT phrase, inside ON SIZE ERROR, AT END
   and INVALID KEY. At strong, the translations of 50,000 generated
-  programs and of 47,677 damaged sources were read again, and none did
+  programs and of 47,660 damaged sources were read again, and none did
   anything else than its source. Thirty-seven more damaged sources are left
   out of that count: in each, a check COBOL Neo wrote met a binary
   item that held more than its PICTURE has digits for (the object of a

@@ -95,7 +95,14 @@
   item, from a literal in hexadecimal notation), GnuCOBOL 3.2 does not
   write it, and gives status 71, unless it is run with
   `COB_LS_VALIDATE=false` (the twentieth of
-  [the differences](gnucobol-differences.md)). No note says so.
+  [the differences](gnucobol-differences.md)). A note, `NEO-GNUCOBOL`,
+  stands at the first packed or binary item of such a record, and says
+  as well what holds under any compiler: a byte that is the newline
+  character ends the line when the file is read back, and spaces at
+  the end of a record are not written (Programming Guide, "Control
+  characters in line-sequential files" and "Describing the structure
+  of a line-sequential file"). LOW-VALUES and literals in hexadecimal
+  notation get no note.
 - OCCURS DEPENDING ON is written with its least and its most
   (`OCCURS 1 TO 5 TIMES DEPENDING ON N`, also where the source left the
   least out), and LENGTH OF as it stands. Before a statement that
@@ -123,7 +130,11 @@
   FD of such a file that is read and whose records can be shorter than
   its description. GnuCOBOL also looks into such a file when it opens
   it for input, and opens some that the interpreter opens (the
-  twenty-fourth).
+  twenty-fourth). And it rewrites only a record as long as the record
+  description, where the interpreter, as the Language Reference has
+  it, rewrites any record at the length it has (the twenty-fifth); a
+  note stands at each REWRITE of such a file whose records can be
+  shorter than its description.
 - Binary items are written as they stand. GnuCOBOL with `-std=default`
   gives a binary item of one or two digits one byte, where IBM (and
   COBOL Neo's interpreter) gives two: a translation that has such an

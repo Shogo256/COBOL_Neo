@@ -67,6 +67,10 @@ struct OpenLit {
 /// hexadecimal literal is 320 hexadecimal digits."
 pub const HEX_DIGITS: usize = 320;
 
+/// The most bytes of an alphanumeric literal: "The maximum length of an
+/// alphanumeric literal is 160 bytes."
+pub const LITERAL_BYTES: usize = 160;
+
 /// The digits of X"...", as the Language Reference has them: "characters
 /// in the range '0' to '9', 'a' to 'f', and 'A' to 'F'", and "an even
 /// number of hexadecimal digits must be specified".
@@ -263,6 +267,17 @@ fn lex_cols(src: &str, limit: Option<usize>) -> Result<Lexed, Diag> {
                 if closed {
                     if o.hex {
                         hex_digits(&o.text, o.line)?;
+                    } else if o.text.len() > LITERAL_BYTES {
+                        let start: String = o.text.chars().take(20).collect();
+                        return Err(Diag::syntax(
+                            o.line,
+                            format!(
+                                "the literal \"{}...\" has {} bytes: an alphanumeric literal has {} at most",
+                                start,
+                                o.text.len(),
+                                LITERAL_BYTES
+                            ),
+                        ));
                     }
                     toks.push(Token {
                         kind: if o.hex { Tk::Hex } else { Tk::Str },
@@ -700,6 +715,38 @@ mod tests {
         // The X and its quotation mark are not parted.
         let parted = "           DISPLAY X\n      -    \"4142\".\n";
         assert!(lex(parted).is_err());
+    }
+
+    #[test]
+    fn a_literal_has_160_bytes_at_most() {
+        // Continued over lines, as long literals are.
+        let literal = |n: usize| {
+            let text: String = (0..n).map(|i| (b'A' + (i % 26) as u8) as char).collect();
+            let mut src = format!(
+                "           DISPLAY 'x'.\n           DISPLAY \"{}\n",
+                &text[..52]
+            );
+            let mut rest = &text[52..];
+            while rest.len() > 60 {
+                src.push_str(&format!("      -    \"{}\n", &rest[..60]));
+                rest = &rest[60..];
+            }
+            src.push_str(&format!("      -    \"{}\".\n", rest));
+            assert!(src.lines().all(|l| l.len() <= 72));
+            src
+        };
+        assert_eq!(lex(&literal(160)).unwrap().toks[4].text.len(), 160);
+        let d = lex(&literal(161)).unwrap_err();
+        assert_eq!((d.code, d.line), (crate::diag::SYNTAX, 2));
+        assert!(
+            d.msg
+                .contains("has 161 bytes: an alphanumeric literal has 160 at most"),
+            "{}",
+            d.msg
+        );
+        // In bytes: a character of two bytes counts as two.
+        let wide = format!("           DISPLAY \"{}\"", "\u{e9}".repeat(30));
+        assert!(lex(&wide).is_ok());
     }
 
     #[test]

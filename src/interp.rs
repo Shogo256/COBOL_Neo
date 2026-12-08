@@ -1726,8 +1726,15 @@ impl<'a> I<'a> {
     /// that much, a longer one is cut to the record area.
     fn read_varying(&mut self, f: usize) -> (&'static str, usize) {
         let (size, base) = (self.p.files[f].rec_size, self.p.files[f].offset);
-        let (data, pos, at_end) = match &mut self.files[f] {
-            Mode::Input { data, pos, at_end } => (data, pos, at_end),
+        let (data, pos, at_end, last) = match &mut self.files[f] {
+            Mode::Input { data, pos, at_end } => (data, pos, at_end, None),
+            Mode::IO {
+                data,
+                pos,
+                at_end,
+                last,
+                ..
+            } => (data, pos, at_end, Some(last)),
             _ => return ("47", 0),
         };
         if *at_end {
@@ -1735,7 +1742,14 @@ impl<'a> I<'a> {
         }
         if *pos >= data.len() {
             *at_end = true;
+            if let Some(l) = last {
+                *l = None;
+            }
             return ("10", 0);
+        }
+        // The record a REWRITE replaces.
+        if let Some(l) = last {
+            *l = Some(*pos);
         }
         // OPEN found every record whole.
         let n = u16::from_be_bytes([data[*pos], data[*pos + 1]]) as usize;
@@ -1801,9 +1815,12 @@ impl<'a> I<'a> {
         "00"
     }
 
-    /// `varying`: the length of a record of varying length, which lies
-    /// within the least and the most of its file.
-    fn write(&mut self, f: usize, rewrite: bool, varying: Option<usize>) -> &'static str {
+    /// `varying`: of a file of records of varying length, the length its
+    /// item says if that lies within the least and the most of the file,
+    /// or None if it does not (the record is not written: 44). A file
+    /// not open for the statement is 48 or 49 first, and a REWRITE with
+    /// no READ before it 43, as GnuCOBOL 3.2 has them.
+    fn write(&mut self, f: usize, rewrite: bool, varying: Option<Option<usize>>) -> &'static str {
         if self.p.files[f].indexed {
             return self.write_indexed(f, rewrite);
         }
@@ -1812,6 +1829,7 @@ impl<'a> I<'a> {
         match (&mut self.files[f], rewrite) {
             (Mode::Output { data, .. }, false) => {
                 if let Some(n) = varying {
+                    let Some(n) = n else { return "44" };
                     // As GnuCOBOL lays such a file out: before each
                     // record its length in two bytes, the high-order
                     // first, and two bytes of zero.
@@ -1831,8 +1849,22 @@ impl<'a> I<'a> {
                 }
                 "00"
             }
-            (Mode::IO { data, last, .. }, true) => match last.take() {
-                Some(at) if at + rec.len() <= data.len() => {
+            (Mode::IO { data, last, .. }, true) => match (last.take(), varying) {
+                (None, _) => "43",
+                // A record of varying length: "44 ... an attempt was made
+                // to rewrite a record to a file and the record was not
+                // the same size as the record being replaced", or one the
+                // file cannot have.
+                (Some(_), Some(None)) => "44",
+                (Some(at), Some(Some(n))) => {
+                    let old = u16::from_be_bytes([data[at], data[at + 1]]) as usize;
+                    if n != old {
+                        return "44";
+                    }
+                    data[at + 4..at + 4 + n].copy_from_slice(&rec[..n]);
+                    "00"
+                }
+                (Some(at), None) if at + rec.len() <= data.len() => {
                     data[at..at + rec.len()].copy_from_slice(&rec);
                     "00"
                 }
@@ -2579,11 +2611,7 @@ impl<'a> I<'a> {
                         None => self.p.files[f].rec_size,
                     },
                 );
-                let st = match varying {
-                    Some(None) => "44",
-                    Some(Some(n)) => self.write(f, false, Some(n)),
-                    None => self.write(f, matches!(s.kind, S::Rewrite { .. }), None),
-                };
+                let st = self.write(f, matches!(s.kind, S::Rewrite { .. }), varying);
                 let answered = st.starts_with('2') && invalid.is_some();
                 self.status(f, st, line, answered)?;
                 if answered {

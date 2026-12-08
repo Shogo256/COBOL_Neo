@@ -563,6 +563,8 @@ fn records_of_varying_length_are_written_as_long_as_their_item_says() {
     back("xyz  ");
     back("END");
     shown.push_str("AT END 0003\nTHE END\nCLOSE 00\n");
+    // Rewritten: the two records of twelve.
+    shown.push_str("I-O 00\nREWRITE 00\nREWRITE 00\nAT END\nCLOSE 00\n");
     assert_eq!(text(&r), shown);
     // The file, as GnuCOBOL lays it out: before each record its length
     // in two bytes, the high-order first, and two bytes of zero.
@@ -573,10 +575,11 @@ fn records_of_varying_length_are_written_as_long_as_their_item_says() {
         file.extend_from_slice(data);
     };
     record(b"S007");
-    record(b"L008\x12\x34\x5DNAMED");
-    for k in 3..=12 {
+    record(b"abcdefghijkl");
+    for k in 3..=11 {
         record(&b"ABCDEFGHIJKL"[..k]);
     }
+    record(b"abcdefghijkl");
     record(b"xyz  ");
     record(b"END");
     assert_eq!(r.files["log.dat"], file);

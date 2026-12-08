@@ -12,23 +12,18 @@
   theorem about all programs (that the analysis is sound), which needs
   the semantics written out in it first; that is not started, and is not
   planned before the language stops moving.
-- **1.2.** First, what a look at real programs shows is still missing:
-  the other intrinsic functions, de-editing and arithmetic into edited
-  items, ACCESS MODE DYNAMIC with START. Read already (2026-12-06 to
-  2026-12-08; in no release yet): literals in hexadecimal notation,
-  OCCURS DEPENDING ON for a table that is the last of its record,
-  LENGTH OF in a MOVE, and a sequential file of records of varying
-  length, written and read (under IBM's default VLR(STANDARD)). With these, 11 of the 19
-  batch programs of CardDemo are read; the other eight stop at IMS,
-  SQL, a RECORD KEY outside its record and a copybook with tabs, and
-  none of them at an intrinsic function (the 19 use the two that are
-  read, and no other).
-  Then what was planned
-  for 1.1 and not done there, since 1.1 went to reading more of
-  existing COBOL: procedures with typed arguments and local variables;
-  typed module imports in place of COPY; free-format source; a date
-  type; a CRYPTO statement switched by policy, with a key-handle type,
-  expanding to ICSF and PKCS #11; a unit-test facility.
+- **1.2.** What a look at real programs shows is missing. Read already
+  (2026-12-06 to 2026-12-08; in no release yet): literals in
+  hexadecimal notation, OCCURS DEPENDING ON for a table that is the
+  last of its record, LENGTH OF in a MOVE, and a sequential file of
+  records of varying length, written and read (under IBM's default
+  VLR(STANDARD)). With these, 11 of the 19 batch programs of CardDemo
+  are read; the other eight stop at IMS, SQL, a RECORD KEY outside its
+  record and a copybook with tabs, and none of them at an intrinsic
+  function (the 19 use the two that are read, and no other). Still to
+  read, though no program of CardDemo needs them: the other intrinsic
+  functions, de-editing and arithmetic into edited items, ACCESS MODE
+  DYNAMIC with START.
 - **1.3.** A string type that carries its length and character encoding;
   typing of EXEC SQL and EXEC CICS.
 - **After that.** Verification of the output for IBM Enterprise COBOL;
