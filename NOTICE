@@ -3,15 +3,13 @@ SPDX-License-Identifier: AGPL-3.0-only
 COBOL Neo
 Copyright 2026 Shogo Toda (Ackermann Computing)
 
-COBOL Neo is available under either of two licenses:
-
-  - the GNU Affero General Public License, version 3 only (see LICENSE),
-    together with the output exception below; or
-  - a commercial license from Shogo Toda, trading as Ackermann Computing
-    (see COMMERCIAL.md).
+COBOL Neo is available under the GNU Affero General Public License,
+version 3 only (see LICENSE), together with the output exception below.
+It is at a research stage, and a commercial license is not offered for
+now (see COMMERCIAL.md).
 
 Ackermann Computing is the name Shogo Toda does business under; the
-licensor, under either license, is Shogo Toda.
+licensor is Shogo Toda.
 
 
 Output exception

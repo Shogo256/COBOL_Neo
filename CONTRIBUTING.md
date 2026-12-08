@@ -1,9 +1,9 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-only -->
 # Contributing
 
-COBOL Neo is offered under the AGPL-3.0 and under commercial licenses (see
-[NOTICE](NOTICE)). To keep both possible, every contribution has to be one
-that Shogo Toda can license either way.
+COBOL Neo is offered under the AGPL-3.0 (see [NOTICE](NOTICE)). A
+commercial license is not offered for now; to keep one possible, every
+contribution has to be one that Shogo Toda can license either way.
 
 By opening a pull request you agree that:
 

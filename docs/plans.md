@@ -24,7 +24,6 @@
   read, though no program of CardDemo needs them: the other intrinsic
   functions, de-editing and arithmetic into edited items, ACCESS MODE
   DYNAMIC with START.
-- **1.3.** A string type that carries its length and character encoding;
-  typing of EXEC SQL and EXEC CICS.
+- **1.3.** Typing of EXEC SQL and EXEC CICS.
 - **After that.** Verification of the output for IBM Enterprise COBOL;
   reading the Fujitsu and Hitachi dialects.

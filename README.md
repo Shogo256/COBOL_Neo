@@ -297,16 +297,16 @@ and is put right in GnuCOBOL's development branch, though not in 3.2.
 For 1.2: what real programs show is missing (literals in hexadecimal
 notation, OCCURS DEPENDING ON, LENGTH OF and files of records of
 varying length are read already; the other intrinsic functions are
-not). Later: a string type, typing of EXEC SQL and EXEC CICS, and
-verification of the output for IBM Enterprise COBOL. See
+not). Later: typing of EXEC SQL and EXEC CICS, and verification of the
+output for IBM Enterprise COBOL. See
 [docs/plans.md](docs/plans.md).
 
 ## License
 
 COBOL Neo is available under the GNU Affero General Public License,
 version 3 only, with an exception that leaves the files `cobneo` generates
-under terms of your choice, or under a commercial license from Shogo Toda
-(Ackermann Computing). See [LICENSE](LICENSE), [NOTICE](NOTICE),
+under terms of your choice. It is at a research stage, and a commercial
+license is not offered for now. See [LICENSE](LICENSE), [NOTICE](NOTICE),
 [COMMERCIAL.md](COMMERCIAL.md) and [CONTRIBUTING.md](CONTRIBUTING.md).
 
 Copyright 2026 Shogo Toda (Ackermann Computing).
