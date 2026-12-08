@@ -2515,9 +2515,13 @@ fn file_program(seed: u64) -> String {
 /// varying length, two to eight characters as VLEN says, written before
 /// anything else is done. The record is set whole, in part or not at
 /// all, VLEN to a number from none to eight or not at all, and every
-/// status is shown, so that NEO6 has nothing to say of this file. It
-/// has random numbers of its own, so that the rest of the program is
-/// what it was without it.
+/// status is shown, so that NEO6 has nothing to say of this file. Then,
+/// in most of them, the file is read back: the record used as long as
+/// VLEN says, whole, whole only under "00", after VLEN was changed, by
+/// INTO. A record shorter than eight is "04" here (IBM's default
+/// VLR(STANDARD)) and "00" under GnuCOBOL, so what is shown goes by
+/// "00 or 04" and by AT END alone. It has random numbers of its own, so
+/// that the rest of the program is what it was without it.
 fn varying_file(l: &mut Vec<String>, seed: u64) {
     let mut r = Rng::new(seed ^ 0x5EED_0000_0000_0001);
     if !r.chance(50) {
@@ -2553,6 +2557,8 @@ fn varying_file(l: &mut Vec<String>, seed: u64) {
             a("WORKING-STORAGE SECTION."),
             a("01  FS3 PIC XX."),
             a(&vlen),
+            a("01  V-INTO PIC X(10)."),
+            a("01  V-KEEP PIC X(8)."),
         ],
     );
     let mut block = vec![
@@ -2576,8 +2582,68 @@ fn varying_file(l: &mut Vec<String>, seed: u64) {
         }
         block.push(b("DISPLAY \"V WRITE \" FS3"));
     }
+    let read_back = r.chance(80);
+    if read_back {
+        // One record surely written: GnuCOBOL 3.2 does not open for input
+        // a file that every WRITE of the run left empty (the
+        // twenty-fourth of the differences).
+        block.push(b("MOVE 2 TO VLEN"));
+        block.push(b("WRITE V-REC FROM \"zz\""));
+        block.push(b("DISPLAY \"V WRITE \" FS3"));
+    }
     block.push(b("CLOSE V-F"));
     block.push(b("IF FS3 NOT = \"00\" DISPLAY \"V CLOSE \" FS3 END-IF"));
+    if read_back {
+        block.push(b("OPEN INPUT V-F"));
+        block.push(b("DISPLAY \"V INPUT \" FS3"));
+        for _ in 0..1 + r.below(4) {
+            let found = "IF FS3 = \"00\" OR FS3 = \"04\"";
+            match r.below(7) {
+                0 | 1 => {
+                    block.push(b("READ V-F"));
+                    block.push(b(found));
+                    block.push(b("    DISPLAY \"V GOT \" VLEN \" \" V-REC(1:VLEN)"));
+                    block.push(b("ELSE DISPLAY \"V NONE\" END-IF"));
+                }
+                2 => {
+                    block.push(b("READ V-F AT END DISPLAY \"V END\""));
+                    block.push(b("    NOT AT END"));
+                    block.push(b("    DISPLAY \"V GOT \" VLEN \" \" V-REC(1:VLEN)"));
+                    block.push(b("END-READ"));
+                    block.push(b("IF FS3 NOT = \"00\" AND FS3 NOT = \"04\""));
+                    block.push(b("    AND FS3 NOT = \"10\" DISPLAY \"V ERR\" END-IF"));
+                }
+                3 => {
+                    // Whole: past the length it is undefined.
+                    block.push(b("READ V-F"));
+                    block.push(b(found));
+                    block.push(b("    DISPLAY \"V ALL \" V-REC END-IF"));
+                }
+                4 => {
+                    // Whole under "00" alone, kept and not shown: GnuCOBOL
+                    // takes a shorter record for one of "00".
+                    block.push(b("READ V-F"));
+                    block.push(b("IF FS3 = \"00\" MOVE V-REC TO V-KEEP END-IF"));
+                    block.push(b(found));
+                    block.push(b("    DISPLAY \"V GOT \" VLEN END-IF"));
+                }
+                5 => {
+                    // VLEN changed: it no longer says what was read.
+                    block.push(b("READ V-F"));
+                    block.push(b(found));
+                    block.push(b(&format!("    MOVE {} TO VLEN", 1 + r.below(8))));
+                    block.push(b("    DISPLAY \"V NOW \" V-REC(1:VLEN) END-IF"));
+                }
+                _ => {
+                    block.push(b("READ V-F INTO V-INTO"));
+                    block.push(b(found));
+                    block.push(b("    DISPLAY \"V GOT \" VLEN \" \" V-INTO END-IF"));
+                }
+            }
+        }
+        block.push(b("CLOSE V-F"));
+        block.push(b("IF FS3 NOT = \"00\" DISPLAY \"V CLOSE \" FS3 END-IF"));
+    }
     let k = at(l, "P-WRITE.");
     l.splice(k + 1..k + 1, block);
 }
@@ -2600,6 +2666,9 @@ fn what_a_run_does_with_files_the_checks_have_reported() {
     // Programs that write a file of records of varying length, and
     // WRITEs of it answered with 44 (a length the file has not).
     let (mut varying, mut refused_lengths) = (0u64, 0u64);
+    // Programs that read such a file back, and records read shorter than
+    // eight ("04" here, "00" under GnuCOBOL).
+    let (mut read_back, mut short_reads) = (0u64, 0u64);
     // Statements whose status is handed on or shown in the next line,
     // where others test it.
     let mut handed = 0u64;
@@ -2662,8 +2731,13 @@ fn what_a_run_does_with_files_the_checks_have_reported() {
         }
         let dir = common::workdir("stress-files");
         let run = cobol_neo::interp::run_limited(&built.lowered, &dir, 200_000);
-        refused_lengths += String::from_utf8_lossy(&run.stdout)
-            .matches("V WRITE 44")
+        let shown = String::from_utf8_lossy(&run.stdout);
+        refused_lengths += shown.matches("V WRITE 44").count() as u64;
+        read_back += src.contains("OPEN INPUT V-F") as u64;
+        short_reads += shown
+            .lines()
+            .filter_map(|l| l.strip_prefix("V GOT "))
+            .filter(|l| l.get(..2).is_some_and(|n| n != "08"))
             .count() as u64;
         // An I/O error on a file with no FILE STATUS ends the run, as
         // COBOL has it. What the run did until then is still looked at.
@@ -2743,7 +2817,8 @@ fn what_a_run_does_with_files_the_checks_have_reported() {
          {} FILE STATUS left unread were seen, all reported; {} runs read nothing unset; {} also agreed with GnuCOBOL; \
          of {} programs that go by a switch set from a result, {} had nothing for NEO5 to report; \
          {} statuses were handed on or shown and not tested, and none of those was reported; \
-         {} programs write a file of records of varying length, and {} WRITEs of it were answered with 44",
+         {} programs write a file of records of varying length, and {} WRITEs of it were answered with 44; \
+         {} read it back, and {} records read were shorter than their description",
         s.name,
         programs,
         start.elapsed().as_secs_f64(),
@@ -2755,7 +2830,9 @@ fn what_a_run_does_with_files_the_checks_have_reported() {
         followed,
         handed,
         varying,
-        refused_lengths
+        refused_lengths,
+        read_back,
+        short_reads
     );
     assert!(
         unset > 0
@@ -2765,7 +2842,9 @@ fn what_a_run_does_with_files_the_checks_have_reported() {
             && followed < chained
             && handed > 0
             && varying > 0
-            && refused_lengths > 0,
+            && refused_lengths > 0
+            && read_back > 0
+            && short_reads > 0,
         "the generator should reach every kind of run"
     );
 }

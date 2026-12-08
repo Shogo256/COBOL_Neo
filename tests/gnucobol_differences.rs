@@ -1290,3 +1290,171 @@ fn a_record_longer_than_the_most_is_written_cut_by_gnucobol() {
         b"\x00\x06\x00\x00ABCDEF\x00\x06\x00\x00ABCDEF\x00\x04\x00\x00ABCD"
     );
 }
+
+/// A READ of a record shorter than its record description, from a file
+/// of records of varying length. IBM's compiler, under its default
+/// VLR(STANDARD), gives the status "04": the length of the record read
+/// does not conform to the record description, and the record area past
+/// it is undefined. The interpreter follows that default, as it follows
+/// TRUNC(STD). GnuCOBOL 3.2 gives "00" for a record within the least and
+/// the most of RECORD IS VARYING; past them it gives "04" as well. The
+/// length, the characters read and what INTO gets are the same under
+/// both. A note stands at the FD of such a file that is read.
+#[test]
+fn a_record_shorter_than_its_description_is_04_to_ibm_and_00_to_gnucobol() {
+    let src = "\
+\x20      IDENTIFICATION DIVISION.
+       PROGRAM-ID. DIFFERS.
+       ENVIRONMENT DIVISION.
+       INPUT-OUTPUT SECTION.
+       FILE-CONTROL.
+           SELECT F ASSIGN TO \"f.dat\"
+               ORGANIZATION IS SEQUENTIAL
+               FILE STATUS IS FS.
+       DATA DIVISION.
+       FILE SECTION.
+       FD  F
+           RECORD IS VARYING IN SIZE FROM 3 TO 6 DEPENDING ON LEN.
+       01  REC                 PIC X(6).
+       WORKING-STORAGE SECTION.
+       01  FS                  PIC XX.
+       01  LEN                 PIC 9(2).
+       01  INTO-AREA           PIC X(8).
+       01  K                   PIC 9.
+       PROCEDURE DIVISION.
+       MAIN-PARA.
+           OPEN INPUT F.
+           DISPLAY \"OPEN \" FS.
+           PERFORM VARYING K FROM 1 BY 1 UNTIL K > 5
+               READ F INTO INTO-AREA
+                   AT END DISPLAY \"AT END\"
+                   NOT AT END
+                       DISPLAY FS \" \" LEN \" [\" REC(1:LEN) \"] [\"
+                           INTO-AREA \"]\"
+               END-READ
+           END-PERFORM.
+           CLOSE F.
+           STOP RUN.
+";
+    // Records of 6, 4, 3, 2 and 6 characters, as GnuCOBOL lays them out.
+    let mut data: Vec<u8> = Vec::new();
+    for r in [&b"ABCDEF"[..], b"WXYZ", b"pqr", b"st", b"123456"] {
+        data.extend_from_slice(&(r.len() as u16).to_be_bytes());
+        data.extend_from_slice(&[0, 0]);
+        data.extend_from_slice(r);
+    }
+    let name = "differs-short-record";
+    let built = cobol_neo::build(src, name, Level::Warn).unwrap_or_else(|d| panic!("{:#?}", d));
+    let noted: Vec<u32> = built
+        .diags
+        .iter()
+        .filter(|d| d.code == cobol_neo::diag::GNUCOBOL)
+        .map(|d| d.line)
+        .collect();
+    assert_eq!(noted, [11], "the FD: {:#?}", built.diags);
+    let dir = common::workdir(name);
+    let (rd, gd) = (dir.join("reference"), dir.join("gnucobol"));
+    std::fs::create_dir_all(&rd).unwrap();
+    std::fs::create_dir_all(&gd).unwrap();
+    let inputs: [(&str, &[u8]); 1] = [("f.dat", &data)];
+    let r = common::run_reference(&built.lowered, &rd, &inputs);
+    let g = common::run_cobol(&built.output.cobol, &gd, &inputs);
+    assert_eq!(
+        String::from_utf8_lossy(&r.stdout),
+        "OPEN 00\n00 06 [ABCDEF] [ABCDEF  ]\n04 04 [WXYZ] [WXYZ    ]\n04 03 [pqr] [pqr     ]\n\
+         04 02 [st] [st      ]\n00 06 [123456] [123456  ]\n"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&g.stdout),
+        "OPEN 00\n00 06 [ABCDEF] [ABCDEF  ]\n00 04 [WXYZ] [WXYZ    ]\n00 03 [pqr] [pqr     ]\n\
+         04 02 [st] [st      ]\n00 06 [123456] [123456  ]\n",
+        "GnuCOBOL does this as it did in 3.2"
+    );
+}
+
+/// OPEN INPUT of a file of records of varying length. GnuCOBOL 3.2 looks
+/// into the file as it opens it, and gives 39 where the first record is
+/// shorter than the least or longer than the most of RECORD IS VARYING;
+/// and, of a file the same run opened for output and every WRITE left
+/// empty (each refused with 44), it gives 39 too. The interpreter opens
+/// both: the first is records, the first of them read with "04" (IBM's
+/// default VLR(STANDARD)), and the second an empty file. Translated as
+/// written; the generated tests write a record before they read such a
+/// file back.
+#[test]
+fn a_file_of_varying_records_is_opened_otherwise_by_gnucobol() {
+    let program = |before: &str| {
+        format!(
+            "       IDENTIFICATION DIVISION.
+       PROGRAM-ID. DIFFERS.
+       ENVIRONMENT DIVISION.
+       INPUT-OUTPUT SECTION.
+       FILE-CONTROL.
+           SELECT F ASSIGN TO \"f.dat\"
+               ORGANIZATION IS SEQUENTIAL
+               FILE STATUS IS FS.
+       DATA DIVISION.
+       FILE SECTION.
+       FD  F
+           RECORD IS VARYING IN SIZE FROM 3 TO 6 DEPENDING ON LEN.
+       01  REC                 PIC X(6).
+       WORKING-STORAGE SECTION.
+       01  FS                  PIC XX.
+       01  LEN                 PIC 9(2).
+       PROCEDURE DIVISION.
+       MAIN-PARA.
+{}           OPEN INPUT F.
+           DISPLAY \"INPUT \" FS.
+           READ F.
+           DISPLAY \"READ \" FS.
+           STOP RUN.
+",
+            before
+        )
+    };
+    let both_of = |name: &str, src: &str, inputs: &[(&str, &[u8])]| {
+        let built = cobol_neo::build(src, name, Level::Warn).unwrap_or_else(|d| panic!("{:#?}", d));
+        let dir = common::workdir(name);
+        let (rd, gd) = (dir.join("reference"), dir.join("gnucobol"));
+        std::fs::create_dir_all(&rd).unwrap();
+        std::fs::create_dir_all(&gd).unwrap();
+        let r = common::run_reference(&built.lowered, &rd, inputs);
+        let g = common::run_cobol(&built.output.cobol, &gd, inputs);
+        (
+            String::from_utf8_lossy(&r.stdout).into_owned(),
+            String::from_utf8_lossy(&g.stdout).into_owned(),
+        )
+    };
+    // The first record of two characters, below the least.
+    let mut data: Vec<u8> = Vec::new();
+    for rec in [&b"ab"[..], b"cdef"] {
+        data.extend_from_slice(&(rec.len() as u16).to_be_bytes());
+        data.extend_from_slice(&[0, 0]);
+        data.extend_from_slice(rec);
+    }
+    let (r, g) = both_of("differs-first-short", &program(""), &[("f.dat", &data)]);
+    assert_eq!(r, "INPUT 00\nREAD 04\n");
+    assert_eq!(
+        g, "INPUT 39\nREAD 47\n",
+        "GnuCOBOL does this as it did in 3.2"
+    );
+    // Every WRITE of the run refused.
+    let src = program(
+        "           OPEN OUTPUT F.
+           MOVE 1 TO LEN.
+           WRITE REC FROM \"X\".
+           DISPLAY \"WRITE \" FS.
+           CLOSE F.
+",
+    );
+    let (r, g) = both_of("differs-left-empty", &src, &[]);
+    assert_eq!(r, "WRITE 44\nINPUT 00\nREAD 10\n");
+    assert_eq!(
+        g, "WRITE 44\nINPUT 39\nREAD 47\n",
+        "GnuCOBOL does this as it did in 3.2"
+    );
+    // The same file, made empty by another run, it opens.
+    let (r, g) = both_of("differs-empty", &program(""), &[("f.dat", b"")]);
+    assert_eq!(r, "INPUT 00\nREAD 10\n");
+    assert_eq!(g, r);
+}

@@ -236,13 +236,49 @@ branch. Neither has been answered yet.
     none to past the most under both. Translated as written; a note
     stands at each WRITE whose length is not known to be within the
     most.
+23. READ of a record shorter than its record description, from a file
+    of records of varying length (a record of 12 characters, in a file
+    `RECORD IS VARYING IN SIZE FROM 10 TO 80` whose record is `PIC
+    X(80)`). The IBM compiler, under its default VLR(STANDARD), gives
+    "04", a record length conflict, since it "checks the size of the
+    read record against the declaration of the FD level 01 clause"
+    (Programming Guide, "VLR"); and the record area past the record is
+    undefined. The interpreter follows that default. GnuCOBOL 3.2
+    gives "00" for a record within the least and the most of RECORD IS
+    VARYING, as IBM's VLR(COMPAT) does; below the least, and above the
+    most, it gives "04" as well. The length it puts into the item, the
+    characters it reads, and what INTO gets are the same under both.
+    So a program that tests the status for "00" takes such a record
+    for one of the whole length under GnuCOBOL, and for a conflict
+    under IBM's default. Found on 2026-12-08, when such files were
+    first read; the question of which option to follow was the
+    user's, who chose IBM's default. A note stands at the FD of such a
+    file that is read and whose records can be shorter than its
+    description.
+24. OPEN INPUT of a file of records of varying length. GnuCOBOL 3.2
+    looks into the file as it opens it: it gives 39 where the first
+    record is shorter than the least or longer than the most of RECORD
+    IS VARYING, and 39 for a file that the same run opened for output
+    and left empty, every WRITE having been refused with 44 (a file
+    left empty by a run that wrote nothing, or by another run, it
+    opens). The interpreter opens both, and reads the first record of
+    the first with "04". It gives 39 to a file that is not records
+    each after its length (a length or a record cut short, or bytes
+    that are not the two zeros), which GnuCOBOL opens when the first
+    record is whole, and reads as far as the bytes go. Found on
+    2026-12-08, the second by the generated programs: one in which
+    every WRITE was refused, then read back. Translated as written;
+    the generated programs write a record before they read such a file
+    back.
 
-The last fourteen are translated as they are written, so there a
+The last sixteen are translated as they are written, so there a
 translation under GnuCOBOL does what GnuCOBOL does, and the generated
 tests keep away from the ninth to the eleventh and from the thirteenth
-on. For the fourteenth to the eighteenth a note, `NEO-GNUCOBOL`, stands
-at each item of such a PICTURE, and for the twenty-second at the
-WRITE. Of the fourteen, the tenth and the
+on (of the twenty-third, by showing what a READ found, never the
+status it gave). For the fourteenth to the eighteenth a note,
+`NEO-GNUCOBOL`, stands at each item of such a PICTURE, for the
+twenty-second at the WRITE, and for the twenty-third at the FD. Of
+the sixteen, the tenth and the
 sixteenth have been reported from here (#1314 and #1315), and the
 fifteenth GnuCOBOL has from another (their #1278).
 

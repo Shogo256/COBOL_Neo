@@ -155,10 +155,8 @@ fn what_is_not_read_of_such_files_is_refused() {
     // (the SELECT clauses, the FD clauses, statements, the code, what
     // the message says).
     let seq = "ORGANIZATION IS SEQUENTIAL";
-    let cases: [(&str, &str, &str, &str, &str); 21] = [
-        (seq, VARYING, "OPEN INPUT F", UNSUPPORTED, "OPEN INPUT of F, a file of records of varying length"),
+    let cases: [(&str, &str, &str, &str, &str); 19] = [
         (seq, VARYING, "OPEN I-O F", UNSUPPORTED, "OPEN I-O of F, a file of records of varying length"),
-        (seq, VARYING, "READ F", UNSUPPORTED, "READ of F, a file of records of varying length"),
         (seq, VARYING, "REWRITE REC", UNSUPPORTED, "REWRITE on a file of records of varying length"),
         (
             seq,
@@ -323,4 +321,206 @@ fn what_is_not_read_of_such_files_is_refused() {
         "{}",
         d.msg
     );
+    // A READ puts the length into the item: one too short for the most
+    // is not read. Nor is an UNTRUSTED record of such a file.
+    let wide = program(seq, "RECORD IS VARYING FROM 2 TO 12 DEPENDING ON L", "", "")
+        .replace(
+            "       01  LEN                 PIC 9(2).\n",
+            "       01  L                   PIC 9.\n",
+        )
+        .replace(
+            "REC                 PIC X(8)",
+            "REC                 PIC X(12)",
+        );
+    let d = check_source(&wide, Level::Warn).err().expect("one digit");
+    assert_eq!((d.code, d.line), (UNSUPPORTED, 12), "{:?}", d);
+    assert!(
+        d.msg.contains(
+            "L, which RECORD IS VARYING depends on, has 1 digit and cannot hold 12, the most"
+        ),
+        "{}",
+        d.msg
+    );
+    let untrusted = program(seq, VARYING, "", "").replace(
+        "       01  REC                 PIC X(8).",
+        "       01  REC                 UNTRUSTED PIC X(8).",
+    );
+    let d = check_source(&untrusted, Level::Warn)
+        .err()
+        .expect("UNTRUSTED");
+    assert_eq!((d.code, d.line), (UNSUPPORTED, 12), "{:?}", d);
+    assert!(
+        d.msg
+            .contains("an UNTRUSTED record of a file of records of varying length"),
+        "{}",
+        d.msg
+    );
+}
+
+/// A program that reads a file of records of varying length and uses the
+/// record in the usual ways.
+const READER: &str = "\
+\x20      IDENTIFICATION DIVISION.
+       PROGRAM-ID. READER.
+       ENVIRONMENT DIVISION.
+       INPUT-OUTPUT SECTION.
+       FILE-CONTROL.
+           SELECT VF ASSIGN TO \"v.dat\"
+               ORGANIZATION IS SEQUENTIAL
+               FILE STATUS IS FS.
+       DATA DIVISION.
+       FILE SECTION.
+       FD  VF
+           RECORD IS VARYING IN SIZE FROM 3 TO 10
+               DEPENDING ON LEN.
+       01  V-REC.
+           05  V-HEAD          PIC X(3).
+           05  V-REST          PIC X(7).
+       WORKING-STORAGE SECTION.
+       01  FS                  PIC XX.
+       01  LEN                 PIC 9(4).
+       01  OUT-A               PIC X(10).
+       01  SW                  PIC X VALUE \"N\".
+       PROCEDURE DIVISION.
+       MAIN-PARA.
+           OPEN INPUT VF.
+           IF FS NOT = \"00\" STOP RUN END-IF.
+           READ VF
+               AT END MOVE \"Y\" TO SW
+               NOT AT END MOVE V-REC(1:LEN) TO OUT-A
+           END-READ.
+           IF FS NOT = \"00\" AND FS NOT = \"04\" AND FS NOT = \"10\"
+               STOP RUN
+           END-IF.
+           READ VF.
+           IF FS = \"00\"
+               MOVE V-REC TO OUT-A
+               MOVE V-REST TO OUT-A
+           END-IF.
+           READ VF.
+           IF FS = \"04\"
+               MOVE V-REC(1:LEN) TO OUT-A
+               MOVE V-REST TO OUT-A
+           END-IF.
+           READ VF.
+           IF FS = \"04\"
+               MOVE 5 TO LEN
+               MOVE V-REC(1:LEN) TO OUT-A
+           END-IF.
+           READ VF.
+           IF FS = \"00\" OR FS = \"04\"
+               MOVE V-HEAD TO OUT-A
+               IF LEN >= 3
+                   MOVE V-HEAD TO OUT-A
+               END-IF
+           END-IF.
+           CLOSE VF.
+           IF FS NOT = \"00\" DISPLAY \"CLOSE \" FS END-IF.
+           DISPLAY OUT-A.
+           STOP RUN.
+";
+
+/// Records as GnuCOBOL lays them out: each after two bytes of its
+/// length, the high-order first, and two bytes of zero.
+fn records(list: &[&[u8]]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for r in list {
+        out.extend_from_slice(&(r.len() as u16).to_be_bytes());
+        out.extend_from_slice(&[0, 0]);
+        out.extend_from_slice(r);
+    }
+    out
+}
+
+#[test]
+fn a_read_fills_as_much_of_the_record_as_its_length_says() {
+    let src = READER;
+    // As long as its length, under NOT AT END and under "04"; the whole
+    // record under "00"; characters within what the length is known to
+    // hold at least. Not: what may lie past the length, and the record
+    // by the length once the length was changed.
+    let neo5: Vec<u32> = all(src)
+        .iter()
+        .filter(|d| d.code == "NEO5")
+        .map(|d| d.line)
+        .collect();
+    let lines = src.lines().collect::<Vec<_>>();
+    let at = |needle: &str, nth: usize| -> u32 {
+        lines
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| l.contains(needle))
+            .nth(nth)
+            .unwrap_or_else(|| panic!("no {} of {}", nth, needle))
+            .0 as u32
+            + 1
+    };
+    let rest_under_04 = at("MOVE V-REST TO OUT-A", 1);
+    let changed = at("MOVE V-REC(1:LEN) TO OUT-A", 2);
+    let head = at("MOVE V-HEAD TO OUT-A", 0);
+    let out_a = line_of(src, "DISPLAY OUT-A");
+    assert_eq!(
+        neo5,
+        [rest_under_04, changed, head, out_a],
+        "{:#?}",
+        all(src)
+    );
+    // A run: a record of the whole length, then of 3, 4 and 2. The run
+    // reads undefined characters at those three lines and no other.
+    let b = build(src, "t.cbl", Level::Warn).unwrap();
+    let dir = common::workdir("varying_read_monitor");
+    let data = records(&[b"ABCDEFGHIJ", b"0123456789", b"xyz", b"pqrs", b"AB"]);
+    std::fs::write(dir.join("v.dat"), &data).unwrap();
+    let run = cobol_neo::interp::run(&b.lowered, &dir);
+    assert!(run.error.is_none(), "{:?}", run.error);
+    assert_eq!(run.trace.uninitialised, [rest_under_04, changed, head]);
+    // The last record is AB: the third character of the head is what
+    // the record before left there ("pqrs"), and undefined.
+    assert_eq!(String::from_utf8_lossy(&run.stdout), "ABr       \n");
+    // The record by its length needs a check of the length, as any
+    // reference modification by an item: a record of none is no
+    // characters to take.
+    let notes: Vec<u32> = all(src)
+        .iter()
+        .filter(|d| d.code == "NEO7" && d.sev == Sev::Note)
+        .map(|d| d.line)
+        .collect();
+    assert_eq!(
+        notes,
+        [
+            at("MOVE V-REC(1:LEN) TO OUT-A", 0),
+            at("MOVE V-REC(1:LEN) TO OUT-A", 1)
+        ]
+    );
+}
+
+#[test]
+fn a_file_that_is_not_records_of_varying_length_is_not_opened() {
+    let body = "\
+\x20          OPEN INPUT F.
+           DISPLAY \"OPEN \" FS.
+           STOP RUN.
+";
+    let src = program("ORGANIZATION IS SEQUENTIAL", VARYING, "", body);
+    let b = build(&src, "t.cbl", Level::Warn).unwrap();
+    for (data, status) in [
+        (records(&[b"ABCD", b"EF"]), "00"),
+        (Vec::new(), "00"),
+        // A record cut short, a length cut short, and bytes that are not
+        // the two zeros.
+        (records(&[b"ABCD"])[..6].to_vec(), "39"),
+        (b"\x00".to_vec(), "39"),
+        (b"\x00\x04\x01\x02WXYZ".to_vec(), "39"),
+    ] {
+        let dir = common::workdir("varying_open");
+        std::fs::write(dir.join("f.dat"), &data).unwrap();
+        let run = cobol_neo::interp::run(&b.lowered, &dir);
+        assert!(run.error.is_none(), "{:?}", run.error);
+        assert_eq!(
+            String::from_utf8_lossy(&run.stdout),
+            format!("OPEN {}\n", status),
+            "{:?}",
+            data
+        );
+    }
 }

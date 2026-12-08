@@ -540,6 +540,29 @@ fn records_of_varying_length_are_written_as_long_as_their_item_says() {
         ));
     }
     shown.push_str("FROM 00 [xyz         ]\nCLOSE 00\nEXTEND 00\nLAST 00 0003\nCLOSE 00\n");
+    // Read back, each record as long as it is, INTO filled out with
+    // spaces: the same under GnuCOBOL, which gives "00" where the
+    // interpreter, as IBM's default VLR(STANDARD), gives "04".
+    shown.push_str("INPUT 00\n");
+    let mut k = 0;
+    let mut back = |data: &str| {
+        k += 1;
+        shown.push_str(&format!(
+            "READ {:02} {:04} [{}] [{:<14}]\n",
+            k,
+            data.len(),
+            data,
+            data
+        ));
+    };
+    back("S007");
+    back("L008\u{12}4]NAMED");
+    for n in 3..=12 {
+        back(&"ABCDEFGHIJKL"[..n]);
+    }
+    back("xyz  ");
+    back("END");
+    shown.push_str("AT END 0003\nTHE END\nCLOSE 00\n");
     assert_eq!(text(&r), shown);
     // The file, as GnuCOBOL lays it out: before each record its length
     // in two bytes, the high-order first, and two bytes of zero.

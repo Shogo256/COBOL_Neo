@@ -1804,6 +1804,32 @@ impl P {
                 ),
             ));
         }
+        // A READ puts the length of the record read into the item: one
+        // that cannot hold the most cannot say it.
+        if let Kind::Num { digits, .. } = self.prog.items[item].kind {
+            if digits < max.to_string().len() as u32 {
+                return Err(Diag::unsupported(
+                    line,
+                    format!(
+                        "{}, which RECORD IS VARYING depends on, has {} digit{} and cannot hold {}, the most a record of the file has",
+                        name,
+                        digits,
+                        if digits == 1 { "" } else { "s" },
+                        max
+                    ),
+                ));
+            }
+        }
+        if self.prog.files[f]
+            .records
+            .iter()
+            .any(|&r| self.prog.items[r].untrusted)
+        {
+            return Err(Diag::unsupported(
+                line,
+                "an UNTRUSTED record of a file of records of varying length",
+            ));
+        }
         self.prog.files[f].varying = Some(Varying {
             min,
             max,
@@ -3885,14 +3911,11 @@ impl P {
                                 "OPEN I-O on a LINE SEQUENTIAL file",
                             ));
                         }
-                        if matches!(mode, OpenMode::Input | OpenMode::IO)
-                            && self.prog.files[f].varying.is_some()
-                        {
+                        if mode == OpenMode::IO && self.prog.files[f].varying.is_some() {
                             return Err(Diag::unsupported(
                                 line,
                                 format!(
-                                    "OPEN {} of {}, a file of records of varying length (such a file is written: OPEN OUTPUT or EXTEND, and WRITE)",
-                                    if mode == OpenMode::Input { "INPUT" } else { "I-O" },
+                                    "OPEN I-O of {}, a file of records of varying length (such a file is read or written, and REWRITE of its records is not read)",
                                     self.prog.files[f].name
                                 ),
                             ));
@@ -3912,15 +3935,6 @@ impl P {
             }
             "READ" => {
                 let file = self.file()?;
-                if self.prog.files[file].varying.is_some() {
-                    return Err(Diag::unsupported(
-                        line,
-                        format!(
-                            "READ of {}, a file of records of varying length (such a file is written: OPEN OUTPUT or EXTEND, and WRITE)",
-                            self.prog.files[file].name
-                        ),
-                    ));
-                }
                 self.eat("NEXT");
                 self.eat("RECORD");
                 let into = if self.eat("INTO") {

@@ -208,6 +208,11 @@ struct State {
     /// value, and the file's status (if it has one) tells of no error,
     /// the READ of that file found a record (and filled the item of INTO).
     switches: BTreeMap<ItemId, (String, usize, Option<ItemId>)>,
+    /// Files of records of varying length whose record holds, from its
+    /// first character, as many characters as the item of RECORD IS
+    /// VARYING says: a READ found a record, and the item has not been
+    /// stored into since.
+    lengths: BTreeSet<usize>,
 }
 
 impl State {
@@ -250,7 +255,13 @@ impl State {
 
 const OK: u8 = 1;
 const END: u8 = 2;
+/// Any other value.
 const ERR: u8 = 4;
+/// "04": a READ of a file of records of varying length found a record
+/// whose length is not that of the record description (IBM's default
+/// VLR(STANDARD)): the record is there as far as its length goes.
+const SHORT: u8 = 8;
+const ANY: u8 = OK | END | ERR | SHORT;
 
 /// A subscript as a store left it.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -293,6 +304,7 @@ fn join(a: &State, b: &State) -> State {
             .extend(v.iter().cloned());
     }
     s.elems = a.elems.intersection(&b.elems).cloned().collect();
+    s.lengths = a.lengths.intersection(&b.lengths).copied().collect();
     s.status = a
         .status
         .iter()
@@ -531,6 +543,26 @@ pub fn check_with(p: &Program, options: &Options) -> Analysis {
             copied_at: None,
         });
     }
+    // A file of records of varying length that is read, whose records can
+    // be shorter than the record description.
+    for (f, fd) in p.files.iter().enumerate() {
+        let Some(v) = &fd.varying else { continue };
+        if v.min >= fd.rec_size || !p.paras.iter().any(|q| reads_file(&q.stmts, f)) {
+            continue;
+        }
+        diags.push(Diag {
+            line: fd.fd_line,
+            sev: Sev::Note,
+            code: GNUCOBOL,
+            msg: format!(
+                "{} has records of {} to {} characters, and its record description has {}. A READ of a record shorter than that gives the status \"04\" under the IBM compiler's default VLR(STANDARD), as it does here; GnuCOBOL 3.2 gives \"00\". Under it the translation takes such a record for one of its full length wherever the status is tested",
+                fd.name, v.min, v.max, fd.rec_size
+            ),
+            fix: String::new(),
+            file: None,
+            copied_at: None,
+        });
+    }
     if let Some(id) = p.short_binary() {
         diags.push(Diag {
             line: p.items[id].line,
@@ -650,6 +682,7 @@ fn walk_program<'a>(p: &'a Program, options: &Options, fresh: bool) -> C<'a> {
         known: BTreeMap::new(),
         given: BTreeMap::new(),
         switches: BTreeMap::new(),
+        lengths: BTreeSet::new(),
     };
     // RETURN-CODE is zero when a run starts, and in a called program
     // whatever the run has left in it: set, and not known.
@@ -1505,21 +1538,28 @@ impl<'a> C<'a> {
     /// A switch now known not to hold its end-of-file value: the READ it
     /// speaks for found a record, unless the status can tell of an error.
     fn switches(&self, st: &mut State) {
-        let found: Vec<(usize, Option<ItemId>)> = st
+        // The file, the item of INTO, and whether the whole record is there
+        // (or, of a file of records of varying length that may have
+        // answered "04", as much as its length says).
+        let found: Vec<(usize, Option<ItemId>, bool)> = st
             .switches
             .iter()
-            .filter(|(x, (v, f, _))| {
+            .filter_map(|(x, (v, f, into))| {
                 let differs = st.known.get(x).is_some_and(|k| k.excludes(v));
-                let no_error = match &self.p.files[*f].status {
-                    Some(s) => st.status.get(&s.item).is_some_and(|m| m & ERR == 0),
-                    None => true,
+                let mask = match &self.p.files[*f].status {
+                    Some(s) => *st.status.get(&s.item)?,
+                    None => ANY & !ERR,
                 };
-                differs && no_error
+                let whole = self.p.files[*f].varying.is_none() || mask & SHORT == 0;
+                (differs && mask & ERR == 0).then_some((*f, *into, whole))
             })
-            .map(|(_, (_, f, into))| (*f, *into))
             .collect();
-        for (f, into) in found {
-            self.record_read(st, f);
+        for (f, into, whole) in found {
+            if whole {
+                self.record_read(st, f);
+            } else {
+                self.record_found(st, f);
+            }
             if let Some(i) = into {
                 let it = &self.p.items[i];
                 st.assigned.set_range(it.offset, it.total());
@@ -1542,7 +1582,7 @@ impl<'a> C<'a> {
             .collect();
         for s in items {
             let mut allowed = 0u8;
-            for v in [OK, END, ERR] {
+            for v in [OK, END, ERR, SHORT] {
                 let (may_hold, may_fail) = self.status_cond(c, s, v);
                 if (truth && may_hold) || (!truth && may_fail) {
                     allowed |= v;
@@ -1565,22 +1605,96 @@ impl<'a> C<'a> {
             return;
         }
         st.status.insert(s, mask);
-        if mask == OK {
-            if let Some(&(f, into)) = st.reads.get(&s) {
+        // "00" alone: the whole record. "00" or "04" (a file of records of
+        // varying length): a record, as long as its length says.
+        let found = if mask == OK {
+            Some(true)
+        } else if mask & !(OK | SHORT) == 0 {
+            Some(false)
+        } else {
+            None
+        };
+        if let (Some(whole), Some(&(f, into))) = (found, st.reads.get(&s)) {
+            if whole {
                 self.record_read(st, f);
-                if let Some(i) = into {
-                    let it = &self.p.items[i];
-                    st.assigned.set_range(it.offset, it.total());
-                }
+            } else {
+                self.record_found(st, f);
+            }
+            if let Some(i) = into {
+                let it = &self.p.items[i];
+                st.assigned.set_range(it.offset, it.total());
             }
         }
     }
 
+    /// A READ found a record, and the whole of it is there. Of a file of
+    /// records of varying length that is the status "00": the record is
+    /// as long as its description, and so is the length.
     fn record_read(&self, st: &mut State, f: usize) {
         for &r in &self.p.files[f].records {
             let it = &self.p.items[r];
             st.assigned.set_range(it.offset, it.total());
         }
+        if let Some(v) = &self.p.files[f].varying {
+            self.record_found(st, f);
+            let size = self.p.files[f].rec_size as i64;
+            st.ranges.insert(v.depending.item, (size, size));
+        }
+    }
+
+    /// A READ of a file of records of varying length found a record (the
+    /// status "00" or "04"): the record holds as many characters as the
+    /// item says, and the item holds a value. Of any other file, the
+    /// record is there.
+    fn record_found(&self, st: &mut State, f: usize) {
+        match &self.p.files[f].varying {
+            Some(v) => {
+                let it = &self.p.items[v.depending.item];
+                st.assigned.set_range(it.offset, it.total());
+                st.lengths.insert(f);
+            }
+            None => self.record_read(st, f),
+        }
+    }
+
+    /// For a reference with no subscript that the bytes assigned do not
+    /// cover: true where a READ of a file of records of varying length
+    /// put those characters into its record. That is so of
+    /// `record(1:item)`, the item being that of RECORD IS VARYING, and of
+    /// characters within as many as the item is known to hold at least.
+    fn read_by_length(&self, r: &Ref, span: (usize, usize), st: &State) -> bool {
+        let (off, len) = span;
+        for &f in &st.lengths {
+            let fd = &self.p.files[f];
+            let Some(v) = &fd.varying else { continue };
+            let (rec, size) = (fd.offset, fd.rec_size);
+            if off < rec || off + len > rec + size {
+                continue;
+            }
+            if let Some(part) = r.part.as_deref() {
+                let by_length = part.odo.is_none()
+                    && self.p.items[part.base].offset == rec
+                    && matches!(part.start, Sub::Lit(1))
+                    && matches!(&part.len, Some(Sub::Var(x, k)) if x.item == v.depending.item && *k <= 0);
+                if by_length {
+                    return true;
+                }
+            }
+            let least = self
+                .range(st, v.depending.item)
+                .map(|(lo, _)| lo)
+                .unwrap_or(0)
+                .clamp(0, size as i64) as usize;
+            let known_to = rec + least;
+            if off + len <= known_to {
+                return true;
+            }
+            let from = off.max(known_to);
+            if st.assigned.all(from, off + len - from) {
+                return true;
+            }
+        }
+        false
     }
 
     /// Which of "00", "10" and the rest a literal is.
@@ -1590,12 +1704,14 @@ impl<'a> C<'a> {
             Expr::Op(Operand::Str(t)) => Some(match t.bytes().as_slice() {
                 b"00" => OK,
                 b"10" => END,
+                b"04" => SHORT,
                 _ => ERR,
             }),
             Expr::Op(Operand::Num(n)) => Some(
                 match n.val.to_scale(0, crate::num::Round::Truncation).0.to_i64() {
                     Some(0) => OK,
                     Some(10) => END,
+                    Some(4) => SHORT,
                     _ => ERR,
                 },
             ),
@@ -2084,7 +2200,7 @@ impl<'a> C<'a> {
         let it = &self.p.items[r.item];
         // 5: read before any value.
         let key = esubs(r);
-        let has_value = if let (Some((off, len, _)), true) = (reach, r.subs.is_empty()) {
+        let mut has_value = if let (Some((off, len, _)), true) = (reach, r.subs.is_empty()) {
             // Some characters of an item, how many not written out: all
             // that the start and the length can reach.
             st.assigned.all(off, len)
@@ -2104,6 +2220,13 @@ impl<'a> C<'a> {
                 .all(|&(off, len)| st.assigned.all(off, len))
                 || self.covered(st, r.item, &key)
         };
+        if !has_value && r.subs.is_empty() && !st.lengths.is_empty() {
+            let span = match reach {
+                Some((off, len, _)) => (off, len),
+                None => (it.offset, it.total()),
+            };
+            has_value = self.read_by_length(r, span, st);
+        }
         if !has_value {
             let part = if it.children.is_empty() {
                 String::new()
@@ -2338,6 +2461,18 @@ impl<'a> C<'a> {
         st.known.retain(|k, _| !overlap(p.span(*k), span));
         st.given.retain(|(k, _, _), _| !overlap(p.span(*k), span));
         st.switches.retain(|k, _| !overlap(p.span(*k), span));
+        // The item of RECORD IS VARYING given another value: it no longer
+        // says how much of the record a READ put there, and what a READ
+        // of the file found is not known by its status or a switch.
+        let says = |f: usize| {
+            p.files[f]
+                .varying
+                .as_ref()
+                .is_some_and(|v| overlap(p.span(v.depending.item), span))
+        };
+        st.lengths.retain(|f| !says(*f));
+        st.reads.retain(|_, (f, _)| !says(*f));
+        st.switches.retain(|_, (_, f, _)| !says(*f));
         st.elems.retain(|(_, subs)| {
             !subs
                 .iter()
@@ -3752,10 +3887,10 @@ impl<'a> C<'a> {
                                             }
                                             m
                                         }
-                                        None => OK | END | ERR,
+                                        None => ANY,
                                     }
                                 }
-                                _ => OK | END | ERR,
+                                _ => ANY,
                             };
                         }
                         self.status_is(&mut b, si, allowed);
@@ -3776,7 +3911,7 @@ impl<'a> C<'a> {
                 }
                 let mut rest = inner.clone();
                 if let Some(si) = status_subject {
-                    self.status_is(&mut rest, si, (OK | END | ERR) & !named);
+                    self.status_is(&mut rest, si, ANY & !named);
                 }
                 for ((items, _), keys) in whens.iter().zip(&values) {
                     if let (Some(x), Some(keys)) = (plain_subject, keys) {
@@ -3882,7 +4017,14 @@ impl<'a> C<'a> {
                 let what = format!("READ {}", self.p.files[*file].name);
                 // By key there is no end to meet: a record is found, or it
                 // is not (an invalid key, which is one of the errors).
-                let can_be = if random { OK | ERR } else { OK | END | ERR };
+                let varying = self.p.files[*file].varying.clone();
+                let can_be = if random {
+                    OK | ERR
+                } else if varying.is_some() {
+                    ANY
+                } else {
+                    OK | END | ERR
+                };
                 self.io_sets(*file, s.line, what, &mut st, can_be);
                 let status = self.p.files[*file].status.as_ref().map(|r| r.item);
                 // Until the READ is known to have found a record, the
@@ -3903,6 +4045,7 @@ impl<'a> C<'a> {
                     let it = &self.p.items[r];
                     st.unassign(it.offset, it.total());
                 }
+                st.lengths.remove(file);
                 if let Some((off, len, true)) = kept {
                     st.assigned.set_range(off, len);
                 }
@@ -3922,10 +4065,33 @@ impl<'a> C<'a> {
                 };
                 // A record was found.
                 let mut found = st.clone();
+                if let Some(v) = &varying {
+                    // The item of RECORD IS VARYING is given the length
+                    // of the record read.
+                    self.store_item(v.depending.item, false, &mut found);
+                }
                 if let Some(si) = status {
                     found.status.insert(si, OK);
+                    found.reads.insert(si, (*file, whole_into));
                 }
                 self.record_read(&mut found, *file);
+                if let Some(v) = &varying {
+                    // Or "04" (IBM's default VLR(STANDARD)): a record of
+                    // another length than the record description. As far
+                    // as its length goes it is there; the rest of the
+                    // record area is undefined.
+                    let mut short = found.clone();
+                    for r in self.p.files[*file].records.clone() {
+                        let it = &self.p.items[r];
+                        short.unassign(it.offset, it.total());
+                    }
+                    if let Some(si) = status {
+                        short.status.insert(si, SHORT);
+                    }
+                    let size = self.p.files[*file].rec_size as i64;
+                    short.ranges.insert(v.depending.item, (0, size));
+                    found = join(&found, &short);
+                }
                 if let Some(r) = into {
                     self.store(r, &mut found, sid);
                 }
@@ -3962,8 +4128,12 @@ impl<'a> C<'a> {
                         let it = &self.p.items[i];
                         s.assigned.all(it.offset, it.total())
                     };
-                    self.p.files[*file].records.iter().all(|&r| whole(r))
-                        && whole_into.is_none_or(whole)
+                    let record = if varying.is_some() {
+                        s.lengths.contains(file)
+                    } else {
+                        self.p.files[*file].records.iter().all(|&r| whole(r))
+                    };
+                    record && whole_into.is_none_or(whole)
                 };
                 if at_end.is_some() && !ended.dead && !out.dead && (found.dead || filled(&found)) {
                     for (x, k) in &ended.known {
@@ -4739,6 +4909,15 @@ fn some<'a>(b: &'a Option<Vec<Stmt>>, out: &mut Vec<&'a Vec<Stmt>>) {
 }
 
 /// The statement lists nested in a statement.
+/// True when a statement among these, or among those inside them, is a
+/// READ of the file.
+fn reads_file(stmts: &[Stmt], f: usize) -> bool {
+    stmts.iter().any(|s| {
+        matches!(&s.kind, S::Read { file, .. } if *file == f)
+            || blocks(&s.kind).into_iter().any(|b| reads_file(b, f))
+    })
+}
+
 pub fn blocks(k: &S) -> Vec<&Vec<Stmt>> {
     let mut out: Vec<&Vec<Stmt>> = Vec::new();
     match k {

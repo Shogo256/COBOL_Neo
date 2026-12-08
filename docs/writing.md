@@ -115,7 +115,15 @@
   A record that is too long it writes cut to the most, with status 00
   (the twenty-second of [the differences](gnucobol-differences.md)): a
   note, `NEO-GNUCOBOL`, stands at each WRITE to such a file whose
-  length is not known to be within the most.
+  length is not known to be within the most. Read back, the length,
+  the characters read and what INTO gets are the same under both; but
+  a record shorter than the record description is "00" to GnuCOBOL,
+  where the IBM compiler's default VLR(STANDARD), and the interpreter,
+  give "04" (the twenty-third of the differences). A note stands at the
+  FD of such a file that is read and whose records can be shorter than
+  its description. GnuCOBOL also looks into such a file when it opens
+  it for input, and opens some that the interpreter opens (the
+  twenty-fourth).
 - Binary items are written as they stand. GnuCOBOL with `-std=default`
   gives a binary item of one or two digits one byte, where IBM (and
   COBOL Neo's interpreter) gives two: a translation that has such an

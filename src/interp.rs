@@ -1331,6 +1331,57 @@ impl<'a> I<'a> {
 
     /// Record the status. An error with no FILE STATUS item stops the run,
     /// as the COBOL runtime does.
+    /// READ of a file of records of varying length. A record found ("00"
+    /// or "04") fills as many characters of the record area as it has,
+    /// and the rest is undefined: "the portion of the record area which
+    /// is to the right of the last valid character read is undefined". It
+    /// keeps what it held (as under GnuCOBOL), but is storage nothing has
+    /// set. The item of RECORD IS VARYING is given the length, and INTO
+    /// gets that many characters by a group move.
+    fn read_varying_stmt(
+        &mut self,
+        f: usize,
+        into: &Option<Ref>,
+        at_end: &Option<Vec<Stmt>>,
+        not_at_end: &Option<Vec<Stmt>>,
+        line: Line,
+    ) -> R<Flow> {
+        let (base, size) = (self.p.files[f].offset, self.p.files[f].rec_size);
+        let (st, kept) = self.read_varying(f);
+        let found = st == "00" || st == "04";
+        if found {
+            self.wr(base, kept);
+            self.written[base + kept..base + size].fill(false);
+            let v = self.p.files[f]
+                .varying
+                .clone()
+                .expect("a file of varying records");
+            let mut len = v.depending.clone();
+            len.line = line;
+            let n = Dec {
+                v: BigInt::parse(&kept.to_string()).expect("digits"),
+                scale: 0,
+            };
+            self.store(&n, &len, None, false)?;
+        } else {
+            self.written[base..base + size].fill(false);
+        }
+        let answered = at_end.is_some() && st == "10";
+        self.status(f, st, line, answered)?;
+        if found {
+            if let Some(r) = into {
+                self.rd(base, kept);
+                let bytes = self.mem[base..base + kept].to_vec();
+                self.put_bytes(r, &Val::Bytes(bytes))?;
+            }
+            return self.opt(not_at_end);
+        }
+        if answered {
+            return self.opt(at_end);
+        }
+        Ok(Flow::Next)
+    }
+
     fn status(&mut self, f: usize, code: &str, line: Line, handled: bool) -> R<()> {
         if let Some(s) = &self.p.files[f].status {
             let (item, off) = (s.item, self.p.items[s.item].offset);
@@ -1638,6 +1689,13 @@ impl<'a> I<'a> {
                 Err(_) => return self.status(f, "35", line, false),
             },
             OpenMode::Input | OpenMode::IO => match std::fs::read(&path) {
+                // A file of records of varying length is records each
+                // after its length, as GnuCOBOL lays them out (two bytes,
+                // the high-order first, and two bytes of zero). What is
+                // not that is not such a file.
+                Ok(data) if self.p.files[f].varying.is_some() && !varying_records(&data) => {
+                    return self.status(f, "39", line, false)
+                }
                 Ok(data) => {
                     self.files[f] = if mode == OpenMode::Input {
                         Mode::Input {
@@ -1659,6 +1717,34 @@ impl<'a> I<'a> {
             },
         }
         self.status(f, "00", line, false)
+    }
+
+    /// READ of the next record of a file of records of varying length:
+    /// the status, and how many characters of the record area it filled.
+    /// A record as long as the record description is "00"; any other is
+    /// "04", as under IBM's default VLR(STANDARD): a shorter one fills
+    /// that much, a longer one is cut to the record area.
+    fn read_varying(&mut self, f: usize) -> (&'static str, usize) {
+        let (size, base) = (self.p.files[f].rec_size, self.p.files[f].offset);
+        let (data, pos, at_end) = match &mut self.files[f] {
+            Mode::Input { data, pos, at_end } => (data, pos, at_end),
+            _ => return ("47", 0),
+        };
+        if *at_end {
+            return ("46", 0);
+        }
+        if *pos >= data.len() {
+            *at_end = true;
+            return ("10", 0);
+        }
+        // OPEN found every record whole.
+        let n = u16::from_be_bytes([data[*pos], data[*pos + 1]]) as usize;
+        let start = *pos + 4;
+        let kept = n.min(size);
+        let rec = data[start..start + kept].to_vec();
+        *pos = start + n;
+        self.mem[base..base + kept].copy_from_slice(&rec);
+        (if n == size { "00" } else { "04" }, kept)
     }
 
     /// The status of the READ: "00", "10" at the end, or an error. `by`
@@ -2380,6 +2466,9 @@ impl<'a> I<'a> {
                 } else {
                     None
                 };
+                if self.p.files[*file].varying.is_some() {
+                    return self.read_varying_stmt(*file, into, at_end, not_at_end, line);
+                }
                 let st = self.read(*file, by);
                 // A READ that finds a record fills the record area. One
                 // that does not (the end, an error, no record of that
@@ -2746,6 +2835,20 @@ fn pad(b: &[u8], n: usize) -> Vec<u8> {
     let mut out = b[..b.len().min(n)].to_vec();
     out.resize(n, b' ');
     out
+}
+
+/// True for bytes that are records each after its length: two bytes, the
+/// high-order first, and two bytes of zero.
+fn varying_records(data: &[u8]) -> bool {
+    let mut pos = 0;
+    while pos < data.len() {
+        if pos + 4 > data.len() || data[pos + 2] != 0 || data[pos + 3] != 0 {
+            return false;
+        }
+        let n = u16::from_be_bytes([data[pos], data[pos + 1]]) as usize;
+        pos += 4 + n;
+    }
+    pos == data.len()
 }
 
 fn fill(pattern: &[u8], n: usize) -> Vec<u8> {
